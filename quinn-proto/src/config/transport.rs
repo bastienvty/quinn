@@ -9,7 +9,7 @@ use qlog::streamer::QlogStreamer;
 use crate::QlogStream;
 use crate::{
     Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, VarInt, VarIntBoundsExceeded, congestion,
-    connection::qlog::QlogSink,
+    connection::qlog::QlogSink, scheduler,
 };
 
 /// Parameters governing the core QUIC state machine
@@ -56,6 +56,9 @@ pub struct TransportConfig {
     pub(crate) enable_segmentation_offload: bool,
 
     pub(crate) qlog_sink: QlogSink,
+
+    pub(crate) max_additional_paths: Option<u32>,
+    pub(crate) packet_scheduler: Option<Arc<dyn scheduler::PacketSchedulerFactory + Send + Sync>>,
 }
 
 impl TransportConfig {
@@ -348,6 +351,43 @@ impl TransportConfig {
         self.qlog_sink = stream.into();
         self
     }
+
+    /// Maximum number of additional paths that may be established concurrently enabling multipath
+    ///
+    /// If any value is set, it will automatically enable multipath. If no packet scheduler is already
+    /// specified, a default one will be used: `MinRTTScheduler` but it can be changed later.
+    ///
+    /// By specifying `0`, multipath is enabled but no additional paths are allowed for this
+    /// endpoint. To open concurrent paths, a higher value must be specified.
+    pub fn max_additional_paths(&mut self, value: u32) -> &mut Self {
+        self.max_additional_paths = Some(value);
+        if self.packet_scheduler.is_none() {
+            self.packet_scheduler = Some(Arc::new(scheduler::MinRTTSchedulerConfig));
+        }
+        self
+    }
+
+    /// Check if multipath extension is enabled in this transport configuration
+    ///
+    /// Returns `true` if `max_additional_paths` is `Some(_)`, indicating multipath support is enabled
+    pub fn multipath_enabled(&self) -> bool {
+        self.max_additional_paths.is_some()
+    }
+
+    /// Set the packet scheduler factory for multipath connections
+    ///
+    /// The packet scheduler determines which path to use when transmitting packets in multipath
+    /// QUIC connections. Different schedulers implement different strategies (e.g., round-robin,
+    /// minimum RTT, random). This setting only takes effect when multipath is enabled.
+    ///
+    /// Defaults to `None`, which uses a default scheduling strategy.
+    pub fn packet_scheduler(
+        &mut self,
+        factory: Arc<dyn scheduler::PacketSchedulerFactory + Send + Sync>,
+    ) -> &mut Self {
+        self.packet_scheduler = Some(factory);
+        self
+    }
 }
 
 impl Default for TransportConfig {
@@ -391,6 +431,9 @@ impl Default for TransportConfig {
             enable_segmentation_offload: true,
 
             qlog_sink: QlogSink::default(),
+
+            max_additional_paths: None,
+            packet_scheduler: None,
         }
     }
 }
@@ -424,6 +467,8 @@ impl fmt::Debug for TransportConfig {
             congestion_controller_factory: _,
             enable_segmentation_offload,
             qlog_sink,
+            max_additional_paths,
+            packet_scheduler,
         } = self;
         let mut s = fmt.debug_struct("TransportConfig");
 
@@ -452,7 +497,12 @@ impl fmt::Debug for TransportConfig {
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug
-            .field("enable_segmentation_offload", enable_segmentation_offload);
+            .field("enable_segmentation_offload", enable_segmentation_offload)
+            .field(
+                "max_additional_paths",
+                &max_additional_paths.map(|x| x.to_string()),
+            )
+            .field("packet_scheduler", &packet_scheduler);
         if cfg!(feature = "qlog") {
             s.field("qlog_stream", &qlog_sink.is_enabled());
         }

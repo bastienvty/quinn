@@ -116,7 +116,7 @@ pub struct RecvMeta {
     ///
     /// Populated on platforms: Windows, Linux, Android (API level > 25),
     /// FreeBSD, OpenBSD, NetBSD, macOS, and iOS.
-    pub dst_ip: Option<IpAddr>,
+    pub dst: Option<SocketAddr>,
 }
 
 impl Default for RecvMeta {
@@ -128,7 +128,7 @@ impl Default for RecvMeta {
             stride: 0,
             dscp: None,
             ecn: None,
-            dst_ip: None,
+            dst: None,
         }
     }
 }

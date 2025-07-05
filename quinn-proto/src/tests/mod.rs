@@ -1,7 +1,7 @@
 use std::{
     convert::TryInto,
     mem,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
 };
 
@@ -28,6 +28,7 @@ use super::*;
 use crate::{
     Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
+    connection::PathId,
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
     transport_parameters::TransportParameters,
@@ -35,6 +36,7 @@ use crate::{
 mod util;
 use util::*;
 
+mod multipath;
 mod token;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -48,6 +50,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 #[test]
 fn version_negotiate_server() {
     let _guard = subscribe();
+    let server_addr = "[::1]:1234".parse().unwrap();
     let client_addr = "[::2]:7890".parse().unwrap();
     let mut server = Endpoint::new(
         Default::default(),
@@ -60,7 +63,7 @@ fn version_negotiate_server() {
     let event = server.handle(
         now,
         client_addr,
-        None,
+        server_addr,
         None,
         // Long-header packet with reserved version number
         hex!("80 0a1a2a3a 04 00000000 04 00000000 00")[..].into(),
@@ -80,7 +83,8 @@ fn version_negotiate_server() {
 #[test]
 fn version_negotiate_client() {
     let _guard = subscribe();
-    let server_addr = "[::2]:7890".parse().unwrap();
+    let server_addr = "[::1]:1234".parse().unwrap();
+    let client_addr = "[::2]:7890".parse().unwrap();
     // Configure client to use empty CIDs so we can easily hardcode a server version negotiation
     // packet
     let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
@@ -95,14 +99,20 @@ fn version_negotiate_client() {
         None,
     );
     let (_, mut client_ch) = client
-        .connect(Instant::now(), client_config(), server_addr, "localhost")
+        .connect(
+            Instant::now(),
+            client_config(),
+            client_addr,
+            server_addr,
+            "localhost",
+        )
         .unwrap();
     let now = Instant::now();
     let mut buf = Vec::with_capacity(client.config().get_max_udp_payload_size() as usize);
     let opt_event = client.handle(
         now,
         server_addr,
-        None,
+        client_addr,
         None,
         // Version negotiation packet for reserved version, with empty DCID
         hex!(
@@ -252,6 +262,7 @@ fn client_stateless_reset() {
 fn stateless_reset_limit() {
     let _guard = subscribe();
     let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42);
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let mut endpoint_config = EndpointConfig::default();
     endpoint_config.cid_generator(move || Box::new(RandomConnectionIdGenerator::new(8)));
     let endpoint_config = Arc::new(endpoint_config);
@@ -263,14 +274,14 @@ fn stateless_reset_limit() {
     );
     let time = Instant::now();
     let mut buf = Vec::new();
-    let event = endpoint.handle(time, remote, None, None, [0u8; 1024][..].into(), &mut buf);
+    let event = endpoint.handle(time, remote, local, None, [0u8; 1024][..].into(), &mut buf);
     assert!(matches!(event, Some(DatagramEvent::Response(_))));
-    let event = endpoint.handle(time, remote, None, None, [0u8; 1024][..].into(), &mut buf);
+    let event = endpoint.handle(time, remote, local, None, [0u8; 1024][..].into(), &mut buf);
     assert!(event.is_none());
     let event = endpoint.handle(
         time + endpoint_config.min_reset_interval - Duration::from_nanos(1),
         remote,
-        None,
+        local,
         None,
         [0u8; 1024][..].into(),
         &mut buf,
@@ -279,7 +290,7 @@ fn stateless_reset_limit() {
     let event = endpoint.handle(
         time + endpoint_config.min_reset_interval,
         remote,
-        None,
+        local,
         None,
         [0u8; 1024][..].into(),
         &mut buf,
@@ -596,7 +607,15 @@ fn zero_rtt_happypath() {
         Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG
     );
     let _ = chunks.finalize();
-    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
 }
 
 #[test]
@@ -671,7 +690,15 @@ fn zero_rtt_rejection() {
     let mut chunks = recv.read(false).unwrap();
     assert_eq!(chunks.next(usize::MAX), Err(ReadError::Blocked));
     let _ = chunks.finalize();
-    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
 }
 
 fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: F) {
@@ -762,7 +789,12 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     assert_eq!(offset, CLIENT_WRITES);
     let _ = chunks.finalize();
     assert_eq!(
-        pair.client_conn_mut(client_ch).stats().path.lost_packets,
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
         EXPECTED_DROPPED
     );
 }
@@ -1011,8 +1043,24 @@ fn key_update_simple() {
     );
     let _ = chunks.finalize();
 
-    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
-    assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
 }
 
 #[test]
@@ -1031,7 +1079,8 @@ fn key_update_reordered() {
 
     const MSG1: &[u8] = b"1";
     pair.client_send(client_ch, s).write(MSG1).unwrap();
-    pair.client.drive(pair.time, pair.server.addr);
+    pair.client
+        .drive(pair.time, pair.client.addr, pair.server.addr);
     assert!(!pair.client.outbound.is_empty());
     pair.client.delay_outbound();
 
@@ -1040,11 +1089,20 @@ fn key_update_reordered() {
 
     const MSG2: &[u8] = b"two";
     pair.client_send(client_ch, s).write(MSG2).unwrap();
-    pair.client.drive(pair.time, pair.server.addr);
+    pair.client
+        .drive(pair.time, pair.client.addr, pair.server.addr);
     pair.client.finish_delay();
     pair.drive();
 
-    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
     assert_matches!(
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
@@ -1059,8 +1117,24 @@ fn key_update_reordered() {
     assert_eq!(buf2.bytes, MSG2);
     let _ = chunks.finalize();
 
-    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
-    assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
 }
 
 #[test]
@@ -1068,7 +1142,8 @@ fn initial_retransmit() {
     let _guard = subscribe();
     let mut pair = Pair::default();
     let client_ch = pair.begin_connect(client_config());
-    pair.client.drive(pair.time, pair.server.addr);
+    pair.client
+        .drive(pair.time, pair.client.addr, pair.server.addr);
     pair.client.outbound.clear(); // Drop initial
     pair.drive();
     assert_matches!(
@@ -1144,7 +1219,8 @@ fn instant_server_close() {
     info!("connecting");
     pair.begin_connect(client_config());
     pair.drive_client();
-    pair.server.drive_incoming(pair.time, pair.client.addr);
+    pair.server
+        .drive_incoming(pair.time, pair.server.addr, pair.client.addr);
     let server_ch = pair.server.assert_accept();
     info!("closing");
     pair.server
@@ -1262,6 +1338,7 @@ fn migration() {
         Ipv6Addr::LOCALHOST.into(),
         CLIENT_PORTS.lock().unwrap().next().unwrap(),
     );
+    // pair.client.migrate(new_addr);
     pair.client_conn_mut(client_ch).ping();
 
     // Assert that just receiving the ping message is accounted into the servers
@@ -1270,10 +1347,19 @@ fn migration() {
     pair.drive_server();
     assert_ne!(pair.server_conn_mut(server_ch).total_recvd(), 0);
 
+    use crate::Event::Path;
     pair.drive();
-    assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Path(PathEvent::Migrated {
+            prev_addr: _,
+            addr: _
+        }))
+    );
     assert_eq!(
-        pair.server_conn_mut(server_ch).remote_address(),
+        pair.server_conn_mut(server_ch)
+            .remote_address(None)
+            .unwrap(),
         pair.client.addr
     );
 
@@ -1581,7 +1667,8 @@ fn cid_rotation() {
         );
         let _bound = (left_bound, right_bound);
         assert_matches!(
-            pair.server_conn_mut(server_ch).active_local_cid_seq(),
+            pair.server_conn_mut(server_ch)
+                .active_local_cid_seq(PathId::INITIAL),
             _bound
         );
         round += 1;
@@ -1599,12 +1686,16 @@ fn cid_retirement() {
 
     // Server retires current active remote CIDs
     pair.server_conn_mut(server_ch)
-        .rotate_local_cid(1, Instant::now());
+        .rotate_local_cid(PathId::INITIAL, 1, Instant::now());
     pair.drive();
     // Any unexpected behavior may trigger TransportError::CONNECTION_ID_LIMIT_ERROR
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(server_ch).is_closed());
-    assert_matches!(pair.client_conn_mut(client_ch).active_rem_cid_seq(), 1);
+    assert_matches!(
+        pair.client_conn_mut(client_ch)
+            .active_rem_cid_seq(PathId::INITIAL),
+        1
+    );
 
     use crate::LOC_CID_COUNT;
     use crate::cid_queue::CidQueue;
@@ -1614,14 +1705,18 @@ fn cid_retirement() {
     let next_retire_prior_to = active_cid_num + 1;
     pair.client_conn_mut(client_ch).ping();
     // Server retires all valid remote CIDs
-    pair.server_conn_mut(server_ch)
-        .rotate_local_cid(next_retire_prior_to, Instant::now());
+    pair.server_conn_mut(server_ch).rotate_local_cid(
+        PathId::INITIAL,
+        next_retire_prior_to,
+        Instant::now(),
+    );
     pair.drive();
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(server_ch).is_closed());
 
     assert_eq!(
-        pair.client_conn_mut(client_ch).active_rem_cid_seq(),
+        pair.client_conn_mut(client_ch)
+            .active_rem_cid_seq(PathId::INITIAL),
         next_retire_prior_to,
     );
 }
@@ -1637,7 +1732,8 @@ fn finish_stream_flow_control_reordered() {
     const MSG: &[u8] = b"hello";
     pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive_client(); // Send stream data
-    pair.server.drive(pair.time, pair.client.addr); // Receive
+    pair.server
+        .drive(pair.time, pair.server.addr, pair.client.addr); // Receive
 
     // Issue flow control credit
     let mut recv = pair.server_recv(server_ch, s);
@@ -1648,12 +1744,14 @@ fn finish_stream_flow_control_reordered() {
     );
     let _ = chunks.finalize();
 
-    pair.server.drive(pair.time, pair.client.addr);
+    pair.server
+        .drive(pair.time, pair.server.addr, pair.client.addr);
     pair.server.delay_outbound(); // Delay it
 
     pair.client_send(client_ch, s).finish().unwrap();
     pair.drive_client(); // Send FIN
-    pair.server.drive(pair.time, pair.client.addr); // Acknowledge
+    pair.server
+        .drive(pair.time, pair.server.addr, pair.client.addr); // Acknowledge
     pair.server.finish_delay(); // Add flow control packets after
     pair.drive();
 
@@ -1684,7 +1782,8 @@ fn handshake_1rtt_handling() {
     let server_ch = pair.server.assert_accept();
     // Server now has 1-RTT keys, but remains in Handshake state until the TLS CFIN has
     // authenticated the client. Delay the final client handshake flight so that doesn't happen yet.
-    pair.client.drive(pair.time, pair.server.addr);
+    pair.client
+        .drive(pair.time, pair.client.addr, pair.server.addr);
     pair.client.delay_outbound();
 
     // Send some 1-RTT data which will be received first.
@@ -1692,14 +1791,23 @@ fn handshake_1rtt_handling() {
     const MSG: &[u8] = b"hello";
     pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.client_send(client_ch, s).finish().unwrap();
-    pair.client.drive(pair.time, pair.server.addr);
+    pair.client
+        .drive(pair.time, pair.client.addr, pair.server.addr);
 
     // Add the handshake flight back on.
     pair.client.finish_delay();
 
     pair.drive();
 
-    assert!(pair.client_conn_mut(client_ch).stats().path.lost_packets != 0);
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets
+            != 0
+    );
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(
@@ -1880,7 +1988,7 @@ fn datagram_send_recv() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
-    assert_matches!(pair.client_datagrams(client_ch).max_size(), Some(x) if x > 0);
+    assert_matches!(pair.client_datagrams(client_ch).max_size(None), Some(x) if x > 0);
 
     const DATA: &[u8] = b"whee";
     pair.client_datagrams(client_ch)
@@ -1910,7 +2018,7 @@ fn datagram_recv_buffer_overflow() {
     let (client_ch, server_ch) = pair.connect();
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     assert_eq!(
-        pair.client_conn_mut(client_ch).datagrams().max_size(),
+        pair.client_conn_mut(client_ch).datagrams().max_size(None),
         Some(WINDOW - Datagram::SIZE_BOUND)
     );
 
@@ -1956,7 +2064,7 @@ fn datagram_unsupported() {
     let mut pair = Pair::new(Default::default(), server);
     let (client_ch, server_ch) = pair.connect();
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
-    assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
+    assert_matches!(pair.client_datagrams(client_ch).max_size(None), None);
 
     match pair.client_datagrams(client_ch).send(Bytes::new(), true) {
         Err(SendDatagramError::UnsupportedByPeer) => {}
@@ -2229,6 +2337,7 @@ fn big_cert_and_key() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 #[test]
 fn malformed_token_len() {
     let _guard = subscribe();
+    let server_addr = "[::1]:1234".parse().unwrap();
     let client_addr = "[::2]:7890".parse().unwrap();
     let mut server = Endpoint::new(
         Default::default(),
@@ -2240,7 +2349,7 @@ fn malformed_token_len() {
     server.handle(
         Instant::now(),
         client_addr,
-        None,
+        server_addr,
         None,
         hex!("8900 0000 0101 0000 1b1b 841b 0000 0000 3f00")[..].into(),
         &mut buf,
@@ -2297,18 +2406,20 @@ fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
 
-    let client_stats = pair.client_conn_mut(client_ch).stats();
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair.client_conn_mut(client_ch).stats();
+    let client_stats = stats.paths.get(&PathId::INITIAL).unwrap();
+    let stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = stats.paths.get(&PathId::INITIAL).unwrap();
 
     // Sanity check (all MTU probes should have been lost)
-    assert_eq!(client_stats.path.sent_plpmtud_probes, 9);
-    assert_eq!(client_stats.path.lost_plpmtud_probes, 9);
-    assert_eq!(server_stats.path.sent_plpmtud_probes, 9);
-    assert_eq!(server_stats.path.lost_plpmtud_probes, 9);
+    assert_eq!(client_stats.sent_plpmtud_probes, 9);
+    assert_eq!(client_stats.lost_plpmtud_probes, 9);
+    assert_eq!(server_stats.sent_plpmtud_probes, 9);
+    assert_eq!(server_stats.lost_plpmtud_probes, 9);
 
     // No congestion events
-    assert_eq!(client_stats.path.congestion_events, 0);
-    assert_eq!(server_stats.path.congestion_events, 0);
+    assert_eq!(client_stats.congestion_events, 0);
+    assert_eq!(server_stats.congestion_events, 0);
 }
 
 #[test]
@@ -2364,12 +2475,15 @@ fn migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size() {
         Ipv6Addr::LOCALHOST.into(),
         CLIENT_PORTS.lock().unwrap().next().unwrap(),
     );
+    // pair.client.migrate(new_addr);
     pair.client_conn_mut(client_ch).ping();
     pair.drive();
 
     // Sanity check: the server saw that the client address was updated
     assert_eq!(
-        pair.server_conn_mut(server_ch).remote_address(),
+        pair.server_conn_mut(server_ch)
+            .remote_address(None)
+            .unwrap(),
         pair.client.addr
     );
 
@@ -2406,13 +2520,17 @@ fn connect_runs_mtud_again_after_600_seconds() {
 
     // Sanity check: the mtu has been discovered
     let client_conn = pair.client_conn_mut(client_ch);
+    let stats = client_conn.stats();
+    let client_stats = stats.paths.get(&PathId::INITIAL).unwrap();
     assert_eq!(client_conn.path_mtu(), 1389);
-    assert_eq!(client_conn.stats().path.sent_plpmtud_probes, 5);
-    assert_eq!(client_conn.stats().path.lost_plpmtud_probes, 3);
+    assert_eq!(client_stats.sent_plpmtud_probes, 5);
+    assert_eq!(client_stats.lost_plpmtud_probes, 3);
     let server_conn = pair.server_conn_mut(server_ch);
+    let stats = server_conn.stats();
+    let server_stats = stats.paths.get(&PathId::INITIAL).unwrap();
     assert_eq!(server_conn.path_mtu(), 1389);
-    assert_eq!(server_conn.stats().path.sent_plpmtud_probes, 5);
-    assert_eq!(server_conn.stats().path.lost_plpmtud_probes, 3);
+    assert_eq!(server_stats.sent_plpmtud_probes, 5);
+    assert_eq!(server_stats.lost_plpmtud_probes, 3);
 
     // Sanity check: the mtu does not change after the fact, even though the link now supports a
     // higher udp payload size
@@ -2463,10 +2581,16 @@ fn blackhole_after_mtu_change_repairs_itself() {
     assert_eq!(buf.len(), 1300);
 
     // Sanity checks (black hole detected after 3 lost packets)
-    let client_stats = pair.client_conn_mut(client_ch).stats();
-    assert!(client_stats.path.lost_packets >= 3);
-    assert!(client_stats.path.congestion_events >= 3);
-    assert_eq!(client_stats.path.black_holes_detected, 1);
+    let client_stats = pair
+        .client_conn_mut(client_ch)
+        .stats()
+        .paths
+        .get(&PathId::INITIAL)
+        .unwrap()
+        .clone();
+    assert!(client_stats.lost_packets >= 3);
+    assert!(client_stats.congestion_events >= 3);
+    assert_eq!(client_stats.black_holes_detected, 1);
 }
 
 #[test]
@@ -2477,7 +2601,14 @@ fn mtud_probes_include_immediate_ack() {
     pair.drive();
 
     let stats = pair.client_conn_mut(client_ch).stats();
-    assert_eq!(stats.path.sent_plpmtud_probes, 4);
+    assert_eq!(
+        stats
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .sent_plpmtud_probes,
+        4
+    );
 
     // Each probe contains a ping and an immediate ack
     assert_eq!(stats.frame_tx.ping, 4);
@@ -2499,7 +2630,8 @@ fn packet_splitting_with_default_mtu() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     pair.client_send(client_ch, s).write(&payload).unwrap();
-    pair.client.drive(pair.time, pair.server.addr);
+    pair.client
+        .drive(pair.time, pair.client.addr, pair.server.addr);
     assert_eq!(pair.client.outbound.len(), 2);
 
     pair.drive_client();
@@ -2520,7 +2652,8 @@ fn packet_splitting_not_necessary_after_higher_mtu_discovered() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     pair.client_send(client_ch, s).write(&payload).unwrap();
-    pair.client.drive(pair.time, pair.server.addr);
+    pair.client
+        .drive(pair.time, pair.client.addr, pair.server.addr);
     assert_eq!(pair.client.outbound.len(), 1);
 
     pair.drive_client();
@@ -2604,7 +2737,8 @@ fn immediate_ack_triggers_ack() {
 
     let acks_after_connect = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
 
-    pair.client_conn_mut(client_ch).immediate_ack();
+    pair.client_conn_mut(client_ch)
+        .immediate_ack(PathId::INITIAL);
     pair.drive_client(); // Send immediate ack
     pair.drive_server(); // Process immediate ack
     pair.drive_client(); // Give the client a chance to process the ack
@@ -2705,7 +2839,16 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
         1
     );
     assert_eq!(
-        stats_after_ping.path.congestion_events - stats_after_connect.path.congestion_events,
+        stats_after_ping
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .congestion_events
+            - stats_after_connect
+                .paths
+                .get(&PathId::INITIAL)
+                .unwrap()
+                .congestion_events,
         1
     );
 }
@@ -3252,7 +3395,8 @@ fn pad_to_mtu() {
     pair.client_datagrams(client_ch)
         .send(vec![0; LEN_2].into(), false)
         .unwrap();
-    pair.client.drive(pair.time, pair.server.addr);
+    pair.client
+        .drive(pair.time, pair.client.addr, pair.server.addr);
 
     // Check padding
     assert_eq!(pair.client.outbound.len(), 2);
@@ -3303,7 +3447,7 @@ fn large_datagram_with_acks() {
         pair.drive_server();
     }
 
-    let max_size = pair.client_datagrams(client_ch).max_size().unwrap();
+    let max_size = pair.client_datagrams(client_ch).max_size(None).unwrap();
     let msg = Bytes::from(vec![0; max_size]);
     pair.client_datagrams(client_ch)
         .send(msg.clone(), true)
@@ -3329,7 +3473,7 @@ fn voluntary_ack_with_large_datagrams() {
     // larger ACKs occur
     const COUNT: usize = 256;
     for _ in 0..COUNT {
-        let max_size = pair.client_datagrams(client_ch).max_size().unwrap();
+        let max_size = pair.client_datagrams(client_ch).max_size(None).unwrap();
         pair.client_datagrams(client_ch)
             .send(vec![0; max_size].into(), true)
             .unwrap();
@@ -3348,6 +3492,7 @@ fn voluntary_ack_with_large_datagrams() {
 #[test]
 fn reject_short_idcid() {
     let _guard = subscribe();
+    let server_addr = "[::1]:1234".parse().unwrap();
     let client_addr = "[::2]:7890".parse().unwrap();
     let mut server = Endpoint::new(
         Default::default(),
@@ -3360,7 +3505,7 @@ fn reject_short_idcid() {
     // Initial header that has an empty DCID but is otherwise well-formed
     let mut initial = BytesMut::from(hex!("c4 00000001 00 00 00 3f").as_ref());
     initial.resize(MIN_INITIAL_SIZE.into(), 0);
-    let event = server.handle(now, client_addr, None, None, initial, &mut buf);
+    let event = server.handle(now, client_addr, server_addr, None, initial, &mut buf);
     let Some(DatagramEvent::Response(Transmit { .. })) = event else {
         panic!("expected an initial close");
     };

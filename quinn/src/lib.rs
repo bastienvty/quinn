@@ -41,12 +41,13 @@
 #![warn(unreachable_pub)]
 #![warn(clippy::use_self)]
 
-use std::sync::Arc;
+use std::net::SocketAddr;
 
 mod connection;
 mod endpoint;
 mod incoming;
 mod mutex;
+mod path;
 mod recv_stream;
 mod runtime;
 mod send_stream;
@@ -60,13 +61,14 @@ pub(crate) use web_time::{Duration, Instant};
 #[cfg(feature = "bloom")]
 pub use proto::BloomTokenLog;
 pub use proto::{
-    AckFrequencyConfig, ApplicationClose, Chunk, ClientConfig, ClosedStream, ConfigError,
-    ConnectError, ConnectionClose, ConnectionError, ConnectionId, ConnectionIdGenerator,
-    ConnectionStats, Dir, EcnCodepoint, EndpointConfig, FrameStats, FrameType, IdleTimeout,
-    MtuDiscoveryConfig, NoneTokenLog, NoneTokenStore, PathStats, ServerConfig, Side, StdSystemTime,
-    StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit,
-    TransportConfig, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
-    VarIntBoundsExceeded, Written, congestion, crypto,
+    AckFrequencyConfig, ApplicationClose, Chunk, ClientConfig, ClosePathError, ClosedStream,
+    ConfigError, ConnectError, ConnectionClose, ConnectionError, ConnectionId,
+    ConnectionIdGenerator, ConnectionStats, Dir, EcnCodepoint, EndpointConfig, FrameStats,
+    FrameType, IdleTimeout, MaxPathIdError, MtuDiscoveryConfig, NoneTokenLog, NoneTokenStore,
+    PathError, PathId, PathStats, PathStatusType, ServerConfig, Side, StdSystemTime, StreamId,
+    TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
+    TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, Written,
+    congestion, crypto, scheduler,
 };
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogStream};
@@ -78,8 +80,10 @@ pub use crate::connection::{
     AcceptBi, AcceptUni, Connecting, Connection, OpenBi, OpenUni, ReadDatagram, SendDatagram,
     SendDatagramError, ZeroRttAccepted,
 };
+use crate::endpoint::SocketWrapper;
 pub use crate::endpoint::{Accept, Endpoint, EndpointStats};
 pub use crate::incoming::{Incoming, IncomingFuture, RetryError};
+pub use crate::path::Path;
 pub use crate::recv_stream::{ReadError, ReadExactError, ReadToEndError, RecvStream, ResetError};
 #[cfg(feature = "runtime-async-std")]
 pub use crate::runtime::AsyncStdRuntime;
@@ -100,7 +104,17 @@ enum ConnectionEvent {
         reason: bytes::Bytes,
     },
     Proto(proto::ConnectionEvent),
-    Rebind(Arc<dyn AsyncUdpSocket>),
+    Rebind {
+        prev_addr: SocketAddr,
+        socket: SocketWrapper,
+    },
+    Bind(SocketWrapper),
+}
+
+#[derive(Debug)]
+enum SocketEvent {
+    Lease(SocketWrapper),
+    Release(SocketAddr),
 }
 
 fn udp_transmit<'a>(t: &proto::Transmit, buffer: &'a [u8]) -> udp::Transmit<'a> {
@@ -110,7 +124,10 @@ fn udp_transmit<'a>(t: &proto::Transmit, buffer: &'a [u8]) -> udp::Transmit<'a> 
         ecn: t.ecn.map(udp_ecn),
         contents: buffer,
         segment_size: t.segment_size,
-        src_ip: t.src_ip,
+        src_ip: {
+            let ip = t.source.ip();
+            if ip.is_unspecified() { None } else { Some(ip) }
+        },
     }
 }
 

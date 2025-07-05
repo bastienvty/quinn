@@ -1,0 +1,25 @@
+[package]
+name = "quinn-interop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "interop-client"
+path = "src/main.rs"
+
+[dependencies]
+quinn = { path = "../quinn" }
+quinn-proto = { path = "../quinn-proto" }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+rustls = { workspace = true }
+webpki-roots = "0.26"
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+colored = "2.0"

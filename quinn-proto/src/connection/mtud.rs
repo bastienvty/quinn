@@ -1,4 +1,4 @@
-use crate::{Duration, Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig, packet::SpaceId};
+use crate::{Duration, Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig, packet::Epoch};
 use std::cmp;
 use tracing::trace;
 
@@ -130,9 +130,9 @@ impl MtuDiscovery {
     /// Notifies the [`MtuDiscovery`] that a packet has been ACKed
     ///
     /// Returns true if the packet was an MTU probe
-    pub(crate) fn on_acked(&mut self, space: SpaceId, pn: u64, len: u16) -> bool {
+    pub(crate) fn on_acked(&mut self, epoch: Epoch, pn: u64, len: u16) -> bool {
         // MTU probes are only sent in application data space
-        if space != SpaceId::Data {
+        if epoch != Epoch::Data {
             return false;
         }
 
@@ -307,7 +307,7 @@ impl EnabledMtuDiscovery {
         None
     }
 
-    /// Called when a packet is acknowledged in [`SpaceId::Data`]
+    /// Called when a packet is acknowledged in [`Epoch::Data`]
     ///
     /// Returns the new `current_mtu` if the packet number corresponds to the in-flight MTU probe
     fn on_probe_acked(&mut self, pn: u64) -> Option<u16> {
@@ -591,7 +591,7 @@ mod tests {
     use super::*;
     use crate::Duration;
     use crate::MAX_UDP_PAYLOAD;
-    use crate::packet::SpaceId;
+    use crate::packet::Epoch;
     use assert_matches::assert_matches;
 
     const BLACK_HOLE_THRESHOLD: usize = 3;
@@ -625,7 +625,7 @@ mod tests {
             probed_sizes.push(probe_size);
 
             if probe_size <= link_payload_size_limit {
-                mtud.on_acked(SpaceId::Data, probe_pn, probe_size);
+                mtud.on_acked(Epoch::Data, probe_pn, probe_size);
             } else {
                 mtud.on_probe_lost();
             }
@@ -906,7 +906,7 @@ mod tests {
             if i % 2 == 0 {
                 // ACK probe and ensure it results in an increase of current_mtu
                 let previous_max_size = mtud.current_mtu;
-                mtud.on_acked(SpaceId::Data, probe_pn, result.unwrap());
+                mtud.on_acked(Epoch::Data, probe_pn, result.unwrap());
                 println!(
                     "ACK packet {}. Previous MTU = {previous_max_size}. New MTU = {}",
                     result.unwrap(),
@@ -1117,7 +1117,7 @@ mod tests {
         // Size 1300 > acked_mtu (1200), so the retain fires and removes all bursts
         // (smallest_packet_size == 1300, and 1300 > 1300 is false — all removed).
         // is_empty() returns true → detection_timer cleared.
-        mtud.on_acked(SpaceId::Data, 20, 1300);
+        mtud.on_acked(Epoch::Data, 20, 1300);
         assert!(mtud.black_hole_detection_timeout().is_none());
 
         assert!(!mtud.confirm_black_hole(now + Duration::from_millis(200)));

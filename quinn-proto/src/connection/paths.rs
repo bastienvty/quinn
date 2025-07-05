@@ -1,5 +1,7 @@
 use std::ops::{Deref, DerefMut};
 use std::{cmp, net::SocketAddr};
+
+use thiserror::Error;
 use tracing::trace;
 
 use super::{
@@ -9,7 +11,9 @@ use super::{
     spaces::{PacketSpace, SentPacket},
 };
 use crate::{
-    Duration, Instant, RateSampler, TIMER_GRANULARITY, TransportConfig, congestion, packet::SpaceId,
+    ConnectionError, ConnectionId, Duration, Instant, PathStats, RateSampler, TIMER_GRANULARITY,
+    TransportConfig, TransportErrorCode, VarInt, coding, congestion, endpoint::FourTuple,
+    frame::PathStatus, packet::Epoch,
 };
 
 #[cfg(feature = "qlog")]
@@ -107,10 +111,84 @@ impl CongestionType {
         }
     }
 }
+/// A unique identifier for a network path.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PathId(pub u32);
+
+impl PathId {
+    /// The minimum value for a PathId
+    pub const MIN: Self = Self(0);
+    /// The maximum value for a PathId
+    pub const MAX: Self = Self(u32::MAX);
+    /// Initial PathId, the only one used if MPQUIC is not enabled.
+    pub const INITIAL: Self = Self(0);
+
+    pub(crate) const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn size(self) -> usize {
+        VarInt::size(self.0.into())
+    }
+
+    pub(crate) fn saturating_add(self, rhs: impl Into<Self>) -> Self {
+        let rhs = rhs.into();
+        let inner = self.0.saturating_add(rhs.0);
+        Self(inner)
+    }
+}
+
+impl std::fmt::Display for PathId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl coding::Codec for PathId {
+    fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {
+        VarInt::decode(buf).map(|v| Self(v.0 as u32))
+    }
+
+    fn encode<B: bytes::BufMut>(&self, buf: &mut B) {
+        VarInt::from_u32(self.0).encode(buf);
+    }
+}
+
+impl From<u32> for PathId {
+    fn from(id: u32) -> Self {
+        Self::new(id)
+    }
+}
+
+impl From<PathId> for u32 {
+    fn from(path_id: PathId) -> Self {
+        path_id.0
+    }
+}
+
+pub(super) struct PathState {
+    pub(super) data: PathData,
+    pub(super) prev: Option<(ConnectionId, PathData)>,
+}
+
+impl PathState {
+    /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
+    pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) {
+        // Visit known paths from newest to oldest to find the one `pn` was sent on
+        for data in [&mut self.data]
+            .into_iter()
+            .chain(self.prev.as_mut().map(|(_, data)| data))
+        {
+            if data.remove_in_flight(packet) {
+                return;
+            }
+        }
+    }
+}
 
 /// Description of a particular network path
 pub(super) struct PathData {
-    pub(super) remote: SocketAddr,
+    pub(super) addresses: FourTuple,
     pub(super) rtt: RttEstimator,
     /// Whether we're enabling ECN on outgoing packets
     pub(super) sending_ecn: bool,
@@ -132,8 +210,19 @@ pub(super) struct PathData {
     /// Packet number of the first packet sent after an RTT sample was collected on this path
     ///
     /// Used in persistent congestion determination.
-    pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
+    pub(super) first_packet_after_rtt_sample: Option<(Epoch, u64)>,
     pub(super) in_flight: InFlight,
+    //
+    // Queued non-retransmittable 1-RTT data
+    //
+    /// Responses to PATH_CHALLENGE frames
+    pub(super) path_responses: PathResponses,
+    //
+    // Loss Detection
+    //
+    /// The number of times a PTO has been sent without receiving an ack.
+    pub(super) pto_count: u32,
+    pub(super) path_status: PathStatusState,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -156,7 +245,7 @@ pub(super) struct PathData {
 
 impl PathData {
     pub(super) fn new(
-        remote: SocketAddr,
+        addresses: FourTuple,
         allow_mtud: bool,
         peer_max_udp_payload_size: Option<u16>,
         generation: u64,
@@ -164,9 +253,10 @@ impl PathData {
         config: &TransportConfig,
     ) -> Self {
         Self {
-            remote,
+            addresses,
             rtt: RttEstimator::new(config.initial_rtt),
-            sending_ecn: true,
+            // TODO(@bastienvty): make this configurable and false by default
+            sending_ecn: false,
             congestion: CongestionType::new(config, now),
             challenge: None,
             challenge_pending: false,
@@ -190,12 +280,16 @@ impl PathData {
                 ),
             first_packet_after_rtt_sample: None,
             in_flight: InFlight::new(),
+            path_responses: PathResponses::default(),
+            pto_count: 0,
+            path_status: PathStatusState::default(),
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
             generation,
             rate_sampler: delivery_rate::RateSampler::new(now),
             #[cfg(feature = "recv-ts")]
+            // TODO(@bastienvty): will always be None for other than initial path
             ack_timestamp_builder: None,
         }
     }
@@ -208,9 +302,12 @@ impl PathData {
     ) -> Self {
         let smoothed_rtt = prev.rtt.get();
         Self {
-            remote,
+            addresses: FourTuple {
+                remote,
+                local: prev.addresses.local,
+            },
             rtt: prev.rtt,
-            sending_ecn: true,
+            sending_ecn: prev.sending_ecn,
             congestion: prev
                 .congestion
                 .duplicate(smoothed_rtt, prev.current_mtu(), now),
@@ -222,6 +319,9 @@ impl PathData {
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
+            path_responses: PathResponses::default(),
+            pto_count: 0,
+            path_status: prev.path_status.clone(),
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -253,13 +353,21 @@ impl PathData {
     }
 
     /// Account for transmission of `packet` with number `pn` in `space`
-    pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut PacketSpace) {
-        self.in_flight.insert(&packet);
-        if self.first_packet.is_none() {
-            self.first_packet = Some(pn);
-        }
-        if let Some(forgotten) = space.sent(pn, packet) {
-            self.remove_in_flight(&forgotten);
+    pub(super) fn sent(
+        &mut self,
+        pn: u64,
+        packet: SentPacket,
+        space: &mut PacketSpace,
+        path_id: PathId,
+    ) {
+        if let Some(pns) = space.pns_mut(path_id) {
+            self.in_flight.insert(&packet);
+            if self.first_packet.is_none() {
+                self.first_packet = Some(pn);
+            }
+            if let Some(forgotten) = pns.sent(pn, packet) {
+                self.remove_in_flight(&forgotten);
+            }
         }
     }
 
@@ -512,6 +620,7 @@ impl PathResponses {
 struct PathResponse {
     /// The packet number the corresponding PATH_CHALLENGE was received in
     packet: u64,
+    /// The token of the corresponding PATH_CHALLENGE
     token: u64,
     /// The address the corresponding PATH_CHALLENGE was received from
     remote: SocketAddr,
@@ -551,4 +660,233 @@ impl InFlight {
         self.bytes -= u64::from(packet.size);
         self.ack_eliciting -= u64::from(packet.ack_eliciting);
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct PathStatusState {
+    /// The local status
+    local_status: PathStatusType,
+    /// The status set by the peer with the last sequence number
+    rem_status: Option<(u64, PathStatusType)>,
+    /// Local sequence number, for both PATH_AVAIALABLE and PATH_BACKUP
+    ///
+    /// This is the number of the next path status frame to be sent.
+    next_seq: u64,
+}
+
+impl PathStatusState {
+    pub(super) fn remote_status(&self) -> Option<PathStatusType> {
+        self.rem_status.map(|(_, status)| status)
+    }
+
+    pub(super) fn set_remote_status(
+        &mut self,
+        seq: u64,
+        status: PathStatusType,
+    ) -> Result<(), PathError> {
+        if let Some((last_seq, _)) = self.rem_status {
+            // Subsequent frames must have increasing sequence numbers
+            if last_seq >= seq {
+                return Err(PathError::InvalidSequenceNumber);
+            }
+        }
+        self.rem_status = Some((seq, status));
+        Ok(())
+    }
+
+    pub(super) fn local_status(&self) -> PathStatusType {
+        self.local_status
+    }
+
+    pub(super) fn set_local_status(&mut self, status: PathStatusType) -> PathStatusType {
+        std::mem::replace(&mut self.local_status, status)
+    }
+
+    pub(super) fn next_sequence(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    pub(super) fn effective_status(&self) -> PathStatusType {
+        match (self.local_status, self.rem_status) {
+            (PathStatusType::Available, _) => PathStatusType::Available,
+            (PathStatusType::Backup, Some((_, PathStatusType::Available))) => {
+                PathStatusType::Available
+            }
+            (PathStatusType::Backup, _) => PathStatusType::Backup,
+        }
+    }
+}
+
+/// The status of a path
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub enum PathStatusType {
+    /// Paths marked with as available will be used when scheduling packets
+    ///
+    /// If multiple paths are available, packets will be scheduled on whichever has
+    /// capacity.
+    #[default]
+    Available,
+    /// Paths marked as backup will only be used if there are no available paths
+    ///
+    /// If the max_idle_timeout is specified the path will be kept alive so that it does not
+    /// expire.
+    Backup,
+}
+
+impl PathStatusType {
+    pub(super) fn to_frame(&self, path_id: PathId, sequence: u64) -> PathStatus {
+        let status = crate::frame::Status {
+            path_id,
+            path_status_sequence: sequence,
+        };
+        match self {
+            Self::Available => PathStatus::Available(status),
+            Self::Backup => PathStatus::Backup(status),
+        }
+    }
+}
+
+/// Application events about paths
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathEvent {
+    /// Server received a path opening request from a client
+    Opened {
+        /// Which path has been opened
+        id: PathId,
+        /// The local address on which the path has been opened
+        addr: SocketAddr,
+    },
+    /// A new path has been opened
+    Validated {
+        /// Which path is now open
+        id: PathId,
+    },
+    /// A path has been closed
+    Closed {
+        /// Which path has been closed
+        id: PathId,
+        /// Error code supplied by the peer
+        error_code: TransportErrorCode,
+    },
+    /// Path was closed locally
+    LocallyClosed {
+        /// Path for which the error occurred
+        id: PathId,
+        /// The error that occurred
+        error: PathError,
+    },
+    /// All remaining state for a path has been removed
+    ///
+    /// The [`PathEvent::Closed`] would have been emitted for this path earlier.
+    Abandoned {
+        /// Which path had its state dropped
+        id: PathId,
+        /// The final path stats, they are no longer available via [`Connection::stats`]
+        ///
+        /// [`Connection::stats`]: super::Connection::stats
+        path_stats: PathStats,
+    },
+    /// The remote changed the status of the path
+    ///
+    /// The local status is not changed because of this event. It is up to the application
+    /// to update the local status, which is used for packet scheduling, when the remote
+    /// changes the status.
+    RemoteStatus {
+        /// Path which has changed status
+        id: PathId,
+        /// The new status set by the remote
+        status: PathStatusType,
+    },
+    /// The peer tried to open a new path but was blocked because the max path ID
+    /// supported by the endpoint was reached
+    ///
+    /// This event is only emitted on the server side, as only clients can open new paths.
+    Blocked {
+        /// The current max path ID supported by the endpoint
+        max_path_id: PathId,
+    },
+    /// Path has been migrated
+    Migrated {
+        /// The previous address from which the path has been migrated
+        prev_addr: SocketAddr,
+        /// The new address to which the path has been migrated
+        addr: SocketAddr,
+    },
+}
+
+/// Errors that might trigger a path being closed
+#[derive(Error, Debug, PartialEq, Eq, Clone)]
+pub enum PathError {
+    /// The extension was not negotiated with the peer
+    #[error("multipath not negotiated")]
+    MultipathNotNegotiated,
+    /// PATH_STATUS frame has invalid sequence number
+    #[error("invalid sequence number")]
+    InvalidSequenceNumber,
+    /// Paths can only be opened client-side
+    #[error("server not allowed")]
+    ServerNotAllowed,
+    /// Current limits do not allow us to open more paths
+    #[error("max path ID reached")]
+    MaxPathIdReached(MaxPathIdError),
+    /// No remote CIDs avaiable to open a new path
+    #[error("no remote CIDs available")]
+    RemoteCidsExhausted,
+    /// The path validation failed
+    #[error("validation failed")]
+    ValidationFailed,
+    /// The path closure failed
+    #[error("abandon failed")]
+    AbandonFailed,
+    /// The connection was closed while trying to open a path
+    #[error("connection lost")]
+    ConnectionLost(#[from] ConnectionError),
+    /// An I/O error occurred
+    #[error("I/O error")]
+    Io,
+    /// The path does not exist or was closed
+    #[error("not found")]
+    NotFound,
+}
+
+/// Errors triggered when the max path ID is reached
+///
+/// Indicates whether the local, remote or both max path IDs were reached.
+#[derive(Debug, Error, Clone, Eq, PartialEq)]
+pub enum MaxPathIdError {
+    /// The local max path ID was reached
+    #[error("local max path ID reached")]
+    Local,
+    /// The remote max path ID was reached
+    #[error("remote max path ID reached")]
+    Remote,
+    /// Both max path IDs were reached
+    #[error("both max path IDs reached")]
+    Both,
+}
+
+impl MaxPathIdError {
+    pub(crate) fn compare(path_id: PathId, local_max: PathId, rem_max: PathId) -> Self {
+        if path_id > local_max && path_id > rem_max {
+            Self::Both
+        } else if path_id > local_max {
+            Self::Local
+        } else {
+            debug_assert!(path_id > rem_max);
+            Self::Remote
+        }
+    }
+}
+
+/// Errors triggered when abandoning a path
+#[derive(Debug, Error, Clone, Eq, PartialEq)]
+pub enum ClosePathError {
+    /// The path is already closed or was never opened
+    #[error("path already closed")]
+    AlreadyClosed,
+    /// This is the last path, which can not be abandoned
+    #[error("last path")]
+    LastPath,
 }

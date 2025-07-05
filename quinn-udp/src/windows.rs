@@ -175,6 +175,7 @@ impl UdpSocketState {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> io::Result<usize> {
+        let io = socket.0;
         let wsa_recvmsg_ptr = WSARECVMSG_PTR.expect("valid function pointer for WSARecvMsg");
 
         // we cannot use [`socket2::MsgHdrMut`] as we do not have access to inner field which holds the WSAMSG
@@ -202,7 +203,7 @@ impl UdpSocketState {
         let mut len = 0;
         unsafe {
             let rc = (wsa_recvmsg_ptr)(
-                socket.0.as_raw_socket() as usize,
+                io.as_raw_socket() as usize,
                 &mut wsa_msg,
                 &mut len,
                 ptr::null_mut(),
@@ -224,7 +225,6 @@ impl UdpSocketState {
 
         // Decode control messages (PKTINFO and ECN)
         let mut ecn_bits = 0;
-        let mut dst_ip = None;
         let mut stride = len;
 
         let cmsg_iter = unsafe { cmsg::Iter::new(&wsa_msg) };
@@ -232,19 +232,6 @@ impl UdpSocketState {
             const UDP_COALESCED_INFO: i32 = WinSock::UDP_COALESCED_INFO as i32;
             // [header (len)][data][padding(len + sizeof(data))] -> [header][data][padding]
             match (cmsg.cmsg_level, cmsg.cmsg_type) {
-                (WinSock::IPPROTO_IP, WinSock::IP_PKTINFO) => {
-                    let pktinfo =
-                        unsafe { cmsg::decode::<WinSock::IN_PKTINFO, WinSock::CMSGHDR>(cmsg) };
-                    // Addr is stored in big endian format
-                    let ip4 = Ipv4Addr::from(u32::from_be(unsafe { pktinfo.ipi_addr.S_un.S_addr }));
-                    dst_ip = Some(ip4.into());
-                }
-                (WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO) => {
-                    let pktinfo =
-                        unsafe { cmsg::decode::<WinSock::IN6_PKTINFO, WinSock::CMSGHDR>(cmsg) };
-                    // Addr is stored in big endian format
-                    dst_ip = Some(IpAddr::from(unsafe { pktinfo.ipi6_addr.u.Byte }));
-                }
                 (WinSock::IPPROTO_IP, WinSock::IP_ECN) => {
                     // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
                     ecn_bits = unsafe { cmsg::decode::<c_int, WinSock::CMSGHDR>(cmsg) };
@@ -267,7 +254,7 @@ impl UdpSocketState {
             stride: stride as usize,
             addr: addr.unwrap(),
             ecn: EcnCodepoint::from_bits(ecn_bits as u8),
-            dst_ip,
+            dst: io.local_addr()?.as_socket(),
         };
         Ok(1)
     }

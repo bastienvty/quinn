@@ -108,7 +108,8 @@ fn ecn_v6_dualstack() {
     .unwrap();
     recv.set_only_v6(false).unwrap();
     // We must use the unspecified address here, rather than a local address, to support dual-stack
-    // mode
+    // mode. As we bind the socket to a wildcard address, it will return an unspecified address in
+    // `test_send_recv` via the RecvMeta.
     recv.bind(&socket2::SockAddr::from(
         "[::]:0".parse::<SocketAddr>().unwrap(),
     ))
@@ -370,9 +371,8 @@ fn test_send_recv(send: &Socket, recv: &Socket, transmit: Transmit) {
         let send_v6 = send.local_addr().unwrap().as_socket().unwrap().is_ipv6();
         let recv_v6 = recv.local_addr().unwrap().as_socket().unwrap().is_ipv6();
         let mut addresses = vec![meta.addr.ip()];
-        // Not populated on every OS. See `RecvMeta::dst_ip` for details.
-        if let Some(addr) = meta.dst_ip {
-            addresses.push(addr);
+        if let Some(addr) = meta.dst {
+            addresses.push(addr.ip());
         }
         for addr in addresses {
             match (send_v6, recv_v6) {
@@ -380,11 +380,20 @@ fn test_send_recv(send: &Socket, recv: &Socket, transmit: Transmit) {
                 // Windows gives us real IPv4 addrs, whereas *nix use IPv6-mapped IPv4
                 // addrs. Canonicalize to IPv6-mapped for robustness.
                 (false, true) => {
-                    assert_eq!(ip_to_v6_mapped(addr), Ipv4Addr::LOCALHOST.to_ipv6_mapped())
+                    assert!(
+                        ip_to_v6_mapped(addr) == Ipv4Addr::LOCALHOST.to_ipv6_mapped()
+                            // Need to check if UNSPECIFIED because of dual-stack
+                            || addr == Ipv6Addr::UNSPECIFIED
+                    );
                 }
-                (true, true) => assert!(
-                    addr == Ipv6Addr::LOCALHOST || addr == Ipv4Addr::LOCALHOST.to_ipv6_mapped()
-                ),
+                (true, true) => {
+                    assert!(
+                        addr == Ipv6Addr::LOCALHOST
+                            || addr == Ipv4Addr::LOCALHOST.to_ipv6_mapped()
+                            // Need to check if UNSPECIFIED because of dual-stack
+                            || addr == Ipv6Addr::UNSPECIFIED
+                    )
+                }
             }
         }
 

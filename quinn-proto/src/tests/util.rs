@@ -90,8 +90,22 @@ impl Pair {
 
     /// Returns whether the connection is not idle
     pub(super) fn step(&mut self) -> bool {
+        self.blackhole_step(false, false)
+    }
+
+    pub(super) fn blackhole_step(
+        &mut self,
+        server_blackhole: bool,
+        client_blackhole: bool,
+    ) -> bool {
         self.drive_client();
+        if server_blackhole {
+            self.server.inbound.clear();
+        }
         self.drive_server();
+        if client_blackhole {
+            self.client.inbound.clear();
+        }
         if self.client.is_idle() && self.server.is_idle() {
             return false;
         }
@@ -140,7 +154,8 @@ impl Pair {
     pub(super) fn drive_client(&mut self) {
         let span = info_span!("client");
         let _guard = span.enter();
-        self.client.drive(self.time, self.server.addr);
+        self.client
+            .drive(self.time, self.client.addr, self.server.addr);
         for (packet, buffer) in self.client.outbound.drain(..) {
             let packet_size = packet_size(&packet, &buffer);
             if packet_size > self.mtu {
@@ -153,6 +168,11 @@ impl Pair {
                 self.last_spin = spin;
             }
             if let Some(ref socket) = self.client.socket {
+                tracing::debug!(
+                    "Client sending packet to {:?} via {:?}",
+                    packet.destination,
+                    socket.local_addr()
+                );
                 socket.send_to(&buffer, packet.destination).unwrap();
             }
             if self.server.addr == packet.destination {
@@ -169,7 +189,8 @@ impl Pair {
     pub(super) fn drive_server(&mut self) {
         let span = info_span!("server");
         let _guard = span.enter();
-        self.server.drive(self.time, self.client.addr);
+        self.server
+            .drive(self.time, self.server.addr, self.client.addr);
         for (packet, buffer) in self.server.outbound.drain(..) {
             let packet_size = packet_size(&packet, &buffer);
             if packet_size > self.mtu {
@@ -177,6 +198,7 @@ impl Pair {
                 continue;
             }
             if let Some(ref socket) = self.server.socket {
+                tracing::debug!("Server sending packet to {:?}", packet.destination);
                 socket.send_to(&buffer, packet.destination).unwrap();
             }
             if self.client.addr == packet.destination {
@@ -210,9 +232,10 @@ impl Pair {
     pub(super) fn begin_connect(&mut self, config: ClientConfig) -> ConnectionHandle {
         let span = info_span!("client");
         let _guard = span.enter();
+        let local = self.client.addr;
         let (client_ch, client_conn) = self
             .client
-            .connect(self.time, config, self.server.addr, "localhost")
+            .connect(self.time, config, local, self.server.addr, "localhost")
             .unwrap();
         self.client.connections.insert(client_ch, client_conn);
         client_ch
@@ -292,7 +315,7 @@ pub(super) struct TestEndpoint {
     pub(super) outbound: VecDeque<(Transmit, Bytes)>,
     delayed: VecDeque<(Transmit, Bytes)>,
     pub(super) inbound: VecDeque<(Instant, Option<EcnCodepoint>, BytesMut)>,
-    accepted: Option<Result<ConnectionHandle, ConnectionError>>,
+    pub(super) accepted: Option<Result<ConnectionHandle, ConnectionError>>,
     pub(super) connections: HashMap<ConnectionHandle, Connection>,
     conn_events: HashMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
     pub(super) captured_packets: Vec<Vec<u8>>,
@@ -346,12 +369,12 @@ impl TestEndpoint {
         }
     }
 
-    pub(super) fn drive(&mut self, now: Instant, remote: SocketAddr) {
-        self.drive_incoming(now, remote);
+    pub(super) fn drive(&mut self, now: Instant, local: SocketAddr, remote: SocketAddr) {
+        self.drive_incoming(now, local, remote);
         self.drive_outgoing(now);
     }
 
-    pub(super) fn drive_incoming(&mut self, now: Instant, remote: SocketAddr) {
+    pub(super) fn drive_incoming(&mut self, now: Instant, local: SocketAddr, remote: SocketAddr) {
         if let Some(ref socket) = self.socket {
             loop {
                 let mut buf = [0; 8192];
@@ -367,7 +390,7 @@ impl TestEndpoint {
             let (recv_time, ecn, packet) = self.inbound.pop_front().unwrap();
             if let Some(event) = self
                 .endpoint
-                .handle(recv_time, remote, None, ecn, packet, &mut buf)
+                .handle(recv_time, remote, local, ecn, packet, &mut buf)
             {
                 match event {
                     DatagramEvent::NewConnection(incoming) => {
@@ -518,6 +541,16 @@ impl TestEndpoint {
 
     pub(super) fn assert_no_accept(&self) {
         assert!(self.accepted.is_none(), "server did unexpectedly connect")
+    }
+
+    pub(super) fn migrate(&mut self, new_addr: SocketAddr) {
+        self.addr = new_addr;
+        if let Some(ref mut socket) = self.socket {
+            *socket = UdpSocket::bind(new_addr).expect("failed to bind UDP socket");
+            socket
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .unwrap();
+        }
     }
 }
 
@@ -692,8 +725,9 @@ fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
                 size: contents.len(),
                 ecn: transmit.ecn,
                 segment_size: None,
-                src_ip: transmit.src_ip,
+                source: transmit.source,
                 dscp: transmit.dscp,
+                path_id: PathId(0),
             },
             contents,
         ));

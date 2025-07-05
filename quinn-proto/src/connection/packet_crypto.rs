@@ -1,9 +1,10 @@
 use tracing::{debug, trace};
 
 use crate::Instant;
+use crate::connection::PathId;
 use crate::connection::spaces::PacketSpace;
 use crate::crypto::{HeaderKey, KeyPair, PacketKey};
-use crate::packet::{Packet, PartialDecode, SpaceId};
+use crate::packet::{Epoch, Packet, PartialDecode};
 use crate::token::ResetToken;
 use crate::{RESET_TOKEN_SIZE, TransportError};
 
@@ -21,13 +22,13 @@ pub(super) fn unprotect_header(
             debug!("dropping unexpected 0-RTT packet");
             return None;
         }
-    } else if let Some(space) = partial_decode.space() {
-        if let Some(ref crypto) = spaces[space].crypto {
+    } else if let Some(epoch) = partial_decode.epoch() {
+        if let Some(ref crypto) = spaces[epoch].crypto {
             Some(&*crypto.header.remote)
         } else {
             debug!(
                 "discarding unexpected {:?} packet ({} bytes)",
-                space,
+                epoch,
                 partial_decode.len(),
             );
             return None;
@@ -66,9 +67,12 @@ pub(super) struct UnprotectHeaderResult {
 }
 
 /// Decrypts a packet's body in-place
+///
+/// Use `None` for `path_id` if MPQUIC is not enabled.
 pub(super) fn decrypt_packet_body(
     packet: &mut Packet,
     spaces: &[PacketSpace; 3],
+    path_id: Option<PathId>,
     zero_rtt_crypto: Option<&ZeroRttCrypto>,
     conn_key_phase: bool,
     prev_crypto: Option<&PrevCrypto>,
@@ -78,16 +82,28 @@ pub(super) fn decrypt_packet_body(
         // Unprotected packets also don't have packet numbers
         return Ok(None);
     }
-    let space = packet.header.space();
-    let rx_packet = spaces[space].rx_packet;
+    let epoch = packet.header.epoch();
+    // If multipath is disabled, we only support the initial path
+    let id = path_id.unwrap_or(PathId::INITIAL);
+    if id != PathId::INITIAL && epoch != Epoch::Data {
+        return Err(Some(TransportError::PROTOCOL_VIOLATION(
+            "Non-data packets must be sent on the initial path",
+        )));
+    }
+    // Packets that do not belong to known path ids are valid as long as they can be decrypted. In
+    // this case we assume the initial packet number
+    let rx_packet = spaces[epoch]
+        .pns(id)
+        .map(|space| space.rx_packet)
+        .unwrap_or_default();
     let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
     let packet_key_phase = packet.header.key_phase();
 
     let mut crypto_update = false;
     let crypto = if packet.header.is_0rtt() {
         &zero_rtt_crypto.unwrap().packet
-    } else if packet_key_phase == conn_key_phase || space != SpaceId::Data {
-        &spaces[space].crypto.as_ref().unwrap().packet.remote
+    } else if packet_key_phase == conn_key_phase || epoch != Epoch::Data {
+        &spaces[epoch].crypto.as_ref().unwrap().packet.remote
     } else if let Some(prev) = prev_crypto.and_then(|crypto| {
         // If this packet comes prior to acknowledgment of the key update by the peer,
         if crypto.end_packet.map_or(true, |(pn, _)| number < pn) {
@@ -110,7 +126,12 @@ pub(super) fn decrypt_packet_body(
     };
 
     crypto
-        .decrypt(number, &packet.header_data, &mut packet.payload)
+        .decrypt(
+            path_id.map(|id| id.into()),
+            number,
+            &packet.header_data,
+            &mut packet.payload,
+        )
         .map_err(|_| {
             trace!("decryption failed with packet number {}", number);
             None

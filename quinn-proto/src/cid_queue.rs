@@ -33,12 +33,14 @@ impl CidQueue {
 
     /// Handle a `NEW_CONNECTION_ID` frame
     ///
-    /// Returns a non-empty range of retired sequence numbers and the reset token of the new active
-    /// CID iff any CIDs were retired.
+    /// Returns the reset token and optionally a range of retired sequence numbers.
+    /// - `Some((Some(range), token))` if CIDs were retired and a new active CID was selected
+    /// - `Some((None, token))` if the reset token should be set but no CIDs were retired
+    /// - `None` if no action is required
     pub(crate) fn insert(
         &mut self,
         cid: NewConnectionId,
-    ) -> Result<Option<(Range<u64>, ResetToken)>, InsertError> {
+    ) -> Result<Option<(Option<Range<u64>>, ResetToken)>, InsertError> {
         // Position of new CID wrt. the current active CID
         let index = match cid.sequence.checked_sub(self.offset) {
             None => return Err(InsertError::Retired),
@@ -59,6 +61,11 @@ impl CidQueue {
         let index = ((self.cursor as u64 + index) % Self::LEN as u64) as usize;
         self.buffer[index] = Some((cid.id, Some(cid.reset_token)));
 
+        // For every path except the initial one, we must set the reset token of the first CID
+        if self.offset == 0 && cid.sequence == 0 {
+            return Ok(Some((None, cid.reset_token)));
+        }
+
         if retired_count == 0 {
             return Ok(None);
         }
@@ -77,11 +84,11 @@ impl CidQueue {
         // We don't immediately retire CIDs in the range (orig_offset +
         // Self::LEN)..self.offset. These are CIDs that we haven't yet received from a
         // NEW_CONNECTION_ID frame, since having previously received them would violate the
-        // connection ID limit we specified based on Self::LEN. If we do receive a such a frame
+        // connection ID limit we specified based on Self::LEN. If we do receive such a frame
         // in the future, e.g. due to reordering, we'll retire it then. This ensures we can't be
         // made to buffer an arbitrarily large number of RETIRE_CONNECTION_ID frames.
         Ok(Some((
-            orig_offset..self.offset.min(orig_offset + Self::LEN as u64),
+            Some(orig_offset..self.offset.min(orig_offset + Self::LEN as u64)),
             token.expect("non-initial CID missing reset token"),
         )))
     }
@@ -139,6 +146,7 @@ mod tests {
 
     fn cid(sequence: u64, retire_prior_to: u64) -> NewConnectionId {
         NewConnectionId {
+            path_id: None, // Path ID is not relevant for these tests
             sequence,
             id: ConnectionId::new(&[0xAB; 8]),
             reset_token: ResetToken::from([0xCD; crate::RESET_TOKEN_SIZE]),
@@ -211,7 +219,7 @@ mod tests {
         }
         assert_eq!(q.active_seq(), 0);
 
-        assert_eq!(q.insert(cid(4, 2)).unwrap().unwrap().0, 0..2);
+        assert_eq!(q.insert(cid(4, 2)).unwrap().unwrap().0.unwrap(), 0..2);
         assert_eq!(q.active_seq(), 2);
         assert_eq!(q.insert(cid(4, 2)), Ok(None));
 
@@ -229,7 +237,7 @@ mod tests {
         // Retiring CID 0 when CID 1 is not known should retire CID 1 as we move to CID 2
         let mut q = CidQueue::new(initial_cid());
         q.insert(cid(2, 0)).unwrap();
-        assert_eq!(q.insert(cid(3, 1)).unwrap().unwrap().0, 0..2,);
+        assert_eq!(q.insert(cid(3, 1)).unwrap().unwrap().0.unwrap(), 0..2);
         assert_eq!(q.active_seq(), 2);
     }
 
@@ -238,7 +246,11 @@ mod tests {
         let mut q = CidQueue::new(initial_cid());
         q.insert(cid(2, 0)).unwrap();
         assert_eq!(
-            q.insert(cid(1_000_000, 1_000_000)).unwrap().unwrap().0,
+            q.insert(cid(1_000_000, 1_000_000))
+                .unwrap()
+                .unwrap()
+                .0
+                .unwrap(),
             0..CidQueue::LEN as u64,
         );
         assert_eq!(q.active_seq(), 1_000_000);
@@ -264,9 +276,8 @@ mod tests {
     #[test]
     fn insert_retired() {
         let mut q = CidQueue::new(initial_cid());
-        assert_eq!(
-            q.insert(cid(0, 0)),
-            Ok(None),
+        assert!(
+            matches!(q.insert(cid(0, 0)), Ok(Some((None, _)))),
             "reinserting active CID succeeds"
         );
         assert!(q.next().is_none(), "active CID isn't requeued");

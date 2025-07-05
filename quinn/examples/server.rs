@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
-use proto::crypto::rustls::QuicServerConfig;
+use proto::{crypto::rustls::QuicServerConfig, scheduler::RoundRobinSchedulerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tracing::{error, info, info_span};
 use tracing_futures::Instrument as _;
@@ -37,8 +37,8 @@ struct Opt {
     #[clap(long = "stateless-retry")]
     stateless_retry: bool,
     /// Address to listen on
-    #[clap(long = "listen", default_value = "[::1]:4433")]
-    listen: SocketAddr,
+    #[clap(long = "listen", default_value = "[::1]:4433", action = clap::ArgAction::Append)]
+    listen: Vec<SocketAddr>,
     /// Client address to block
     #[clap(long = "block")]
     block: Option<SocketAddr>,
@@ -128,14 +128,24 @@ async fn run(options: Opt) -> Result<()> {
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto)?));
     let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
     transport_config.max_concurrent_uni_streams(0_u8.into());
+    transport_config
+        .max_additional_paths(1)
+        .packet_scheduler(Arc::new(RoundRobinSchedulerConfig));
 
     let root = Arc::<Path>::from(options.root.clone());
     if !root.exists() {
         bail!("root path does not exist");
     }
 
-    let endpoint = quinn::Endpoint::server(server_config, options.listen)?;
+    let endpoint = quinn::Endpoint::server(server_config, *options.listen.first().unwrap())?;
     eprintln!("listening on {}", endpoint.local_addr()?);
+    // Add additional listen sockets if specified
+    for &addr in &options.listen[1..] {
+        let socket = std::net::UdpSocket::bind(addr)?;
+        let addr = socket.local_addr()?;
+        endpoint.listen(socket)?;
+        eprintln!("listening on {}", addr);
+    }
 
     while let Some(conn) = endpoint.accept().await {
         if options

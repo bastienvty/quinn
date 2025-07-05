@@ -108,7 +108,7 @@ impl CidState {
         // Endpoints SHOULD NOT issue updates of the Retire Prior To field
         // before receiving RETIRE_CONNECTION_ID frames that retire all
         // connection IDs indicated by the previous Retire Prior To value.
-        // https://tools.ietf.org/html/draft-ietf-quic-transport-29#section-5.1.2
+        // https://datatracker.ietf.org/doc/html/rfc9000#section-5.1.2-7
         if !unretired_ids_found {
             // All Cids are retired, `prev_retire_cid_seq` can be assigned to `retire_cid_seq`
             self.prev_retire_seq = self.retire_seq;
@@ -183,9 +183,21 @@ impl CidState {
         self.cid_len
     }
 
+    pub(crate) fn cid_lifetime(&self) -> Option<Duration> {
+        self.cid_lifetime
+    }
+
     /// The value for `retire_prior_to` field in `NEW_CONNECTION_ID` frame
     pub(crate) fn retire_prior_to(&self) -> u64 {
         self.retire_seq
+    }
+
+    pub(crate) fn space(&self, limit: u64) -> u64 {
+        limit.saturating_sub(self.active_seq.len() as u64)
+    }
+
+    pub(crate) fn max_active_seq(&self) -> u64 {
+        *self.active_seq.iter().max().unwrap_or(&0)
     }
 
     #[cfg(test)]
@@ -207,7 +219,11 @@ impl CidState {
     pub(crate) fn assign_retire_seq(&mut self, v: u64) -> u64 {
         // Cannot retire more CIDs than what have been issued
         debug_assert!(v <= *self.active_seq.iter().max().unwrap() + 1);
+        debug_assert!(
+            !(self.prev_retire_seq..self.retire_seq).any(|seq| self.active_seq.contains(&seq))
+        );
         let n = v.checked_sub(self.retire_seq).unwrap();
+        self.prev_retire_seq = self.retire_seq;
         self.retire_seq = v;
         n
     }

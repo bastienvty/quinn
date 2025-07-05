@@ -2,30 +2,37 @@ use bytes::{Bytes, BytesMut};
 use frame::StreamMetaVec;
 use std::{
     cmp,
-    collections::VecDeque,
+    collections::{VecDeque, hash_map::Entry},
     convert::TryFrom,
     fmt, io, mem,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::Arc,
 };
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use rustc_hash::FxHashMap;
+
 use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
-    Dir, Duration, EndpointConfig, Frame, INITIAL_MTU, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
-    MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit, TransportError,
-    TransportErrorCode, VarInt,
+    Dir, Duration, EndpointConfig, Frame, FrameType, INITIAL_MTU, Instant, MAX_CID_SIZE,
+    MAX_STREAM_COUNT, MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit,
+    TransportError, TransportErrorCode, VarInt,
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     coding::BufMutExt,
     config::{ServerConfig, TransportConfig},
+    connection::paths::PathState,
     crypto::{self, KeyPair, Keys, PacketKey},
-    frame::{self, Close, Datagram, FrameStruct, NewConnectionId, NewToken},
+    endpoint::FourTuple,
+    frame::{
+        self, Ack, AckFrequency, ApplicationClose, Close, ConnectionClose, Crypto, Datagram,
+        FrameStruct, NewConnectionId, NewToken, PathAbandon, PathStatus, RetireConnectionId,
+    },
     packet::{
-        FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet,
-        PacketNumber, PartialDecode, SpaceId,
+        Epoch, FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType,
+        Packet, PacketNumber, PartialDecode,
     },
     range_set::ArrayRangeSet,
     shared::{
@@ -59,8 +66,10 @@ mod packet_crypto;
 use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
-pub use paths::RttEstimator;
-use paths::{PathData, PathResponses};
+use paths::PathData;
+pub use paths::{
+    ClosePathError, MaxPathIdError, PathError, PathEvent, PathId, PathStatusType, RttEstimator,
+};
 
 pub(crate) mod qlog;
 
@@ -71,7 +80,7 @@ mod spaces;
 pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
 use spaces::Retransmits;
-use spaces::{PacketNumberFilter, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+use spaces::{PacketNumberSpace, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
 
 mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
@@ -144,17 +153,13 @@ pub struct Connection {
     handshake_cid: ConnectionId,
     /// The CID the peer initially chose, for use during the handshake
     rem_handshake_cid: ConnectionId,
-    /// The "real" local IP address which was was used to receive the initial packet.
-    /// This is only populated for the server case, and if known
-    local_ip: Option<IpAddr>,
-    path: PathData,
+    paths: FxHashMap<PathId, PathState>,
     /// Incremented every time we see a new path
     ///
     /// Stored separately from `path.generation` to account for aborted migrations
-    path_counter: u64,
+    path_migration_counter: FxHashMap<PathId, u64>,
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
-    prev_path: Option<(ConnectionId, PathData)>,
     state: State,
     side: ConnectionSide,
     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
@@ -173,16 +178,22 @@ pub struct Connection {
     /// The value that the server included in the Source Connection ID field of a Retry packet, if
     /// one was received
     retry_src_cid: Option<ConnectionId>,
+    /// Reset tokens per-path for stateless reset detection
+    ///
+    /// Only one token is stored per path ID as only one active CID is supported per path.
+    /// As soon as a new CID becomes active through rotation or retirement, the previously used
+    /// CID is automatically retired.
+    stateless_reset_tokens: FxHashMap<PathId, ResetToken>,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
     /// Whether the spin bit is in use for this connection
     spin_enabled: bool,
     /// Outgoing spin bit state
     spin: bool,
-    /// Packet number spaces: initial, handshake, 1-RTT
+    /// Packet spaces for each epoch and path combination (MPNS)
     spaces: [PacketSpace; 3],
-    /// Highest usable packet number space
-    highest_space: SpaceId,
+    /// Highest usable epoch
+    highest_epoch: Epoch,
     /// 1-RTT keys used prior to a key update
     prev_crypto: Option<PrevCrypto>,
     /// 1-RTT keys to be used for the next key update
@@ -200,26 +211,13 @@ pub struct Connection {
     authentication_failures: u64,
     /// Why the connection was lost, if it has been
     error: Option<ConnectionError>,
-    /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
-    packet_number_filter: PacketNumberFilter,
 
-    //
-    // Queued non-retransmittable 1-RTT data
-    //
-    /// Responses to PATH_CHALLENGE frames
-    path_responses: PathResponses,
     close: bool,
 
     //
     // ACK frequency
     //
     ack_frequency: AckFrequencyState,
-
-    //
-    // Loss Detection
-    //
-    /// The number of times a PTO has been sent without receiving an ack.
-    pto_count: u32,
 
     //
     // Congestion Control
@@ -234,9 +232,9 @@ pub struct Connection {
 
     streams: StreamsState,
     /// Surplus remote CIDs for future use on new paths
-    rem_cids: CidQueue,
+    rem_cids: FxHashMap<PathId, CidQueue>,
     // Attributes of CIDs generated by local peer
-    local_cid_state: CidState,
+    local_cid_states: FxHashMap<PathId, CidState>,
     /// State of the unreliable datagram extension
     datagrams: DatagramState,
     /// Connection level statistics
@@ -245,6 +243,14 @@ pub struct Connection {
     version: u32,
     /// DSCP value used by the connection
     dscp: Option<u8>,
+
+    //
+    // MPQUIC
+    //
+    packet_scheduler: Option<Box<dyn crate::scheduler::PacketScheduler>>,
+    local_max_path_id: PathId,
+    rem_max_path_id: PathId,
+    abandoned_paths: Vec<PathId>, // ArrayRangeSet?
 }
 
 impl Connection {
@@ -254,8 +260,7 @@ impl Connection {
         init_cid: ConnectionId,
         loc_cid: ConnectionId,
         rem_cid: ConnectionId,
-        remote: SocketAddr,
-        local_ip: Option<IpAddr>,
+        addresses: FourTuple,
         crypto: Box<dyn crypto::Session>,
         cid_gen: &dyn ConnectionIdGenerator,
         now: Instant,
@@ -269,32 +274,46 @@ impl Connection {
         let path_validated = side_args.path_validated();
         let connection_side = ConnectionSide::from(side_args);
         let side = connection_side.side();
+        let mut rng = StdRng::from_seed(rng_seed);
+        let initial_path = PathState {
+            data: PathData::new(addresses, allow_mtud, None, 0, now, &config),
+            prev: None,
+        };
+        let initial_path_id = PathId::INITIAL;
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(&init_cid, side)),
-            ..PacketSpace::new(now)
+            ..PacketSpace::new(now, Epoch::Initial, &mut rng)
         };
+        #[cfg(test)]
+        let data_space = match config.deterministic_packet_numbers {
+            false => PacketSpace::new(now, Epoch::Data, &mut rng),
+            true => PacketSpace::new_deterministic(now, Epoch::Data),
+        };
+        #[cfg(not(test))]
+        let data_space = PacketSpace::new(now, Epoch::Data, &mut rng);
         let state = State::Handshake(state::Handshake {
             rem_cid_set: side.is_server(),
             expected_token: Bytes::new(),
             client_hello: None,
         });
-        let mut rng = StdRng::from_seed(rng_seed);
         let mut this = Self {
             endpoint_config,
             crypto,
             handshake_cid: loc_cid,
             rem_handshake_cid: rem_cid,
-            local_cid_state: CidState::new(
-                cid_gen.cid_len(),
-                cid_gen.cid_lifetime(),
-                now,
-                if pref_addr_cid.is_some() { 2 } else { 1 },
-            ),
-            path: PathData::new(remote, allow_mtud, None, 0, now, &config),
-            path_counter: 0,
+            local_cid_states: FxHashMap::from_iter([(
+                initial_path_id,
+                CidState::new(
+                    cid_gen.cid_len(),
+                    cid_gen.cid_lifetime(),
+                    now,
+                    if pref_addr_cid.is_some() { 2 } else { 1 },
+                ),
+            )]),
+
+            paths: FxHashMap::from_iter([(initial_path_id, initial_path)]),
+            path_migration_counter: FxHashMap::from_iter([(initial_path_id, 0)]),
             allow_mtud,
-            local_ip,
-            prev_path: None,
             state,
             side: connection_side,
             zero_rtt_enabled: false,
@@ -311,12 +330,17 @@ impl Connection {
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
             retry_src_cid: None,
+            stateless_reset_tokens: FxHashMap::default(),
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
             spin: false,
-            spaces: [initial_space, PacketSpace::new(now), PacketSpace::new(now)],
-            highest_space: SpaceId::Initial,
+            spaces: [
+                initial_space,
+                PacketSpace::new(now, Epoch::Handshake, &mut rng),
+                data_space,
+            ],
+            highest_epoch: Epoch::Initial,
             prev_crypto: None,
             next_crypto: None,
             accepted_0rtt: false,
@@ -328,22 +352,12 @@ impl Connection {
             timers: TimerTable::default(),
             authentication_failures: 0,
             error: None,
-            #[cfg(test)]
-            packet_number_filter: match config.deterministic_packet_numbers {
-                false => PacketNumberFilter::new(&mut rng),
-                true => PacketNumberFilter::disabled(),
-            },
-            #[cfg(not(test))]
-            packet_number_filter: PacketNumberFilter::new(&mut rng),
 
-            path_responses: PathResponses::default(),
             close: false,
 
             ack_frequency: AckFrequencyState::new(get_max_ack_delay(
                 &TransportParameters::default(),
             )),
-
-            pto_count: 0,
 
             app_limited: false,
             receiving_ecn: false,
@@ -359,14 +373,20 @@ impl Connection {
             ),
             datagrams: DatagramState::default(),
             config,
-            rem_cids: CidQueue::new(rem_cid),
+            rem_cids: FxHashMap::from_iter([(initial_path_id, CidQueue::new(rem_cid))]),
             rng,
             stats: ConnectionStats::default(),
             version,
             dscp,
+            // We don't know yet if multipath is enabled, only after handling the peer parameters
+            // will we be able to determine if we need a packet scheduler.
+            packet_scheduler: None,
+            local_max_path_id: initial_path_id,
+            rem_max_path_id: initial_path_id,
+            abandoned_paths: Vec::new(),
         };
         if path_validated {
-            this.on_path_validated();
+            this.on_initial_path_validated();
         }
         if side.is_client() {
             // Kick off the connection
@@ -374,6 +394,278 @@ impl Connection {
             this.init_0rtt();
         }
         this
+    }
+
+    /// Gets a reference to the [`PathData`] for a [`PathId`]
+    fn path(&self, path_id: PathId) -> Option<&PathData> {
+        self.paths.get(&path_id).map(|path_state| &path_state.data)
+    }
+
+    /// Gets a mutable reference to the [`PathData`] for a [`PathId`]
+    fn path_mut(&mut self, path_id: PathId) -> Option<&mut PathData> {
+        self.paths
+            .get_mut(&path_id)
+            .map(|path_state| &mut path_state.data)
+    }
+
+    /// Gets the [`PathData`] for a known [`PathId`].
+    ///
+    /// Will panic if the path_id does not reference any known path.
+    #[track_caller]
+    fn path_data(&self, path_id: PathId) -> &PathData {
+        &self.paths.get(&path_id).expect("unknown path").data
+    }
+
+    #[track_caller]
+    fn path_data_mut(&mut self, path_id: PathId) -> &mut PathData {
+        &mut self.paths.get_mut(&path_id).expect("unknown path").data
+    }
+
+    fn priority_path(&self) -> Option<PathId> {
+        if !self.multipath_enabled() {
+            return Some(PathId::INITIAL);
+        }
+        for (&path_id, path) in self.paths.iter() {
+            if self.abandoned_paths.contains(&path_id)
+                || Some(path_id) > self.negotiated_max_path_id()
+            {
+                continue;
+            }
+            if path.data.challenge_pending || !path.data.path_responses.is_empty() {
+                return Some(path_id);
+            }
+            // Send PATH_ACK only to the corresponding path or if there is a ping pending requested by
+            // the application
+            if let Some(pns) = self.spaces[Epoch::Data].pns(path_id) {
+                if pns.pending_acks.can_send()
+                    || pns.immediate_ack_pending
+                    || pns.ping_pending.contains(&path_id)
+                {
+                    return Some(path_id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Schedule a path for packet transmission using the configured packet scheduler
+    fn schedule_path(&mut self) -> Option<PathId> {
+        // First handle priority paths (those with pending challenges or ACKs)
+        if let Some(priority_path) = self.priority_path() {
+            return Some(priority_path);
+        }
+
+        // If no packet scheduler is configured, it was not set correctly,
+        // fall back to using the initial path
+        let scheduler = self.packet_scheduler.as_mut()?;
+
+        // Preferring available over backup
+        let mut has_available = false;
+        let mut paths_to_schedule = Vec::new();
+
+        for (&path_id, path) in &self.paths {
+            if !self.abandoned_paths.contains(&path_id) && path.data.validated {
+                let status = path.data.path_status.effective_status();
+                let is_available = matches!(status, PathStatusType::Available);
+
+                if is_available && !has_available {
+                    // First available path found, clear any backup paths
+                    has_available = true;
+                    paths_to_schedule.clear();
+                    paths_to_schedule.push((path_id, &path.data.rtt));
+                } else if is_available == has_available {
+                    paths_to_schedule.push((path_id, &path.data.rtt));
+                }
+            }
+        }
+
+        if paths_to_schedule.is_empty() {
+            return None;
+        }
+
+        // Use the packet scheduler to select the best path
+        scheduler.schedule(paths_to_schedule).ok()
+    }
+
+    fn ensure_path(
+        &mut self,
+        path_id: PathId,
+        local: SocketAddr,
+        remote: SocketAddr,
+        now: Instant,
+        pn: Option<u64>,
+    ) {
+        match self.paths.entry(path_id) {
+            Entry::Vacant(vacant_entry) => {
+                let peer_max_udp_payload_size =
+                    u16::try_from(self.peer_params.max_udp_payload_size.into_inner())
+                        .unwrap_or(u16::MAX);
+                let generation = *self.path_migration_counter.entry(path_id).or_default();
+                let mut data = PathData::new(
+                    FourTuple { remote, local },
+                    self.allow_mtud,
+                    Some(peer_max_udp_payload_size),
+                    generation,
+                    now,
+                    &self.config,
+                );
+
+                data.challenge = Some(self.rng.random());
+                data.challenge_pending = true;
+                vacant_entry.insert(PathState { data, prev: None });
+
+                let mut pn_space = PacketNumberSpace::new(now, Epoch::Data, &mut self.rng);
+                if let Some(pn) = pn {
+                    pn_space.dedup.insert(pn);
+                }
+                self.spaces[Epoch::Data].pns.insert(path_id, pn_space);
+
+                self.timers.set(
+                    Timer::PathValidation(path_id),
+                    now + 3 * self.pto(Epoch::Data, path_id),
+                );
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    /// Returns the current [`PathStatusType`] of a path
+    pub fn path_status(&self, path_id: PathId) -> Result<PathStatusType, ClosePathError> {
+        self.path(path_id)
+            .map(|path| path.path_status.local_status())
+            .ok_or(ClosePathError::AlreadyClosed)
+    }
+
+    /// Sets the current [`PathStatusType`] of a path
+    ///
+    /// Should never be called if multipath is not enabled.
+    /// Returns the previous status on success.
+    pub fn set_path_status(
+        &mut self,
+        path_id: PathId,
+        status: PathStatusType,
+    ) -> Result<PathStatusType, ClosePathError> {
+        match self
+            .path_mut(path_id)
+            .map(|path| path.path_status.set_local_status(status))
+        {
+            Some(prev_status) => {
+                self.spaces[Epoch::Data]
+                    .pending
+                    .path_status_updates
+                    .insert(path_id);
+                Ok(prev_status)
+            }
+            None => Err(ClosePathError::AlreadyClosed),
+        }
+    }
+
+    /// Returns the current remote [`PathStatusType`] of a path
+    pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatusType> {
+        self.path(path_id)
+            .map(|path| path.path_status.remote_status())?
+    }
+
+    /// Opens a new path
+    pub fn open_path(
+        &mut self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        now: Instant,
+    ) -> Result<PathId, PathError> {
+        if !self.multipath_enabled() {
+            return Err(PathError::MultipathNotNegotiated);
+        }
+        if self.side.is_server() {
+            return Err(PathError::ServerNotAllowed);
+        }
+
+        let max_abandoned = self.abandoned_paths.iter().max().copied();
+        let max_used = self.paths.keys().max().copied();
+        let path_id = match max_abandoned.max(max_used) {
+            Some(path_id) => path_id.saturating_add(1u32),
+            None => return Err(PathError::NotFound), // should never happen
+        };
+
+        if Some(path_id) > self.negotiated_max_path_id() {
+            let err =
+                MaxPathIdError::compare(path_id, self.local_max_path_id, self.rem_max_path_id);
+            if matches!(err, MaxPathIdError::Both | MaxPathIdError::Remote) {
+                self.spaces[Epoch::Data].pending.paths_blocked = true;
+            }
+            return Err(PathError::MaxPathIdReached(err));
+        }
+
+        if self.rem_cids.get(&path_id).map(CidQueue::active).is_none() {
+            self.spaces[Epoch::Data]
+                .pending
+                .path_cids_blocked
+                .insert(path_id);
+            return Err(PathError::RemoteCidsExhausted);
+        }
+
+        self.ensure_path(path_id, local, remote, now, None);
+
+        Ok(path_id)
+    }
+
+    /// Sets the local address of a path
+    pub fn set_path_local_address(
+        &mut self,
+        path_id: PathId,
+        local: SocketAddr,
+    ) -> Result<(), PathError> {
+        if !self.multipath_enabled() {
+            return Err(PathError::MultipathNotNegotiated);
+        }
+        let path = self.paths.get_mut(&path_id).ok_or(PathError::NotFound)?;
+        path.data.addresses.local = local;
+        Ok(())
+    }
+
+    /// List of currently active paths
+    pub fn paths(&self) -> Vec<PathId> {
+        self.paths.keys().copied().collect()
+    }
+
+    /// Closes a path
+    ///
+    /// Should never be called if multipath is not enabled or it will simply return `Ok(())`.
+    pub fn close_path(&mut self, now: Instant, path_id: PathId) -> Result<(), ClosePathError> {
+        self.close_path_inner(now, path_id, TransportErrorCode::APPLICATION_ABANDON_PATH)
+    }
+
+    fn close_path_inner(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        error_code: TransportErrorCode,
+    ) -> Result<(), ClosePathError> {
+        if !self.multipath_enabled() {
+            return Ok(());
+        }
+
+        if self.abandoned_paths.contains(&path_id) || Some(path_id) > self.negotiated_max_path_id()
+        {
+            return Err(ClosePathError::AlreadyClosed);
+        }
+
+        if self.paths.keys().count() < 2 && self.paths.contains_key(&path_id) {
+            return Err(ClosePathError::LastPath);
+        }
+
+        self.spaces[Epoch::Data]
+            .pending
+            .path_abandons
+            .insert(path_id, error_code);
+        self.abandoned_paths.push(path_id);
+
+        self.timers.set(
+            Timer::PathNotAbandon(path_id),
+            now + 3 * self.pto_max_path(Epoch::Data),
+        );
+
+        Ok(())
     }
 
     /// Returns the next time at which `handle_timeout` should be called
@@ -432,7 +724,7 @@ impl Connection {
         RecvStream {
             id,
             state: &mut self.streams,
-            pending: &mut self.spaces[SpaceId::Data].pending,
+            pending: &mut self.spaces[Epoch::Data].pending,
         }
     }
 
@@ -443,7 +735,7 @@ impl Connection {
         SendStream {
             id,
             state: &mut self.streams,
-            pending: &mut self.spaces[SpaceId::Data].pending,
+            pending: &mut self.spaces[Epoch::Data].pending,
             conn_state: &self.state,
         }
     }
@@ -457,6 +749,8 @@ impl Connection {
     ///
     /// `max_datagrams` specifies how many datagrams can be returned inside a
     /// single Transmit using GSO. This must be at least 1.
+    ///
+    /// If multipath is enabled, this is where the packet scheduling happens.
     #[must_use]
     pub fn poll_transmit(
         &mut self,
@@ -470,21 +764,32 @@ impl Connection {
             true => max_datagrams,
         };
 
+        // TODO(@bastienvty): Handle other path IDs than 0 or just remove it
+        if let Some(challenge) = self.send_path_challenge(now, PathId(0), buf) {
+            return Some(challenge);
+        }
+
+        // Use packet scheduler to select the best path for transmission
+        let path_id = match self.schedule_path() {
+            Some(path_id) => path_id,
+            None => self.paths.keys().copied().next()?,
+        };
+
+        let has_available_path = self
+            .paths
+            .values()
+            .any(|path| path.data.path_status.effective_status() == PathStatusType::Available);
+
         let mut num_datagrams = 0;
         // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
         // packets, this can be earlier than the start of the current QUIC packet.
         let mut datagram_start = 0;
-        let mut segment_size = usize::from(self.path.current_mtu());
-
-        if let Some(challenge) = self.send_path_challenge(now, buf) {
-            return Some(challenge);
-        }
+        let mut segment_size = usize::from(self.path_data(path_id).current_mtu());
 
         // If we need to send a probe, make sure we have something to send.
-        for space in SpaceId::iter() {
-            let request_immediate_ack =
-                space == SpaceId::Data && self.peer_supports_ack_frequency();
-            self.spaces[space].maybe_queue_probe(request_immediate_ack, &self.streams);
+        for epoch in Epoch::iter() {
+            let request_immediate_ack = epoch == Epoch::Data && self.peer_supports_ack_frequency();
+            self.spaces[epoch].maybe_queue_probe(path_id, request_immediate_ack, &self.streams);
         }
 
         // Check whether we need to send a close message
@@ -506,12 +811,15 @@ impl Connection {
         };
 
         // Check whether we need to send an ACK_FREQUENCY frame
+        // TODO(@bastienvty): Do it for all paths, not just the selected one
         if let Some(config) = &self.config.ack_frequency_config {
-            self.spaces[SpaceId::Data].pending.ack_frequency = self
-                .ack_frequency
-                .should_send_ack_frequency(self.path.rtt.get(), config, &self.peer_params)
-                && self.highest_space == SpaceId::Data
-                && self.peer_supports_ack_frequency();
+            self.spaces[Epoch::Data].pending.ack_frequency =
+                self.ack_frequency.should_send_ack_frequency(
+                    self.path_data(path_id).rtt.get(),
+                    config,
+                    &self.peer_params,
+                ) && self.highest_epoch == Epoch::Data
+                    && self.peer_supports_ack_frequency();
         }
 
         // Reserving capacity can provide more capacity than we asked for. However, we are not
@@ -521,64 +829,117 @@ impl Connection {
 
         let mut coalesce = true;
         let mut builder_storage: Option<PacketBuilder> = None;
-        let mut sent_frames = None;
+        let mut sent_frames = SentFrames::default();
         let mut pad_datagram = false;
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
 
         let mut only_sent_ack = true;
 
-        // Iterate over all spaces and find data to send
-        let mut space_idx = 0;
-        let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
-        // This loop will potentially spend multiple iterations in the same `SpaceId`,
-        // so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
-        while space_idx < spaces.len() {
-            let space_id = spaces[space_idx];
+        // Check if there is at least one active CID to use for sending
+        let Some(rem_cid) = self.rem_cids.get(&path_id).map(CidQueue::active) else {
+            let err = PathError::RemoteCidsExhausted;
+            if !self.abandoned_paths.contains(&path_id) {
+                debug!(?err, %path_id, "no active CID for path");
+                self.events.push_back(Event::Path(PathEvent::LocallyClosed {
+                    id: path_id,
+                    error: err,
+                }));
+                // Locally we should have refused to open this path, the remote should
+                // have given us CIDs for this path before opening it. So we can always
+                // abandon this here.
+                let _ = self.close_path_inner(
+                    now,
+                    path_id,
+                    TransportErrorCode::NO_CID_AVAILABLE_FOR_PATH,
+                );
+                self.spaces[Epoch::Data]
+                    .pending
+                    .path_cids_blocked
+                    .insert(path_id);
+                return None;
+            } else {
+                trace!(?path_id, "remote CIDs retired for abandoned path");
+                return None;
+            }
+        };
+
+        // Iterate over all epochs and find data to send
+        let mut epoch_idx = 0;
+        let epochs = [Epoch::Initial, Epoch::Handshake, Epoch::Data];
+        // This loop will potentially spend multiple iterations in the same `Epoch`,
+        // so we cannot trivially rewrite it to take advantage of `Epoch::iter()`.
+        while epoch_idx < epochs.len() {
+            if self.paths.get(&path_id).is_none() {
+                // The path was removed while processing
+                break;
+            }
+            // Is the path backup when available paths exist?
+            let is_backup = has_available_path
+                && self.path_data(path_id).path_status.effective_status() == PathStatusType::Backup;
+
+            let epoch = epochs[epoch_idx];
             // Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed to
             // be able to send an individual frame at least this large in the next 1-RTT
             // packet. This could be generalized to support every space, but it's only needed to
             // handle large fixed-size frames, which only exist in 1-RTT (application datagrams). We
             // don't account for coalesced packets potentially occupying space because frames can
             // always spill into the next datagram.
-            let pn = self.packet_number_filter.peek(&self.spaces[SpaceId::Data]);
+            let pn = self.spaces[Epoch::Data]
+                .ensure_pns(Epoch::Data, path_id, &mut self.rng)
+                .peek();
             let frame_space_1rtt =
-                segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+                segment_size.saturating_sub(self.predict_1rtt_overhead(Some((pn, path_id))));
 
             // Is there data or a close message to send in this space?
-            let can_send = self.space_can_send(space_id, frame_space_1rtt);
-            if can_send.is_empty() && (!close || self.spaces[space_id].crypto.is_none()) {
-                space_idx += 1;
+            let can_send = self.space_can_send(epoch, path_id, frame_space_1rtt, is_backup);
+            if can_send.is_empty() && (!close || self.spaces[epoch].crypto.is_none()) {
+                epoch_idx += 1;
                 continue;
             }
 
-            let mut ack_eliciting = !self.spaces[space_id].pending.is_empty(&self.streams)
-                || self.spaces[space_id].ping_pending
-                || self.spaces[space_id].immediate_ack_pending;
-            if space_id == SpaceId::Data {
-                ack_eliciting |= self.can_send_1rtt(frame_space_1rtt);
+            // By using `ensure_pns`, we guarantee that the packet number space exists for this epoch and path.
+            // This allows us to safely unwrap `pns_mut` or `pns` later.
+            let mut ack_eliciting = self.spaces[epoch]
+                .ensure_pns(epoch, path_id, &mut self.rng)
+                .ping_pending
+                .contains(&path_id)
+                || self.spaces[epoch]
+                    .ensure_pns(epoch, path_id, &mut self.rng)
+                    .immediate_ack_pending;
+            if !is_backup {
+                ack_eliciting |= !self.spaces[epoch].pending.is_empty(&self.streams)
             }
 
-            pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
+            if epoch == Epoch::Data {
+                let frame = self.can_send_1rtt(path_id, frame_space_1rtt, is_backup);
+                ack_eliciting |= frame.other | frame.path_exclusive;
+            }
+
+            pad_datagram_to_mtu |= epoch == Epoch::Data && self.config.pad_to_mtu;
 
             // Can we append more data into the current buffer?
             // It is not safe to assume that `buf.len()` is the end of the data,
             // since the last packet might not have been finished.
+            // We predict the end of the current packet by checking the `builder_storage`
+            // and `buf` length.
             let buf_end = if let Some(builder) = &builder_storage {
                 buf.len().max(builder.min_size) + builder.tag_len
             } else {
                 buf.len()
             };
 
-            let tag_len = if let Some(ref crypto) = self.spaces[space_id].crypto {
+            let tag_len = if let Some(ref crypto) = self.spaces[epoch].crypto {
                 crypto.packet.local.tag_len()
-            } else if space_id == SpaceId::Data {
+            } else if epoch == Epoch::Data {
                 self.zero_rtt_crypto.as_ref().expect(
                     "sending packets in the application data space requires known 0-RTT or 1-RTT keys",
                 ).packet.tag_len()
             } else {
-                unreachable!("tried to send {:?} packet without keys", space_id)
+                unreachable!("tried to send {:?} packet without keys", epoch)
             };
+
+            // Start a new UDP datagram
             if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
                 // We need to send 1 more datagram and extend the buffer for that.
 
@@ -594,9 +955,10 @@ impl Connection {
                 // for starting another datagram. If there is any anti-amplification
                 // budget left, we always allow a full MTU to be sent
                 // (see https://github.com/quinn-rs/quinn/issues/1082)
-                if self
-                    .path
-                    .anti_amplification_blocked(segment_size as u64 * (num_datagrams as u64) + 1)
+                if self.side.is_server()
+                    && self.path_data(path_id).anti_amplification_blocked(
+                        segment_size as u64 * (num_datagrams as u64) + 1,
+                    )
                 {
                     trace!("blocked by anti-amplification");
                     break;
@@ -604,7 +966,7 @@ impl Connection {
 
                 // Congestion control and pacing checks
                 // Tail loss probes must not be blocked by congestion, or a deadlock could arise
-                if ack_eliciting && self.spaces[space_id].loss_probes == 0 {
+                if ack_eliciting && self.spaces[epoch].pns(path_id).unwrap().loss_probes == 0 {
                     // Assume the current packet will get padded to fill the segment
                     let untracked_bytes = if let Some(builder) = &builder_storage {
                         buf_capacity - builder.partial_encode.start
@@ -614,8 +976,9 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
-                    if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
-                        space_idx += 1;
+                    let path_data = self.path_data_mut(path_id);
+                    if path_data.in_flight.bytes + bytes_to_send >= path_data.congestion.window() {
+                        epoch_idx += 1;
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
                         // blocking loss probes queued for higher spaces.
@@ -624,13 +987,13 @@ impl Connection {
                     }
 
                     // Check whether the next datagram is blocked by pacing
-                    let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.congestion.delay(
-                        smoothed_rtt,
-                        bytes_to_send,
-                        self.path.current_mtu(),
-                        now,
-                    ) {
+                    let smoothed_rtt = path_data.rtt.get();
+                    let current_mtu = path_data.current_mtu();
+                    if let Some(delay) =
+                        path_data
+                            .congestion
+                            .delay(smoothed_rtt, bytes_to_send, current_mtu, now)
+                    {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
@@ -659,6 +1022,9 @@ impl Connection {
                         // the GSO batch would risk failure to recover from a reduction in path
                         // MTU. Loss probes are the only packets for which we might grow
                         // `buf_capacity` by less than `segment_size`.
+                        //
+                        // This is a performance optimization to avoid sending a tiny second packet
+                        // padded nearly full of zeros, or to avoid issues if the path MTU might have shrunk.
                         const MAX_PADDING: usize = 16;
                         let packet_len_unpadded = cmp::max(builder.min_size, buf.len())
                             - datagram_start
@@ -680,7 +1046,7 @@ impl Connection {
                         builder.pad_to(segment_size as u16);
                     }
 
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    builder.finish_and_track(now, self, std::mem::take(&mut sent_frames), buf);
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -697,13 +1063,16 @@ impl Connection {
                         // Check whether the data we planned to send will fit in the reduced segment
                         // size. If not, bail out and leave it for the next GSO batch so we don't
                         // end up trying to send an empty packet. We can't easily compute the right
-                        // segment size before the original call to `space_can_send`, because at
+                        // segment size before the original call to `epoch_can_send`, because at
                         // that time we haven't determined whether we're going to coalesce with the
                         // first datagram or potentially pad it to `MIN_INITIAL_SIZE`.
-                        if space_id == SpaceId::Data {
-                            let frame_space_1rtt =
-                                segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
-                            if self.space_can_send(space_id, frame_space_1rtt).is_empty() {
+                        if epoch == Epoch::Data {
+                            let frame_space_1rtt = segment_size
+                                .saturating_sub(self.predict_1rtt_overhead(Some((pn, path_id))));
+                            if self
+                                .space_can_send(epoch, path_id, frame_space_1rtt, is_backup)
+                                .is_empty()
+                            {
                                 break;
                             }
                         }
@@ -711,16 +1080,17 @@ impl Connection {
                 }
 
                 // Allocate space for another datagram
-                let next_datagram_size_limit = match self.spaces[space_id].loss_probes {
-                    0 => segment_size,
-                    _ => {
-                        self.spaces[space_id].loss_probes -= 1;
-                        // Clamp the datagram to at most the minimum MTU to ensure that loss probes
-                        // can get through and enable recovery even if the path MTU has shrank
-                        // unexpectedly.
-                        std::cmp::min(segment_size, usize::from(INITIAL_MTU))
-                    }
-                };
+                let next_datagram_size_limit =
+                    match self.spaces[epoch].pns(path_id).unwrap().loss_probes {
+                        0 => segment_size,
+                        _ => {
+                            self.spaces[epoch].pns_mut(path_id).unwrap().loss_probes -= 1;
+                            // Clamp the datagram to at most the minimum MTU to ensure that loss probes
+                            // can get through and enable recovery even if the path MTU has shrank
+                            // unexpectedly.
+                            std::cmp::min(segment_size, usize::from(INITIAL_MTU))
+                        }
+                    };
                 buf_capacity += next_datagram_size_limit;
                 if buf.capacity() < buf_capacity {
                     // We reserve the maximum space for sending `max_datagrams` upfront
@@ -748,9 +1118,9 @@ impl Connection {
                 // datagram.
                 // Finish current packet without adding extra padding
                 if let Some(builder) = builder_storage.take() {
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    builder.finish_and_track(now, self, std::mem::take(&mut sent_frames), buf);
                 }
-            }
+            } // end of datagram handling
 
             debug_assert!(buf_capacity - buf.len() >= MIN_PACKET_SPACE);
 
@@ -758,38 +1128,39 @@ impl Connection {
             // From here on, we've determined that a packet will definitely be sent.
             //
 
-            if self.spaces[SpaceId::Initial].crypto.is_some()
-                && space_id == SpaceId::Handshake
+            if self.spaces[Epoch::Initial].crypto.is_some()
+                && epoch == Epoch::Handshake
                 && self.side.is_client()
             {
                 // A client stops both sending and processing Initial packets when it
                 // sends its first Handshake packet.
-                self.discard_space(now, SpaceId::Initial);
+                self.discard_spaces(now, Epoch::Initial, path_id);
             }
             if let Some(ref mut prev) = self.prev_crypto {
                 prev.update_unacked = false;
             }
 
             debug_assert!(
-                builder_storage.is_none() && sent_frames.is_none(),
+                builder_storage.is_none() && sent_frames.is_empty(&self.streams),
                 "Previous packet must have been finished"
             );
 
             let builder = builder_storage.insert(PacketBuilder::new(
                 now,
-                space_id,
-                self.rem_cids.active(),
+                epoch,
+                path_id,
+                rem_cid,
                 buf,
                 buf_capacity,
                 datagram_start,
                 ack_eliciting,
                 self,
             )?);
+            // Coalescing is not allowed after a short-header packet (1-RTT) in the same datagram.
             coalesce = coalesce && !builder.short_header;
 
             // https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
-            pad_datagram |=
-                space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
+            pad_datagram |= epoch == Epoch::Initial && (self.side.is_client() || ack_eliciting);
 
             if close {
                 trace!("sending CONNECTION_CLOSE");
@@ -797,11 +1168,18 @@ impl Connection {
                 // a better approximate on what data has been processed. This is
                 // especially important with ack delay, since the peer might not
                 // have gotten any other ACK for the data earlier on.
-                if !self.spaces[space_id].pending_acks.ranges().is_empty() {
+                if !self.spaces[epoch]
+                    .pns(path_id)
+                    .unwrap()
+                    .pending_acks
+                    .ranges()
+                    .is_empty()
+                {
                     self.populate_acks(
                         now,
+                        path_id,
                         &mut SentFrames::default(),
-                        space_id,
+                        epoch,
                         #[cfg(feature = "recv-ts")]
                         builder.short_header,
                         buf,
@@ -812,17 +1190,19 @@ impl Connection {
                 // to encode the ConnectionClose frame too. However we still have the
                 // check here to prevent crashes if something changes.
                 debug_assert!(
-                    buf.len() + frame::ConnectionClose::SIZE_BOUND < builder.max_size,
+                    buf.len() + ConnectionClose::SIZE_BOUND < builder.max_size,
                     "ACKs should leave space for ConnectionClose"
                 );
-                if buf.len() + frame::ConnectionClose::SIZE_BOUND < builder.max_size {
+                if buf.len() + ConnectionClose::SIZE_BOUND < builder.max_size {
                     let max_frame_size = builder.max_size - buf.len();
                     match self.state {
                         State::Closed(state::Closed { ref reason }) => {
-                            if space_id == SpaceId::Data || reason.is_transport_layer() {
+                            if epoch == Epoch::Data || reason.is_transport_layer() {
                                 reason.encode(buf, max_frame_size)
                             } else {
-                                frame::ConnectionClose {
+                                // If the reason is an application error but we are in Initial or Handshake epoch (which cannot carry application-layer frames), we encode a generic
+                                // CONNECTION_CLOSE frame with APPLICATION_ERROR error code and no reason.
+                                ConnectionClose {
                                     error_code: TransportErrorCode::APPLICATION_ERROR,
                                     frame_type: None,
                                     reason: Bytes::new(),
@@ -830,7 +1210,7 @@ impl Connection {
                                 .encode(buf, max_frame_size)
                             }
                         }
-                        State::Draining => frame::ConnectionClose {
+                        State::Draining => ConnectionClose {
                             error_code: TransportErrorCode::NO_ERROR,
                             frame_type: None,
                             reason: Bytes::new(),
@@ -841,7 +1221,7 @@ impl Connection {
                         ),
                     }
                 }
-                if space_id == self.highest_space {
+                if epoch == self.highest_epoch {
                     // Don't send another close packet
                     self.close = false;
                     // `CONNECTION_CLOSE` is the final packet
@@ -850,30 +1230,35 @@ impl Connection {
                     // Send a close frame in every possible space for robustness, per RFC9000
                     // "Immediate Close during the Handshake". Don't bother trying to send anything
                     // else.
-                    space_idx += 1;
+                    epoch_idx += 1;
                     continue;
                 }
             }
 
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
             // validation can occur while the link is saturated.
-            if space_id == SpaceId::Data && num_datagrams == 1 {
-                if let Some((token, remote)) = self.path_responses.pop_off_path(self.path.remote) {
+            if epoch == Epoch::Data && num_datagrams == 1 {
+                let path_data = self.path_data_mut(path_id);
+                let local = path_data.addresses.local;
+                if let Some((token, remote)) = path_data
+                    .path_responses
+                    .pop_off_path(path_data.addresses.remote)
+                {
                     // `unwrap` guaranteed to succeed because `builder_storage` was populated just
                     // above.
                     let mut builder = builder_storage.take().unwrap();
                     trace!("PATH_RESPONSE {:08x} (off-path)", token);
-                    buf.write(frame::FrameType::PATH_RESPONSE);
+                    buf.write(FrameType::PATH_RESPONSE);
                     buf.write(token);
                     self.stats.frame_tx.path_response += 1;
                     builder.pad_to(MIN_INITIAL_SIZE);
                     builder.finish_and_track(
                         now,
                         self,
-                        Some(SentFrames {
+                        SentFrames {
                             non_retransmits: true,
                             ..SentFrames::default()
-                        }),
+                        },
                         buf,
                     );
                     self.stats.udp_tx.on_sent(1, buf.len());
@@ -883,14 +1268,17 @@ impl Connection {
                         dscp: self.dscp,
                         ecn: None,
                         segment_size: None,
-                        src_ip: self.local_ip,
+                        source: local, // TODO: check if coherent
+                        path_id,
                     });
                 }
             }
 
             let sent = self.populate_packet(
                 now,
-                space_id,
+                epoch,
+                path_id,
+                is_backup,
                 buf,
                 builder.max_size,
                 builder.exact_number,
@@ -909,23 +1297,29 @@ impl Connection {
                 !(sent.is_ack_only(&self.streams)
                     && !can_send.acks
                     && can_send.other
-                    && (buf_capacity - builder.datagram_start) == self.path.current_mtu() as usize
+                    && can_send.path_exclusive
+                    && (buf_capacity - builder.datagram_start)
+                        == self.paths.get(&path_id).unwrap().data.current_mtu() as usize
                     && self.datagrams.outgoing.is_empty()),
                 "SendableFrames was {can_send:?}, but only ACKs have been written"
             );
             pad_datagram |= sent.requires_padding;
 
             if sent.largest_acked.is_some() {
-                self.spaces[space_id].pending_acks.acks_sent();
-                self.timers.stop(Timer::MaxAckDelay);
+                self.spaces[epoch]
+                    .pns_mut(path_id)
+                    .unwrap()
+                    .pending_acks
+                    .acks_sent();
+                self.timers.stop(Timer::MaxAckDelay(path_id));
             }
 
             // Keep information about the packet around until it gets finalized
-            sent_frames = Some(sent);
+            sent_frames = sent;
 
-            // Don't increment space_idx.
-            // We stay in the current space and check if there is more data to send.
-        }
+            // Don't increment epoch_idx.
+            // We stay in the current epoch and check if there is more data to send.
+        } // End of epochs loop
 
         // Finish the last packet
         if let Some(mut builder) = builder_storage {
@@ -944,41 +1338,54 @@ impl Connection {
 
             let last_packet_number = builder.exact_number;
             builder.finish_and_track(now, self, sent_frames, buf);
-            self.path
+            // safe as we ensured it above
+            let path_data = &mut self.paths.get_mut(&path_id).unwrap().data;
+            path_data
                 .congestion
                 .on_sent(now, buf.len() as u64, last_packet_number);
 
             self.config.qlog_sink.emit_recovery_metrics(
-                self.pto_count,
-                &mut self.path,
+                path_data.pto_count,
+                path_data,
                 now,
                 self.orig_rem_cid,
             );
         }
 
-        // TODO consider non ack_eliciting packet as app_limited
+        // Nothing to send
+        // TODO: consider non ack_eliciting packet as app_limited
         self.app_limited = (only_sent_ack || buf.is_empty()) && !congestion_blocked;
         if self.app_limited {
-            if let Some(number) = self.spaces[SpaceId::Data].largest_acked_packet {
-                self.path.rate_sampler.on_app_limited(number);
+            if let Some(pns) = self.spaces[Epoch::Data].pns(path_id) {
+                if let Some(number) = pns.largest_acked_packet {
+                    self.path_data_mut(path_id)
+                        .rate_sampler
+                        .on_app_limited(number);
+                }
             }
         }
 
         // Send MTU probe if necessary
         if buf.is_empty() && self.state.is_established() {
-            let space_id = SpaceId::Data;
+            let epoch = Epoch::Data;
+            let Some(pns) = self.spaces[epoch].pns(path_id) else {
+                return None;
+            };
+
+            let next_pn = pns.peek();
             let probe_size = self
-                .path
+                .path_data_mut(path_id)
                 .mtud
-                .poll_transmit(now, self.packet_number_filter.peek(&self.spaces[space_id]))?;
+                .poll_transmit(now, next_pn)?;
 
             let buf_capacity = probe_size as usize;
             buf.reserve(buf_capacity);
 
             let mut builder = PacketBuilder::new(
                 now,
-                space_id,
-                self.rem_cids.active(),
+                epoch,
+                path_id,
+                rem_cid,
                 buf,
                 buf_capacity,
                 0,
@@ -987,12 +1394,14 @@ impl Connection {
             )?;
 
             // We implement MTU probes as ping packets padded up to the probe size
-            buf.write(frame::FrameType::PING);
+            trace!("PING");
+            buf.write(FrameType::PING);
             self.stats.frame_tx.ping += 1;
 
             // If supported by the peer, we want no delays to the probe's ACK
             if self.peer_supports_ack_frequency() {
-                buf.write(frame::FrameType::IMMEDIATE_ACK);
+                trace!("IMMEDIATE_ACK");
+                buf.write(FrameType::IMMEDIATE_ACK);
                 self.stats.frame_tx.immediate_ack += 1;
             }
 
@@ -1001,9 +1410,13 @@ impl Connection {
                 non_retransmits: true,
                 ..Default::default()
             };
-            builder.finish_and_track(now, self, Some(sent_frames), buf);
+            builder.finish_and_track(now, self, sent_frames, buf);
 
-            self.stats.path.sent_plpmtud_probes += 1;
+            self.stats
+                .paths
+                .entry(path_id)
+                .or_default()
+                .sent_plpmtud_probes += 1;
             num_datagrams = 1;
 
             trace!(?probe_size, "writing MTUD probe");
@@ -1014,15 +1427,17 @@ impl Connection {
         }
 
         trace!("sending {} bytes in {} datagrams", buf.len(), num_datagrams);
-        self.path.total_sent = self.path.total_sent.saturating_add(buf.len() as u64);
-
         self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
+        let dscp = self.dscp;
+
+        let path_data = self.path_data_mut(path_id);
+        path_data.total_sent = path_data.total_sent.saturating_add(buf.len() as u64);
 
         Some(Transmit {
-            destination: self.path.remote,
+            destination: path_data.addresses.remote,
             size: buf.len(),
-            dscp: self.dscp,
-            ecn: if self.path.sending_ecn {
+            dscp,
+            ecn: if path_data.sending_ecn {
                 Some(EcnCodepoint::Ect0)
             } else {
                 None
@@ -1031,13 +1446,19 @@ impl Connection {
                 1 => None,
                 _ => Some(segment_size),
             },
-            src_ip: self.local_ip,
+            source: path_data.addresses.local,
+            path_id,
         })
     }
 
     /// Send PATH_CHALLENGE for a previous path if necessary
-    fn send_path_challenge(&mut self, now: Instant, buf: &mut Vec<u8>) -> Option<Transmit> {
-        let (prev_cid, prev_path) = self.prev_path.as_mut()?;
+    fn send_path_challenge(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        buf: &mut Vec<u8>,
+    ) -> Option<Transmit> {
+        let (prev_cid, prev_path) = self.paths.get_mut(&path_id)?.prev.as_mut()?;
         if !prev_path.challenge_pending {
             return None;
         }
@@ -1045,10 +1466,11 @@ impl Connection {
         let token = prev_path
             .challenge
             .expect("previous path challenge pending without token");
-        let destination = prev_path.remote;
+        let destination = prev_path.addresses.remote;
+        let source = prev_path.addresses.local;
         debug_assert_eq!(
-            self.highest_space,
-            SpaceId::Data,
+            self.highest_epoch,
+            Epoch::Data,
             "PATH_CHALLENGE queued without 1-RTT keys"
         );
         buf.reserve(MIN_INITIAL_SIZE as usize);
@@ -1062,7 +1484,8 @@ impl Connection {
         // this is sent first.
         let mut builder = PacketBuilder::new(
             now,
-            SpaceId::Data,
+            Epoch::Data,
+            path_id,
             *prev_cid,
             buf,
             buf_capacity,
@@ -1071,7 +1494,7 @@ impl Connection {
             self,
         )?;
         trace!("validating previous path with PATH_CHALLENGE {:08x}", token);
-        buf.write(frame::FrameType::PATH_CHALLENGE);
+        buf.write(FrameType::PATH_CHALLENGE);
         buf.write(token);
         self.stats.frame_tx.path_challenge += 1;
 
@@ -1090,24 +1513,30 @@ impl Connection {
             dscp: self.dscp,
             ecn: None,
             segment_size: None,
-            src_ip: self.local_ip,
+            source,
+            path_id,
         })
     }
 
-    /// Indicate what types of frames are ready to send for the given space
-    fn space_can_send(&self, space_id: SpaceId, frame_space_1rtt: usize) -> SendableFrames {
-        if self.spaces[space_id].crypto.is_none()
-            && (space_id != SpaceId::Data
-                || self.zero_rtt_crypto.is_none()
-                || self.side.is_server())
+    /// Indicate what types of frames are ready to send for the given epoch
+    fn space_can_send(
+        &self,
+        epoch: Epoch,
+        path_id: PathId,
+        frame_space_1rtt: usize,
+        is_backup: bool,
+    ) -> SendableFrames {
+        if self.spaces[epoch].crypto.is_none()
+            && (epoch != Epoch::Data || self.zero_rtt_crypto.is_none() || self.side.is_server())
         {
-            // No keys available for this space
+            // No keys available for this epoch
             return SendableFrames::empty();
         }
-        let mut can_send = self.spaces[space_id].can_send(&self.streams);
-        if space_id == SpaceId::Data {
-            can_send.other |= self.can_send_1rtt(frame_space_1rtt);
+        let mut can_send = self.spaces[epoch].can_send(path_id, &self.streams, is_backup);
+        if epoch == Epoch::Data {
+            can_send |= self.can_send_1rtt(path_id, frame_space_1rtt, is_backup);
         }
+
         can_send
     }
 
@@ -1121,7 +1550,8 @@ impl Connection {
         match event.0 {
             Datagram(DatagramConnectionEvent {
                 now,
-                remote,
+                path_id,
+                addresses,
                 ecn,
                 first_decode,
                 remaining,
@@ -1129,32 +1559,47 @@ impl Connection {
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
-                if remote != self.path.remote && !self.side.remote_may_migrate() {
-                    trace!("discarding packet from unrecognized peer {}", remote);
-                    return;
+                if let Some(known_remote) =
+                    self.paths.get(&path_id).map(|p| p.data.addresses.remote)
+                {
+                    if addresses.remote != known_remote && !self.side.remote_may_migrate() {
+                        trace!(
+                            "discarding packet from unrecognized peer {}",
+                            addresses.remote
+                        );
+                        return;
+                    }
                 }
 
-                let was_anti_amplification_blocked = self.path.anti_amplification_blocked(1);
+                let was_anti_amplification_blocked = self
+                    .path(path_id)
+                    .map_or(true, |path| path.anti_amplification_blocked(1));
 
                 self.stats.udp_rx.datagrams += 1;
                 self.stats.udp_rx.bytes += first_decode.len() as u64;
                 let data_len = first_decode.len();
 
-                self.handle_decode(now, remote, ecn, first_decode);
+                self.handle_decode(now, addresses, path_id, ecn, first_decode);
                 // The current `path` might have changed inside `handle_decode`,
                 // since the packet could have triggered a migration. Make sure
                 // the data received is accounted for the most recent path by accessing
                 // `path` after `handle_decode`.
-                self.path.total_recvd = self.path.total_recvd.saturating_add(data_len as u64);
+                if let Some(path_data) = self.path_mut(path_id) {
+                    path_data.total_recvd = path_data.total_recvd.saturating_add(data_len as u64);
+                } else {
+                    return; // Should never happen
+                }
 
                 if let Some(data) = remaining {
                     self.stats.udp_rx.bytes += data.len() as u64;
-                    self.handle_coalesced(now, remote, ecn, data);
+                    self.handle_coalesced(now, addresses.remote, path_id, ecn, data);
                 }
 
+                // safe because path exists if we are here
+                let path = &mut self.paths.get_mut(&path_id).unwrap().data;
                 self.config.qlog_sink.emit_recovery_metrics(
-                    self.pto_count,
-                    &mut self.path,
+                    path.pto_count,
+                    path,
                     now,
                     self.orig_rem_cid,
                 );
@@ -1163,21 +1608,52 @@ impl Connection {
                     // A prior attempt to set the loss detection timer may have failed due to
                     // anti-amplification, so ensure it's set now. Prevents a handshake deadlock if
                     // the server's first flight is lost.
-                    self.set_loss_detection_timer(now);
+                    self.set_loss_detection_timer(now, path_id);
                 }
             }
             NewIdentifiers(ids, now) => {
-                self.local_cid_state.new_cids(&ids, now);
+                // All CIDs in this event share the same path_id
+                let path_id = if let Some(first_cid) = ids.first() {
+                    let path_id = first_cid.path_id;
+
+                    // Get cid_len and cid_lifetime from an existing CidState
+                    // There should always be at least one
+                    let (cid_len, cid_lifetime) = {
+                        let existing_state = self
+                            .local_cid_states
+                            .values()
+                            .next()
+                            .expect("local_cid_state should always have at least one entry");
+                        (existing_state.cid_len(), existing_state.cid_lifetime())
+                    };
+
+                    let cid_state = self.local_cid_states.entry(path_id).or_insert_with(|| {
+                        CidState::new(
+                            cid_len,
+                            cid_lifetime,
+                            now,
+                            0, // No CIDs issued yet for this new path
+                        )
+                    });
+                    cid_state.new_cids(&ids, now);
+
+                    path_id
+                } else {
+                    // Handle case where ids is empty (should never happen)
+                    warn!("Handle NewIdentifiers with empty ids");
+                    PathId::INITIAL
+                };
+
                 ids.into_iter().rev().for_each(|frame| {
-                    self.spaces[SpaceId::Data].pending.new_cids.push(frame);
+                    self.spaces[Epoch::Data].pending.new_cids.push(frame);
                 });
                 // Update Timer::PushNewCid
                 if self
                     .timers
-                    .get(Timer::PushNewCid)
+                    .get(Timer::PushNewCid(path_id))
                     .map_or(true, |x| x <= now)
                 {
-                    self.reset_cid_retirement();
+                    self.reset_cid_retirement(path_id);
                 }
             }
         }
@@ -1193,13 +1669,15 @@ impl Connection {
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
-        for &timer in &Timer::VALUES {
-            if !self.timers.is_expired(timer, now) {
-                continue;
-            }
-            self.timers.stop(timer);
-            trace!(timer = ?timer, "timeout");
-            match timer {
+        // Process expired timers
+        while let Some(expired_timer) = self
+            .timers
+            .into_iter()
+            .find_map(|(&timer, &time)| (time <= now).then_some(timer))
+        {
+            self.timers.stop(expired_timer);
+            trace!(timer = ?expired_timer, "timeout");
+            match expired_timer {
                 Timer::Close => {
                     self.state = State::Drained;
                     self.endpoint_events.push_back(EndpointEventInner::Drained);
@@ -1208,61 +1686,113 @@ impl Connection {
                     self.kill(ConnectionError::TimedOut);
                 }
                 Timer::KeepAlive => {
-                    trace!("sending keep-alive");
-                    self.ping();
+                    let path_id = self.paths.keys().next().copied().unwrap_or(PathId::INITIAL);
+                    trace!("sending keep-alive on path {}", path_id);
+                    self.ping_on_path(path_id);
                 }
-                Timer::LossDetection => {
-                    self.on_loss_detection_timeout(now);
+                Timer::LossDetection(path_id) => {
+                    self.on_loss_detection_timeout(now, path_id);
 
-                    self.config.qlog_sink.emit_recovery_metrics(
-                        self.pto_count,
-                        &mut self.path,
-                        now,
-                        self.orig_rem_cid,
-                    );
+                    if let Some(path) = self.paths.get_mut(&path_id) {
+                        self.config.qlog_sink.emit_recovery_metrics(
+                            path.data.pto_count,
+                            &mut path.data,
+                            now,
+                            self.orig_rem_cid,
+                        );
+                    }
                 }
                 Timer::KeyDiscard => {
                     self.zero_rtt_crypto = None;
                     self.prev_crypto = None;
                 }
-                Timer::PathValidation => {
+                Timer::PathValidation(path_id) => {
+                    let Some(path) = self.paths.get_mut(&path_id) else {
+                        continue;
+                    };
                     debug!("path validation failed");
-                    if let Some((_, prev)) = self.prev_path.take() {
-                        self.path = prev;
+                    if let Some((_, prev)) = path.prev.take() {
+                        path.data = prev;
+                    } else {
+                        self.events.push_back(Event::Path(PathEvent::LocallyClosed {
+                            id: path_id,
+                            error: PathError::ValidationFailed,
+                        }));
                     }
-                    self.path.challenge = None;
-                    self.path.challenge_pending = false;
+                    path.data.challenge = None;
+                    path.data.challenge_pending = false;
+                    if path_id != PathId::INITIAL {
+                        let _ = self.close_path_inner(
+                            now,
+                            path_id,
+                            TransportErrorCode::PATH_UNSTABLE_OR_POOR,
+                        );
+                    }
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
-                Timer::PushNewCid => {
+                Timer::PushNewCid(path_id) => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
-                    let num_new_cid = self.local_cid_state.on_cid_timeout().into();
-                    if !self.state.is_closed() {
-                        trace!(
-                            "push a new cid to peer RETIRE_PRIOR_TO field {}",
-                            self.local_cid_state.retire_prior_to()
-                        );
-                        self.endpoint_events
-                            .push_back(EndpointEventInner::NeedIdentifiers(now, num_new_cid));
+                    if let Some(cid_state) = self.local_cid_states.get_mut(&path_id) {
+                        let num_new_cid = cid_state.on_cid_timeout().into();
+                        if !self.state.is_closed() {
+                            trace!(
+                                "push a new cid to peer for path ID {} RETIRE_PRIOR_TO field {}",
+                                path_id,
+                                cid_state.retire_prior_to()
+                            );
+                            self.endpoint_events
+                                .push_back(EndpointEventInner::NeedIdentifiers(
+                                    now,
+                                    path_id,
+                                    num_new_cid,
+                                ));
+                        }
+                    } else {
+                        warn!("no CidState for path ID {}", path_id);
                     }
                 }
-                Timer::MaxAckDelay => {
-                    trace!("max ack delay reached");
+                Timer::MaxAckDelay(path_id) => {
+                    trace!("max ack delay reached on path {path_id}");
                     // This timer is only armed in the Data space
-                    self.spaces[SpaceId::Data]
+                    self.spaces[Epoch::Data]
+                        .ensure_pns(self.highest_epoch, path_id, &mut self.rng)
                         .pending_acks
                         .on_max_ack_delay_timeout()
                 }
-                Timer::BlackHoleDetection => {
-                    if self.path.mtud.confirm_black_hole(now) {
-                        self.stats.path.black_holes_detected += 1;
-                        self.path
-                            .congestion
-                            .on_mtu_update(self.path.mtud.current_mtu());
-                        if let Some(max_datagram_size) = self.datagrams().max_size() {
-                            self.datagrams.drop_oversized(max_datagram_size);
+                Timer::BlackHoleDetection(path_id) => {
+                    if let Some(path) = self.paths.get_mut(&path_id) {
+                        if path.data.mtud.confirm_black_hole(now) {
+                            path.data
+                                .congestion
+                                .on_mtu_update(path.data.mtud.current_mtu());
+                            if let Some(max_datagram_size) =
+                                self.datagrams().max_size(Some(path_id))
+                            {
+                                self.datagrams.drop_oversized(max_datagram_size);
+                            }
+                            self.stats
+                                .paths
+                                .get_mut(&path_id)
+                                .unwrap() // safe: we just created the entry above
+                                .black_holes_detected += 1;
                         }
                     }
+                }
+                Timer::PathAbandon(path_id) => {
+                    trace!("Path Id {path_id} abandoned");
+                    self.drop_path_state(path_id, now);
+                }
+                Timer::PathNotAbandon(path_id) => {
+                    trace!(
+                        "Path ID {path_id} did not receive the required PATH_ABANDON frame to confirm the closure"
+                    );
+                    let reason = Close::Connection(frame::ConnectionClose {
+                        error_code: TransportErrorCode::PROTOCOL_VIOLATION,
+                        frame_type: Some(FrameType::PATH_ABANDON),
+                        reason: Bytes::from_static(b"peer never confirmed path abandonment"),
+                    });
+                    self.close_inner(now, reason.clone());
+                    self.error = Some(reason.into());
                 }
             }
         }
@@ -1282,7 +1812,7 @@ impl Connection {
     pub fn close(&mut self, now: Instant, error_code: VarInt, reason: Bytes) {
         self.close_inner(
             now,
-            Close::Application(frame::ApplicationClose { error_code, reason }),
+            Close::Application(ApplicationClose { error_code, reason }),
         )
     }
 
@@ -1302,24 +1832,36 @@ impl Connection {
     }
 
     /// Returns connection statistics
-    pub fn stats(&self) -> ConnectionStats {
-        let mut stats = self.stats;
-        stats.path.rtt = self.path.rtt.get();
-        stats.path.cwnd = self.path.congestion.window();
-        stats.path.pacing_rate = self.path.congestion.pacing_rate(self.path.rtt.get());
-        stats.path.delivery_rate = self.path.rate_sampler.delivery_rate();
-        stats.path.current_mtu = self.path.mtud.current_mtu();
-        stats.queued_datagrams = self.datagrams.outgoing.len();
-        stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
+    pub fn stats(&mut self) -> ConnectionStats {
+        for (path_id, path) in self.paths.iter() {
+            let stat = self.stats.paths.entry(*path_id).or_default();
+            stat.rtt = path.data.rtt.get();
+            stat.cwnd = path.data.congestion.window();
+            stat.pacing_rate = path.data.congestion.pacing_rate(path.data.rtt.get());
+            stat.delivery_rate = path.data.rate_sampler.delivery_rate();
+            stat.current_mtu = path.data.mtud.current_mtu();
+        }
 
-        stats
+        self.stats.queued_datagrams = self.datagrams.outgoing.len();
+        self.stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
+
+        self.stats.clone()
     }
 
-    /// Ping the remote endpoint
+    /// Ping the remote endpoint through path 0
     ///
     /// Causes an ACK-eliciting packet to be transmitted.
     pub fn ping(&mut self) {
-        self.spaces[self.highest_space].ping_pending = true;
+        self.ping_on_path(PathId::INITIAL);
+    }
+
+    /// Ping the remote endpoint through a specific path
+    pub fn ping_on_path(&mut self, path_id: PathId) {
+        if let Some(space) = self.spaces[self.highest_epoch].pns_mut(path_id) {
+            space.ping_pending.insert(path_id);
+        } else {
+            trace!("PING: No PacketNumberSpace for path ID {}", path_id);
+        }
     }
 
     /// Update traffic keys spontaneously
@@ -1392,7 +1934,7 @@ impl Connection {
 
     /// Whether there are any pending retransmits
     pub fn has_pending_retransmits(&self) -> bool {
-        !self.spaces[SpaceId::Data].pending.is_empty(&self.streams)
+        !self.spaces[Epoch::Data].pending.is_empty(&self.streams)
     }
 
     /// Look up whether we're the client or server of this Connection
@@ -1400,32 +1942,87 @@ impl Connection {
         self.side.side()
     }
 
-    /// The latest socket address for this connection's peer
-    pub fn remote_address(&self) -> SocketAddr {
-        self.path.remote
+    /// Check if multipath extension is enabled for this connection
+    ///
+    /// Returns `true` if BOTH local and peer endpoints have advertised support for multipath QUIC
+    /// by including the `initial_max_path_id` transport parameter
+    pub fn multipath_enabled(&self) -> bool {
+        self.config.multipath_enabled() && self.peer_params.multipath_enabled()
     }
 
-    /// The local IP address which was used when the peer established
-    /// the connection
+    /// Get the maximum path ID if multipath is enabled
     ///
-    /// This can be different from the address the endpoint is bound to, in case
-    /// the endpoint is bound to a wildcard address like `0.0.0.0` or `::`.
+    /// Returns `Some(PathId)` if multipath is enabled, `None` otherwise.
+    /// The returned value is the minimum of local and peer max path IDs.
+    pub fn negotiated_max_path_id(&self) -> Option<PathId> {
+        self.multipath_enabled()
+            .then(|| self.local_max_path_id.min(self.rem_max_path_id))
+    }
+
+    /// The remote socket address for a path, or the first available path if none specified
     ///
-    /// This will return `None` for clients, or when no `local_ip` was passed to
-    /// [`Endpoint::handle()`](crate::Endpoint::handle) for the datagrams establishing this
-    /// connection.
-    pub fn local_ip(&self) -> Option<IpAddr> {
-        self.local_ip
+    /// If `path_id` is `None`, returns the remote address of the first available path.
+    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
+    pub fn remote_address(&self, path_id: Option<PathId>) -> Result<SocketAddr, PathError> {
+        match path_id {
+            Some(path) => self
+                .paths
+                .get(&path)
+                .map(|p| p.data.addresses.remote)
+                .ok_or(PathError::NotFound),
+            None => Ok(self.paths.values().next().unwrap().data.addresses.remote),
+        }
+    }
+
+    /// The local socket address for a path, or the first available path if none specified
+    ///
+    /// If `path_id` is `None`, returns the local address of the first available path.
+    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`).
+    pub fn local_address(&self, path_id: Option<PathId>) -> Result<SocketAddr, PathError> {
+        match path_id {
+            Some(id) => self
+                .paths
+                .get(&id)
+                .map(|p| p.data.addresses.local)
+                .ok_or(PathError::NotFound),
+            // Safe, there is always at least one path
+            None => Ok(self.paths.values().next().unwrap().data.addresses.local),
+        }
     }
 
     /// Current best estimate of this connection's latency (round-trip-time)
-    pub fn rtt(&self) -> Duration {
-        self.path.rtt.get()
+    ///
+    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
+    /// If `path_id` is `None`, returns the minimum RTT among all available paths.
+    pub fn rtt(&self, path_id: Option<PathId>) -> Result<Duration, PathError> {
+        match path_id {
+            Some(id) => self
+                .paths
+                .get(&id)
+                .map(|p| p.data.rtt.get())
+                .ok_or(PathError::NotFound),
+            None => Ok(self
+                .paths
+                .values()
+                .map(|p| p.data.rtt.get())
+                .min()
+                .unwrap_or_default()),
+        }
     }
 
     /// Current state of this connection's congestion controller, for debugging purposes
-    pub fn congestion_state(&self) -> &dyn Controller {
-        self.path.congestion.as_ref()
+    ///
+    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
+    /// If `path_id` is `None`, returns the congestion state of the first available path.
+    pub fn congestion_state(&self, path_id: Option<PathId>) -> Result<&dyn Controller, PathError> {
+        match path_id {
+            Some(id) => self
+                .paths
+                .get(&id)
+                .map(|p| p.data.congestion.as_ref())
+                .ok_or(PathError::NotFound),
+            None => Ok(self.paths.values().next().unwrap().data.congestion.as_ref()),
+        }
     }
 
     /// Resets path-specific settings.
@@ -1438,8 +2035,10 @@ impl Connection {
     /// state of these subsystems is no longer valid or optimal. In this case it might be
     /// faster or reduce loss to settle on optimal values by restarting from the initial
     /// configuration in the [`TransportConfig`].
-    pub fn path_changed(&mut self, now: Instant) {
-        self.path.reset(now, &self.config);
+    pub fn path_changed(&mut self, now: Instant, path_id: PathId) {
+        if let Some(path) = self.paths.get_mut(&path_id) {
+            path.data.reset(now, &self.config);
+        }
     }
 
     /// Modify the number of remotely initiated streams that may be concurrently open
@@ -1450,7 +2049,7 @@ impl Connection {
         self.streams.set_max_concurrent(dir, count);
         // If the limit was reduced, then a flow control update previously deemed insignificant may
         // now be significant.
-        let pending = &mut self.spaces[SpaceId::Data].pending;
+        let pending = &mut self.spaces[Epoch::Data].pending;
         self.streams.queue_max_stream_id(pending);
     }
 
@@ -1471,31 +2070,62 @@ impl Connection {
     /// See [`TransportConfig::receive_window()`]
     pub fn set_receive_window(&mut self, receive_window: VarInt) {
         if self.streams.set_receive_window(receive_window) {
-            self.spaces[SpaceId::Data].pending.max_data = true;
+            self.spaces[Epoch::Data].pending.max_data = true;
+        }
+    }
+
+    /// Get the local maximum path ID
+    pub fn local_max_path_id(&self) -> PathId {
+        self.local_max_path_id
+    }
+
+    /// Get the remote maximum path ID
+    pub fn remote_max_path_id(&self) -> PathId {
+        self.rem_max_path_id
+    }
+
+    /// Increases the maximum number of paths that a connection can use.
+    ///
+    /// If multipath is not enabled or that the `path_id` given is lower than the current
+    /// maximum, this will have no effect.
+    pub fn set_max_path_id(&mut self, now: Instant, path_id: PathId) {
+        if self.multipath_enabled() && path_id > self.local_max_path_id {
+            let old_max = self.local_max_path_id.0;
+            self.local_max_path_id = path_id;
+            self.spaces[Epoch::Data].pending.max_path_id = true;
+            self.issue_first_path_cids(
+                now,
+                PathId(old_max + 1),
+                self.negotiated_max_path_id().unwrap(), // safe: multipath is enabled
+            );
         }
     }
 
     fn on_ack_received(
         &mut self,
         now: Instant,
-        space: SpaceId,
-        ack: frame::Ack,
+        epoch: Epoch,
+        ack: Ack,
     ) -> Result<(), TransportError> {
-        if ack.largest >= self.spaces[space].next_packet_number {
+        // TODO(@bastienvty): What if path ID 0 is abandoned?
+        let path_id = ack.path_id.unwrap_or_default();
+        // One `ensure_pns` call is enough, because the PNS is guaranteed to exist
+        if ack.largest
+            >= self.spaces[epoch]
+                .ensure_pns(epoch, path_id, &mut self.rng)
+                .next_packet_number
+        {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
         let new_largest = {
-            let space = &mut self.spaces[space];
-            if space
-                .largest_acked_packet
-                .map_or(true, |pn| ack.largest > pn)
-            {
-                space.largest_acked_packet = Some(ack.largest);
-                if let Some(info) = space.sent_packets.get(&ack.largest) {
+            let pns = self.spaces[epoch].pns_mut(path_id).unwrap();
+            if pns.largest_acked_packet.map_or(true, |pn| ack.largest > pn) {
+                pns.largest_acked_packet = Some(ack.largest);
+                if let Some(info) = pns.sent_packets.get(&ack.largest) {
                     // This should always succeed, but a misbehaving peer might ACK a packet we
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
-                    space.largest_acked_packet_sent = info.time_sent;
+                    pns.largest_acked_packet_sent = info.time_sent;
                 }
                 true
             } else {
@@ -1504,10 +2134,20 @@ impl Connection {
         };
 
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+        // We can use `unwrap()` here because we know the PNS exists since we called `ensure_pns()`
+        // above.
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
-            self.packet_number_filter.check_ack(space, range.clone())?;
-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
+            self.spaces[epoch]
+                .pns(path_id)
+                .unwrap()
+                .check_ack(range.clone())?;
+            for (&pn, _) in self.spaces[epoch]
+                .pns(path_id)
+                .unwrap()
+                .sent_packets
+                .range(range)
+            {
                 newly_acked.insert_one(pn);
             }
         }
@@ -1516,7 +2156,7 @@ impl Connection {
             return Ok(());
         }
 
-        let ack_delay = if space != SpaceId::Data {
+        let ack_delay = if epoch != Epoch::Data {
             Duration::from_micros(0)
         } else {
             cmp::min(
@@ -1532,30 +2172,37 @@ impl Connection {
         let mut next_ts = timestamps.next();
 
         for packet in newly_acked.elts() {
-            if let Some(info) = self.spaces[space].take(packet) {
+            if let Some(info) = self.spaces[epoch].pns_mut(path_id).unwrap().take(packet) {
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
                     // our earlier ACKs were lost, but allows for simpler state tracking. See
                     // discussion at
                     // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
-                    self.spaces[space].pending_acks.subtract_below(acked);
+                    self.spaces[epoch]
+                        .pns_mut(path_id)
+                        .unwrap()
+                        .pending_acks
+                        .subtract_below(acked);
                 }
                 ack_eliciting_acked |= info.ack_eliciting;
 
+                let path_data = self.path_data_mut(path_id);
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
-                let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
-                self.sync_black_hole_timer();
+                let mtu_updated = path_data.mtud.on_acked(epoch, packet, info.size);
                 if mtu_updated {
-                    self.path
+                    path_data
                         .congestion
-                        .on_mtu_update(self.path.mtud.current_mtu());
+                        .on_mtu_update(path_data.mtud.current_mtu());
                 }
+                self.sync_black_hole_timer(path_id);
 
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
-                self.path.rate_sampler.update(now, packet, &info);
+                self.path_data_mut(path_id)
+                    .rate_sampler
+                    .update(now, packet, &info);
 
                 #[cfg(feature = "recv-ts")]
                 // skip timestamps that are not for newly acked packet
@@ -1563,7 +2210,7 @@ impl Connection {
                     let Some((pn, ts)) = &next_ts else {
                         break None;
                     };
-                    if space != SpaceId::Data {
+                    if epoch != Epoch::Data {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "timestamps in ack are only allowed in data space",
                         ));
@@ -1581,6 +2228,7 @@ impl Connection {
 
                 self.on_packet_acked(
                     now,
+                    path_id,
                     info,
                     #[cfg(feature = "recv-ts")]
                     recv_ts,
@@ -1588,56 +2236,74 @@ impl Connection {
             }
         }
 
-        self.path.rate_sampler.generate(&self.path.rtt);
+        let app_limited = self.app_limited;
+        let largest_acked = self.spaces[epoch]
+            .pns(path_id)
+            .unwrap()
+            .largest_acked_packet;
+        let path_data = self.path_data_mut(path_id);
+        let rtt = path_data.rtt;
+        path_data.rate_sampler.generate(&rtt);
 
-        let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
+        let rtt = instant_saturating_sub(
+            now,
+            self.spaces[epoch]
+                .pns(path_id)
+                .unwrap()
+                .largest_acked_packet_sent,
+        );
 
-        self.path.congestion.on_end_acks_v2(
+        let path_data = self.path_data_mut(path_id);
+        path_data.congestion.on_end_acks_v2(
             now,
             rtt,
             ack_delay,
-            self.app_limited,
-            self.path.in_flight.bytes,
-            self.spaces[space].largest_acked_packet,
-            &mut self.path.rate_sampler,
+            app_limited,
+            path_data.in_flight.bytes,
+            largest_acked,
+            &mut path_data.rate_sampler,
         );
 
-        if new_largest {
-            if ack_eliciting_acked {
-                self.path.rtt.update(ack_delay, rtt);
-                if self.path.first_packet_after_rtt_sample.is_none() {
-                    self.path.first_packet_after_rtt_sample =
-                        Some((space, self.spaces[space].next_packet_number));
-                }
+        if new_largest && ack_eliciting_acked {
+            let next_pn = self.spaces[epoch].pns(path_id).unwrap().next_packet_number;
+            let path_data = self.path_data_mut(path_id);
+            path_data.rtt.update(ack_delay, rtt);
+            if path_data.first_packet_after_rtt_sample.is_none() {
+                path_data.first_packet_after_rtt_sample = Some((epoch, next_pn));
             }
         }
 
         // Must be called before crypto/pto_count are clobbered
-        self.detect_lost_packets(now, space, true);
+        self.detect_lost_packets(now, epoch, path_id, true);
 
-        if self.peer_completed_address_validation() {
-            self.pto_count = 0;
+        let peer_validated = self.peer_completed_address_validation(path_id);
+        let path_data = self.path_data_mut(path_id);
+        if peer_validated {
+            path_data.pto_count = 0;
         }
 
         // Explicit congestion notification
-        if self.path.sending_ecn {
+        if path_data.sending_ecn {
             if let Some(ecn) = ack.ecn {
                 // We only examine ECN counters from ACKs that we are certain we received in transmit
                 // order, allowing us to compute an increase in ECN counts to compare against the number
                 // of newly acked packets that remains well-defined in the presence of arbitrary packet
                 // reordering.
                 if new_largest {
-                    let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
+                    let sent = self.spaces[epoch]
+                        .pns(path_id)
+                        .unwrap()
+                        .largest_acked_packet_sent;
+                    self.process_ecn(now, epoch, path_id, newly_acked.len() as u64, ecn, sent);
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
                 debug!("ECN not acknowledged by peer");
-                self.path.sending_ecn = false;
+                path_data.sending_ecn = false;
             }
         }
 
-        self.set_loss_detection_timer(now);
+        self.set_loss_detection_timer(now, path_id);
         Ok(())
     }
 
@@ -1645,28 +2311,38 @@ impl Connection {
     fn process_ecn(
         &mut self,
         now: Instant,
-        space: SpaceId,
+        epoch: Epoch,
+        path_id: PathId,
         newly_acked: u64,
         ecn: frame::EcnCounts,
         largest_sent_time: Instant,
     ) {
-        match self.spaces[space].detect_ecn(newly_acked, ecn) {
+        match self.spaces[epoch]
+            .ensure_pns(epoch, path_id, &mut self.rng)
+            .detect_ecn(newly_acked, ecn)
+        {
             Err(e) => {
                 debug!("halting ECN due to verification failure: {}", e);
-                self.path.sending_ecn = false;
+                self.path_data_mut(path_id).sending_ecn = false;
                 // Wipe out the existing value because it might be garbage and could interfere with
                 // future attempts to use ECN on new paths.
-                self.spaces[space].ecn_feedback = frame::EcnCounts::ZERO;
+                // Can unwrap it directly because of the `ensure_pns` call above
+                self.spaces[epoch].pns_mut(path_id).unwrap().ecn_feedback = frame::EcnCounts::ZERO;
             }
             Ok(false) => {}
             Ok(true) => {
-                self.stats.path.congestion_events += 1;
-                self.path.congestion.on_congestion_event_v2(
+                self.stats
+                    .paths
+                    .entry(path_id)
+                    .or_default()
+                    .congestion_events += 1;
+                let path_data = self.path_data_mut(path_id);
+                path_data.congestion.on_congestion_event_v2(
                     now,
                     largest_sent_time,
                     false,
                     0,
-                    &mut self.path.rate_sampler,
+                    &mut path_data.rate_sampler,
                 );
             }
         }
@@ -1677,19 +2353,25 @@ impl Connection {
     fn on_packet_acked(
         &mut self,
         now: Instant,
+        path_id: PathId,
         info: SentPacket,
         #[cfg(feature = "recv-ts")] recv_ts: Option<u64>,
     ) {
-        self.remove_in_flight(&info);
-        if info.ack_eliciting && self.path.challenge.is_none() {
+        self.paths
+            .get_mut(&path_id)
+            .unwrap() // safe because if we are here, the path exists for sure
+            .remove_in_flight(&info);
+        if info.ack_eliciting && self.path_data(path_id).challenge.is_none() {
             // Only pass ACKs to the congestion controller if we are not validating the current
             // path, so as to ignore any ACKs from older paths still coming in.
-            self.path.congestion.on_ack_v2(
+            let app_limited = self.app_limited;
+            let path_data = self.path_data_mut(path_id);
+            path_data.congestion.on_ack_v2(
                 now,
                 info.time_sent,
                 info.size.into(),
-                self.app_limited,
-                &self.path.rtt,
+                app_limited,
+                &path_data.rtt,
                 #[cfg(feature = "recv-ts")]
                 recv_ts,
             );
@@ -1707,7 +2389,7 @@ impl Connection {
         }
     }
 
-    fn set_key_discard_timer(&mut self, now: Instant, space: SpaceId) {
+    fn set_key_discard_timer(&mut self, now: Instant, epoch: Epoch) {
         let start = if self.zero_rtt_crypto.is_some() {
             now
         } else {
@@ -1719,57 +2401,169 @@ impl Connection {
                 .expect("update not acknowledged yet")
                 .1
         };
+        // "When this specification is used, endpoints SHOULD wait for at least
+        // three times the largest Probe Timeout (PTO)"
+        // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-2.5-3
         self.timers
-            .set(Timer::KeyDiscard, start + self.pto(space) * 3);
+            .set(Timer::KeyDiscard, start + self.pto_max_path(epoch) * 3);
     }
 
-    fn on_loss_detection_timeout(&mut self, now: Instant) {
-        if let Some((_, pn_space)) = self.loss_time_and_space() {
+    fn on_loss_detection_timeout(&mut self, now: Instant, path_id: PathId) {
+        if let Some((_, epoch)) = self.loss_time_and_space(path_id) {
             // Time threshold loss Detection
-            self.detect_lost_packets(now, pn_space, false);
-            self.set_loss_detection_timer(now);
+            self.detect_lost_packets(now, epoch, path_id, false);
+            self.set_loss_detection_timer(now, path_id);
             return;
         }
 
-        let (_, space) = match self.pto_time_and_space(now) {
+        let (_, epoch) = match self.pto_time_and_space(now, path_id) {
             Some(x) => x,
             None => {
                 error!("PTO expired while unset");
                 return;
             }
         };
+        let path_data = self.path_data(path_id);
         trace!(
-            in_flight = self.path.in_flight.bytes,
-            count = self.pto_count,
-            ?space,
+            in_flight = path_data.in_flight.bytes,
+            count = path_data.pto_count,
+            ?epoch,
             "PTO fired"
         );
 
-        let count = match self.path.in_flight.ack_eliciting {
+        let count = match path_data.in_flight.ack_eliciting {
             // A PTO when we're not expecting any ACKs must be due to handshake anti-amplification
             // deadlock preventions
             0 => {
-                debug_assert!(!self.peer_completed_address_validation());
+                debug_assert!(!self.peer_completed_address_validation(path_id));
                 1
             }
             // Conventional loss probe
             _ => 2,
         };
-        self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
-        self.pto_count = self.pto_count.saturating_add(1);
-        self.set_loss_detection_timer(now);
+        let pns = self.spaces[epoch].ensure_pns(epoch, path_id, &mut self.rng);
+        pns.loss_probes = pns.loss_probes.saturating_add(count);
+        let path_data = self.path_data_mut(path_id);
+        path_data.pto_count = path_data.pto_count.saturating_add(1);
+        self.set_loss_detection_timer(now, path_id);
     }
 
-    fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) {
+    fn handle_lost_packets(
+        &mut self,
+        now: Instant,
+        epoch: Epoch,
+        path_id: PathId,
+        lost_packets: Vec<u64>,
+        lost_send_time: Instant,
+        lost_mtu_probe: Option<u64>,
+        size_of_lost_packets: u64,
+        in_persistent_congestion: bool,
+    ) {
+        // OnPacketsLost
+        if let Some(largest_lost) = lost_packets.last().cloned() {
+            let old_bytes_in_flight = self.path_data(path_id).in_flight.bytes;
+            let largest_lost_sent =
+                self.spaces[epoch].pns(path_id).unwrap().sent_packets[&largest_lost].time_sent;
+            let path_stats = self.stats.paths.entry(path_id).or_default();
+            path_stats.lost_packets += lost_packets.len() as u64;
+            path_stats.lost_bytes += size_of_lost_packets;
+            trace!(
+                "packets lost: {:?}, bytes lost: {}",
+                lost_packets, size_of_lost_packets
+            );
+
+            for &packet in &lost_packets {
+                let info = self.spaces[epoch]
+                    .pns_mut(path_id)
+                    .unwrap()
+                    .take(packet)
+                    .unwrap(); // safe: lost_packets is populated just above
+                self.config.qlog_sink.emit_packet_lost(
+                    packet,
+                    &info,
+                    lost_send_time,
+                    epoch,
+                    now,
+                    self.orig_rem_cid,
+                );
+                let path_data = self.path_data_mut(path_id);
+                path_data.rate_sampler.on_packet_lost(packet, &info);
+                path_data.remove_in_flight(&info);
+                for frame in info.stream_frames {
+                    self.streams.retransmit(frame);
+                }
+
+                self.spaces[epoch].pending |= info.retransmits;
+                self.path_data_mut(path_id)
+                    .mtud
+                    .on_non_probe_lost(packet, info.size);
+            }
+
+            let path_data = self.path_data_mut(path_id);
+            path_data.mtud.black_hole_detected(now, path_data.rtt.get());
+            self.sync_black_hole_timer(path_id);
+
+            // Don't apply congestion penalty for lost ack-only packets
+            let path_data = self.path_data_mut(path_id);
+            let lost_ack_eliciting = old_bytes_in_flight != path_data.in_flight.bytes;
+
+            if lost_ack_eliciting {
+                path_data.congestion.on_congestion_event_v2(
+                    now,
+                    largest_lost_sent,
+                    in_persistent_congestion,
+                    size_of_lost_packets,
+                    &mut path_data.rate_sampler,
+                );
+                self.stats
+                    .paths
+                    .entry(path_id)
+                    .or_default()
+                    .congestion_events += 1;
+            }
+        }
+
+        // Handle a lost MTU probe
+        if let Some(packet) = lost_mtu_probe {
+            let info = self.spaces[Epoch::Data]
+                .pns_mut(path_id)
+                .unwrap()
+                .take(packet)
+                .unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and therefore must not have been removed yet
+            self.paths
+                .get_mut(&path_id)
+                .expect("lost MTU probe for unknown path")
+                .remove_in_flight(&info);
+            self.path_data_mut(path_id).mtud.on_probe_lost();
+            self.stats
+                .paths
+                .entry(path_id)
+                .or_default()
+                .lost_plpmtud_probes += 1;
+        }
+    }
+
+    fn detect_lost_packets(
+        &mut self,
+        now: Instant,
+        epoch: Epoch,
+        path_id: PathId,
+        due_to_ack: bool,
+    ) {
         let mut lost_packets = Vec::<u64>::new();
         let mut lost_mtu_probe = None;
-        let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
-        let rtt = self.path.rtt.conservative();
+        let path_data = self.path_data(path_id);
+        let in_flight_mtu_probe = path_data.mtud.in_flight_mtu_probe();
+        let rtt = path_data.rtt.conservative();
+        let first_packet_after_rtt_sample = path_data.first_packet_after_rtt_sample;
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
         // Packets sent before this time are deemed lost.
         let lost_send_time = now.checked_sub(loss_delay).unwrap();
-        let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
+        let largest_acked_packet = self.spaces[epoch]
+            .ensure_pns(epoch, path_id, &mut self.rng) // Ensure the packet number space exists, can call `unwrap()` safely later
+            .largest_acked_packet
+            .unwrap();
         let packet_threshold = self.config.packet_threshold as u64;
         let mut size_of_lost_packets = 0u64;
 
@@ -1777,15 +2571,15 @@ impl Connection {
         // lost packet, including the edges, are marked lost. PTO computation must always
         // include max ACK delay, i.e. operate as if in Data space (see RFC9001 §7.6.1).
         let congestion_period =
-            self.pto(SpaceId::Data) * self.config.persistent_congestion_threshold;
+            self.pto(Epoch::Data, path_id) * self.config.persistent_congestion_threshold;
         let mut persistent_congestion_start: Option<Instant> = None;
         let mut prev_packet = None;
         let mut in_persistent_congestion = false;
 
-        let space = &mut self.spaces[pn_space];
-        space.loss_time = None;
+        let pns = self.spaces[epoch].pns_mut(path_id).unwrap();
+        pns.loss_time = None;
 
-        for (&packet, info) in space.sent_packets.range(0..largest_acked_packet) {
+        for (&packet, info) in pns.sent_packets.range(0..largest_acked_packet) {
             if prev_packet != Some(packet.wrapping_sub(1)) {
                 // An intervening packet was acknowledged
                 persistent_congestion_start = None;
@@ -1808,10 +2602,8 @@ impl Connection {
                                 in_persistent_congestion = true;
                             }
                             // Persistent congestion must start after the first RTT sample
-                            None if self
-                                .path
-                                .first_packet_after_rtt_sample
-                                .is_some_and(|x| x < (pn_space, packet)) =>
+                            None if first_packet_after_rtt_sample
+                                .is_some_and(|x| x < (epoch, packet)) =>
                             {
                                 persistent_congestion_start = Some(info.time_sent);
                             }
@@ -1821,9 +2613,8 @@ impl Connection {
                 }
             } else {
                 let next_loss_time = info.time_sent + loss_delay;
-                space.loss_time = Some(
-                    space
-                        .loss_time
+                pns.loss_time = Some(
+                    pns.loss_time
                         .map_or(next_loss_time, |x| cmp::min(x, next_loss_time)),
                 );
                 persistent_congestion_start = None;
@@ -1832,88 +2623,52 @@ impl Connection {
             prev_packet = Some(packet);
         }
 
-        // OnPacketsLost
-        if let Some(largest_lost) = lost_packets.last().cloned() {
-            let old_bytes_in_flight = self.path.in_flight.bytes;
-            let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
-            self.stats.path.lost_packets += lost_packets.len() as u64;
-            self.stats.path.lost_bytes += size_of_lost_packets;
-            trace!(
-                "packets lost: {:?}, bytes lost: {}",
-                lost_packets, size_of_lost_packets
-            );
-
-            for &packet in &lost_packets {
-                let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
-                self.config.qlog_sink.emit_packet_lost(
-                    packet,
-                    &info,
-                    lost_send_time,
-                    pn_space,
-                    now,
-                    self.orig_rem_cid,
-                );
-                self.path.rate_sampler.on_packet_lost(packet, &info);
-                self.remove_in_flight(&info);
-                for frame in info.stream_frames {
-                    self.streams.retransmit(frame);
-                }
-                self.spaces[pn_space].pending |= info.retransmits;
-                self.path.mtud.on_non_probe_lost(packet, info.size);
-            }
-
-            self.path.mtud.black_hole_detected(now, self.path.rtt.get());
-            self.sync_black_hole_timer();
-
-            // Don't apply congestion penalty for lost ack-only packets
-            let lost_ack_eliciting = old_bytes_in_flight != self.path.in_flight.bytes;
-
-            if lost_ack_eliciting {
-                self.stats.path.congestion_events += 1;
-                self.path.congestion.on_congestion_event_v2(
-                    now,
-                    largest_lost_sent,
-                    in_persistent_congestion,
-                    size_of_lost_packets,
-                    &mut self.path.rate_sampler,
-                );
-            }
-        }
-
-        // Handle a lost MTU probe
-        if let Some(packet) = lost_mtu_probe {
-            let info = self.spaces[SpaceId::Data].take(packet).unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and therefore must not have been removed yet
-            self.remove_in_flight(&info);
-            self.path.mtud.on_probe_lost();
-            self.stats.path.lost_plpmtud_probes += 1;
-        }
+        self.handle_lost_packets(
+            now,
+            epoch,
+            path_id,
+            lost_packets,
+            lost_send_time,
+            lost_mtu_probe,
+            size_of_lost_packets,
+            in_persistent_congestion,
+        );
     }
 
-    fn loss_time_and_space(&self) -> Option<(Instant, SpaceId)> {
-        SpaceId::iter()
-            .filter_map(|id| Some((self.spaces[id].loss_time?, id)))
+    fn loss_time_and_space(&self, path_id: PathId) -> Option<(Instant, Epoch)> {
+        Epoch::iter()
+            .filter_map(|e| {
+                self.spaces[e]
+                    .pns(path_id)
+                    .and_then(|pns| pns.loss_time)
+                    .map(|t| (t, e))
+            })
             .min_by_key(|&(time, _)| time)
     }
 
-    fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
-        let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.path.rtt.pto_base() * backoff;
+    fn pto_time_and_space(&self, now: Instant, path_id: PathId) -> Option<(Instant, Epoch)> {
+        let path_data = self.path_data(path_id);
+        let backoff = 2u32.pow(path_data.pto_count.min(MAX_BACKOFF_EXPONENT));
+        let mut duration: Duration = path_data.rtt.pto_base() * backoff;
 
-        if self.path.in_flight.ack_eliciting == 0 {
-            debug_assert!(!self.peer_completed_address_validation());
-            let space = match self.highest_space {
-                SpaceId::Handshake => SpaceId::Handshake,
-                _ => SpaceId::Initial,
+        if path_data.in_flight.ack_eliciting == 0 {
+            debug_assert!(!self.peer_completed_address_validation(path_id));
+            let epoch = match self.highest_epoch {
+                Epoch::Handshake => Epoch::Handshake,
+                _ => Epoch::Initial,
             };
-            return Some((now + duration, space));
+            return Some((now + duration, epoch));
         }
 
         let mut result = None;
-        for space in SpaceId::iter() {
-            if !self.spaces[space].has_in_flight() {
+        for epoch in Epoch::iter() {
+            let Some(pns) = self.spaces[epoch].pns(path_id) else {
+                continue;
+            };
+            if !pns.has_in_flight() {
                 continue;
             }
-            if space == SpaceId::Data {
+            if epoch == Epoch::Data {
                 // Skip ApplicationData until handshake completes.
                 if self.is_handshaking() {
                     return result;
@@ -1921,33 +2676,35 @@ impl Connection {
                 // Include max_ack_delay and backoff for ApplicationData.
                 duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
             }
-            let last_ack_eliciting = match self.spaces[space].time_of_last_ack_eliciting_packet {
+            let last_ack_eliciting = match pns.time_of_last_ack_eliciting_packet {
                 Some(time) => time,
                 None => continue,
             };
             let pto = last_ack_eliciting + duration;
             if result.map_or(true, |(earliest_pto, _)| pto < earliest_pto) {
-                result = Some((pto, space));
+                result = Some((pto, epoch));
             }
         }
         result
     }
 
-    fn peer_completed_address_validation(&self) -> bool {
+    fn peer_completed_address_validation(&self, path_id: PathId) -> bool {
         if self.side.is_server() || self.state.is_closed() {
             return true;
         }
         // The server is guaranteed to have validated our address if any of our handshake or 1-RTT
         // packets are acknowledged or we've seen HANDSHAKE_DONE and discarded handshake keys.
-        self.spaces[SpaceId::Handshake]
-            .largest_acked_packet
-            .is_some()
-            || self.spaces[SpaceId::Data].largest_acked_packet.is_some()
-            || (self.spaces[SpaceId::Data].crypto.is_some()
-                && self.spaces[SpaceId::Handshake].crypto.is_none())
+        self.spaces[Epoch::Handshake]
+            .pns(PathId::INITIAL)
+            .map_or(false, |pns| pns.largest_acked_packet.is_some())
+            || self.spaces[Epoch::Data]
+                .pns(path_id)
+                .map_or(false, |pns| pns.largest_acked_packet.is_some())
+            || (self.spaces[Epoch::Data].crypto.is_some()
+                && self.spaces[Epoch::Handshake].crypto.is_none())
     }
 
-    fn set_loss_detection_timer(&mut self, now: Instant) {
+    fn set_loss_detection_timer(&mut self, now: Instant, path_id: PathId) {
         if self.state.is_closed() {
             // No loss detection takes place on closed connections, and `close_common` already
             // stopped time timer. Ensure we don't restart it inadvertently, e.g. in response to a
@@ -1955,47 +2712,121 @@ impl Connection {
             return;
         }
 
-        if let Some((loss_time, _)) = self.loss_time_and_space() {
+        if let Some((loss_time, _)) = self.loss_time_and_space(path_id) {
             // Time threshold loss detection.
-            self.timers.set(Timer::LossDetection, loss_time);
+            self.timers.set(Timer::LossDetection(path_id), loss_time);
             return;
         }
 
-        if self.path.anti_amplification_blocked(1) {
+        let path_data = self.path_data(path_id);
+        if path_data.anti_amplification_blocked(1) {
             // We wouldn't be able to send anything, so don't bother.
-            self.timers.stop(Timer::LossDetection);
+            self.timers.stop(Timer::LossDetection(path_id));
             return;
         }
 
-        if self.path.in_flight.ack_eliciting == 0 && self.peer_completed_address_validation() {
+        if path_data.in_flight.ack_eliciting == 0 && self.peer_completed_address_validation(path_id)
+        {
             // There is nothing to detect lost, so no timer is set. However, the client needs to arm
             // the timer if the server might be blocked by the anti-amplification limit.
-            self.timers.stop(Timer::LossDetection);
+            self.timers.stop(Timer::LossDetection(path_id));
             return;
         }
 
         // Determine which PN space to arm PTO for.
         // Calculate PTO duration
-        if let Some((timeout, _)) = self.pto_time_and_space(now) {
-            self.timers.set(Timer::LossDetection, timeout);
+        if let Some((timeout, _)) = self.pto_time_and_space(now, path_id) {
+            self.timers.set(Timer::LossDetection(path_id), timeout);
         } else {
-            self.timers.stop(Timer::LossDetection);
+            self.timers.stop(Timer::LossDetection(path_id));
         }
     }
 
     /// Probe Timeout
-    fn pto(&self, space: SpaceId) -> Duration {
-        let max_ack_delay = match space {
-            SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
-            SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
+    ///
+    /// The PTO is logically the time in which you'd expect to receive an acknowledgement
+    /// for a packet. So approximately RTT + max_ack_delay.
+    fn pto(&self, epoch: Epoch, path_id: PathId) -> Duration {
+        let max_ack_delay = match epoch {
+            Epoch::Initial | Epoch::Handshake => Duration::ZERO,
+            Epoch::Data => self.ack_frequency.max_ack_delay_for_pto(),
         };
-        self.path.rtt.pto_base() + max_ack_delay
+        self.path_data(path_id).rtt.pto_base() + max_ack_delay
+    }
+
+    fn pto_max_path(&self, epoch: Epoch) -> Duration {
+        match epoch {
+            Epoch::Initial | Epoch::Handshake => Duration::ZERO,
+            _ => self
+                .paths
+                .iter()
+                .map(|(&path_id, _)| self.pto(epoch, path_id))
+                .max()
+                .expect("at least one path should exists"),
+        }
+    }
+
+    /// Drops the path state, declaring any remaining in-flight packets as lost
+    fn drop_path_state(&mut self, path_id: PathId, now: Instant) {
+        if let Some(path) = self.paths.get(&path_id) {
+            let lost_mtu_probe = path.data.mtud.in_flight_mtu_probe();
+
+            let mut size_of_lost_packets = 0u64;
+            let lost_packets: Vec<_> = self.spaces[Epoch::Data]
+                .pns(path_id)
+                .unwrap()
+                .sent_packets
+                .iter()
+                .filter(|(&pn, _)| Some(pn) != lost_mtu_probe)
+                .map(|(pn, info)| {
+                    size_of_lost_packets += info.size as u64;
+                    *pn
+                })
+                .collect();
+
+            if !lost_packets.is_empty() {
+                trace!(
+                    ?path_id,
+                    count = lost_packets.len(),
+                    lost_bytes = size_of_lost_packets,
+                    "packets lost on path abandon"
+                );
+                self.handle_lost_packets(
+                    now,
+                    Epoch::Data,
+                    path_id,
+                    lost_packets,
+                    now, // TODO(@bastienvty): correct send time?
+                    lost_mtu_probe,
+                    size_of_lost_packets,
+                    false,
+                );
+            }
+
+            self.rem_cids.remove(&path_id);
+            self.local_cid_states.remove(&path_id);
+            for space in &mut self.spaces {
+                space.pns.remove(&path_id);
+            }
+            self.timers.clear_path(path_id);
+
+            self.endpoint_events
+                .push_back(EndpointEventInner::ClosePath(path_id));
+
+            let path_stats = self.stats.paths.remove(&path_id).unwrap_or_default();
+            self.events.push_back(Event::Path(PathEvent::Abandoned {
+                id: path_id,
+                path_stats,
+            }));
+        }
+        self.paths.remove(&path_id);
     }
 
     fn on_packet_authenticated(
         &mut self,
         now: Instant,
-        space_id: SpaceId,
+        epoch: Epoch,
+        path_id: PathId,
         ecn: Option<EcnCodepoint>,
         packet: Option<u64>,
         spin: bool,
@@ -2003,11 +2834,11 @@ impl Connection {
     ) {
         self.total_authed_packets += 1;
         self.reset_keep_alive(now);
-        self.reset_idle_timeout(now, space_id);
+        self.reset_idle_timeout(now, epoch);
         self.permit_idle_reset = true;
         self.receiving_ecn |= ecn.is_some();
         if let Some(x) = ecn {
-            let space = &mut self.spaces[space_id];
+            let space = self.spaces[epoch].ensure_pns(epoch, path_id, &mut self.rng);
             space.ecn_counters += x;
 
             if x.is_ce() {
@@ -2020,24 +2851,26 @@ impl Connection {
             None => return,
         };
         if self.side.is_server() {
-            if self.spaces[SpaceId::Initial].crypto.is_some() && space_id == SpaceId::Handshake {
+            if self.spaces[Epoch::Initial].crypto.is_some() && epoch == Epoch::Handshake {
                 // A server stops sending and processing Initial packets when it receives its first Handshake packet.
-                self.discard_space(now, SpaceId::Initial);
+                self.discard_spaces(now, Epoch::Initial, path_id);
             }
             if self.zero_rtt_crypto.is_some() && is_1rtt {
                 // Discard 0-RTT keys soon after receiving a 1-RTT packet
-                self.set_key_discard_timer(now, space_id)
+                self.set_key_discard_timer(now, epoch)
             }
         }
 
         #[cfg(feature = "recv-ts")]
-        if let Some(ack_timestamp_builder) = self.path.ack_timestamp_builder.as_mut() {
-            if space_id == SpaceId::Data {
+        if let Some(ack_timestamp_builder) =
+            self.path_data_mut(path_id).ack_timestamp_builder.as_mut()
+        {
+            if epoch == Epoch::Data {
                 ack_timestamp_builder.on_recv(packet, now);
             }
         }
 
-        let space = &mut self.spaces[space_id];
+        let space = self.spaces[epoch].ensure_pns(epoch, path_id, &mut self.rng);
         space.pending_acks.insert_one(packet, now);
         if packet >= space.rx_packet {
             space.rx_packet = packet;
@@ -2045,16 +2878,16 @@ impl Connection {
             self.spin = self.side.is_client() ^ spin;
         }
 
-        self.config.qlog_sink.emit_packet_received(
-            packet,
-            space_id,
-            !is_1rtt,
-            now,
-            self.orig_rem_cid,
-        );
+        self.config
+            .qlog_sink
+            .emit_packet_received(packet, epoch, !is_1rtt, now, self.orig_rem_cid);
     }
 
-    fn reset_idle_timeout(&mut self, now: Instant, space: SpaceId) {
+    // TODO(@bastienvty): How to handle idle paths? Draft says that there is no idle timeout for paths
+    // Need some strategy along with keep-alives on how to handle them
+    // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#name-idle-timeout-and-keep-alive
+    // Idea would be to probe a path if it is unused for a while before reusing it
+    fn reset_idle_timeout(&mut self, now: Instant, epoch: Epoch) {
         let timeout = match self.idle_timeout {
             None => return,
             Some(dur) => dur,
@@ -2063,7 +2896,7 @@ impl Connection {
             self.timers.stop(Timer::Idle);
             return;
         }
-        let dt = cmp::max(timeout, 3 * self.pto(space));
+        let dt = cmp::max(timeout, 3 * self.pto_max_path(epoch));
         self.timers.set(Timer::Idle, now + dt);
     }
 
@@ -2075,9 +2908,22 @@ impl Connection {
         self.timers.set(Timer::KeepAlive, now + interval);
     }
 
-    fn reset_cid_retirement(&mut self) {
-        if let Some(t) = self.local_cid_state.next_timeout() {
-            self.timers.set(Timer::PushNewCid, t);
+    /// Reset the CID retirement timer for a specific path
+    ///
+    /// Updating the `PushNewCid` timer for the given path based on the next
+    /// CID expiration timeout. If there are CIDs that need to be retired for this path,
+    /// it sets the timer to trigger when the next CID should expire.
+    ///
+    /// The caller MUST ensure that `local_cid_state` contains an entry for `path_id`
+    /// before calling this function. Otherwise, it will panic.
+    fn reset_cid_retirement(&mut self, path_id: PathId) {
+        if let Some(t) = self
+            .local_cid_states
+            .get_mut(&path_id)
+            .unwrap()
+            .next_timeout()
+        {
+            self.timers.set(Timer::PushNewCid(path_id), t);
         }
     }
 
@@ -2088,7 +2934,7 @@ impl Connection {
     pub(crate) fn handle_first_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        addresses: FourTuple,
         ecn: Option<EcnCodepoint>,
         packet_number: u64,
         packet: InitialPacket,
@@ -2098,7 +2944,8 @@ impl Connection {
         let _guard = span.enter();
         debug_assert!(self.side.is_server());
         let len = packet.header_data.len() + packet.payload.len();
-        self.path.total_recvd = len as u64;
+        let path_id = PathId::INITIAL;
+        self.path_data_mut(path_id).total_recvd = len as u64;
 
         match self.state {
             State::Handshake(ref mut state) => {
@@ -2109,24 +2956,24 @@ impl Connection {
 
         self.on_packet_authenticated(
             now,
-            SpaceId::Initial,
+            Epoch::Initial,
+            path_id,
             ecn,
             Some(packet_number),
             false,
             false,
         );
 
-        self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
+        self.process_decrypted_packet(now, addresses, path_id, Some(packet_number), packet.into())?;
         if let Some(data) = remaining {
-            self.handle_coalesced(now, remote, ecn, data);
+            self.handle_coalesced(now, addresses.remote, path_id, ecn, data);
         }
 
-        self.config.qlog_sink.emit_recovery_metrics(
-            self.pto_count,
-            &mut self.path,
-            now,
-            self.orig_rem_cid,
-        );
+        // safe as there is for sure a path with ID 0 during the handshake
+        let path = &mut self.paths.get_mut(&path_id).unwrap().data;
+        self.config
+            .qlog_sink
+            .emit_recovery_metrics(path.pto_count, path, now, self.orig_rem_cid);
 
         Ok(())
     }
@@ -2168,36 +3015,36 @@ impl Connection {
 
     fn read_crypto(
         &mut self,
-        space: SpaceId,
-        crypto: &frame::Crypto,
+        epoch: Epoch,
+        crypto: &Crypto,
         payload_len: usize,
     ) -> Result<(), TransportError> {
         let expected = if !self.state.is_handshake() {
-            SpaceId::Data
-        } else if self.highest_space == SpaceId::Initial {
-            SpaceId::Initial
+            Epoch::Data
+        } else if self.highest_epoch == Epoch::Initial {
+            Epoch::Initial
         } else {
             // On the server, self.highest_space can be Data after receiving the client's first
             // flight, but we expect Handshake CRYPTO until the handshake is complete.
-            SpaceId::Handshake
+            Epoch::Handshake
         };
         // We can't decrypt Handshake packets when highest_space is Initial, CRYPTO frames in 0-RTT
         // packets are illegal, and we don't process 1-RTT packets until the handshake is
         // complete. Therefore, we will never see CRYPTO data from a later-than-expected space.
-        debug_assert!(space <= expected, "received out-of-order CRYPTO data");
+        debug_assert!(epoch <= expected, "received out-of-order CRYPTO data");
 
         let end = crypto.offset + crypto.data.len() as u64;
-        if space < expected && end > self.spaces[space].crypto_stream.bytes_read() {
+        if epoch < expected && end > self.spaces[epoch].crypto_stream.bytes_read() {
             warn!(
                 "received new {:?} CRYPTO data when expecting {:?}",
-                space, expected
+                epoch, expected
             );
             return Err(TransportError::PROTOCOL_VIOLATION(
                 "new data at unexpected encryption level",
             ));
         }
 
-        let space = &mut self.spaces[space];
+        let space = &mut self.spaces[epoch];
         let max = end.saturating_sub(space.crypto_stream.bytes_read());
         if max > self.config.crypto_buffer_size as u64 {
             return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
@@ -2218,37 +3065,37 @@ impl Connection {
 
     fn write_crypto(&mut self) {
         loop {
-            let space = self.highest_space;
+            let epoch = self.highest_epoch;
             let mut outgoing = Vec::new();
             if let Some(crypto) = self.crypto.write_handshake(&mut outgoing) {
-                match space {
-                    SpaceId::Initial => {
-                        self.upgrade_crypto(SpaceId::Handshake, crypto);
+                match epoch {
+                    Epoch::Initial => {
+                        self.upgrade_crypto(Epoch::Handshake, crypto);
                     }
-                    SpaceId::Handshake => {
-                        self.upgrade_crypto(SpaceId::Data, crypto);
+                    Epoch::Handshake => {
+                        self.upgrade_crypto(Epoch::Data, crypto);
                     }
                     _ => unreachable!("got updated secrets during 1-RTT"),
                 }
             }
             if outgoing.is_empty() {
-                if space == self.highest_space {
+                if epoch == self.highest_epoch {
                     break;
                 } else {
                     // Keys updated, check for more data to send
                     continue;
                 }
             }
-            let offset = self.spaces[space].crypto_offset;
+            let offset = self.spaces[epoch].crypto_offset;
             let outgoing = Bytes::from(outgoing);
             if let State::Handshake(ref mut state) = self.state {
-                if space == SpaceId::Initial && offset == 0 && self.side.is_client() {
+                if epoch == Epoch::Initial && offset == 0 && self.side.is_client() {
                     state.client_hello = Some(outgoing.clone());
                 }
             }
-            self.spaces[space].crypto_offset += outgoing.len() as u64;
-            trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), space);
-            self.spaces[space].pending.crypto.push_back(frame::Crypto {
+            self.spaces[epoch].crypto_offset += outgoing.len() as u64;
+            trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), epoch);
+            self.spaces[epoch].pending.crypto.push_back(Crypto {
                 offset,
                 data: outgoing,
             });
@@ -2256,13 +3103,13 @@ impl Connection {
     }
 
     /// Switch to stronger cryptography during handshake
-    fn upgrade_crypto(&mut self, space: SpaceId, crypto: Keys) {
+    fn upgrade_crypto(&mut self, epoch: Epoch, crypto: Keys) {
         debug_assert!(
-            self.spaces[space].crypto.is_none(),
-            "already reached packet space {space:?}"
+            self.spaces[epoch].crypto.is_none(),
+            "already reached epoch {epoch:?}"
         );
-        trace!("{:?} keys ready", space);
-        if space == SpaceId::Data {
+        trace!("{:?} keys ready", epoch);
+        if epoch == Epoch::Data {
             // Precompute the first key update
             self.next_crypto = Some(
                 self.crypto
@@ -2271,59 +3118,76 @@ impl Connection {
             );
         }
 
-        self.spaces[space].crypto = Some(crypto);
-        debug_assert!(space as usize > self.highest_space as usize);
-        self.highest_space = space;
-        if space == SpaceId::Data && self.side.is_client() {
+        self.spaces[epoch].crypto = Some(crypto);
+        debug_assert!(epoch as usize > self.highest_epoch as usize);
+        self.highest_epoch = epoch;
+        if epoch == Epoch::Data && self.side.is_client() {
             // Discard 0-RTT keys because 1-RTT keys are available.
             self.zero_rtt_crypto = None;
         }
     }
 
-    fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
-        debug_assert!(space_id != SpaceId::Data);
-        trace!("discarding {:?} keys", space_id);
+    fn discard_spaces(&mut self, now: Instant, epoch: Epoch, path_id: PathId) {
+        debug_assert!(epoch != Epoch::Data);
+        trace!("discarding {:?} keys", epoch);
         // #[cfg(feature = "recv-ts")]
         // if let Some(ack_recv_timestamp) = self.path.ack_timestamp_builder.as_mut() {
         //     ack_recv_timestamp.clear();
         //     self.path.ack_recv_timestamps.as_mut().unwrap().clear();
         // }
-        if space_id == SpaceId::Initial {
+        if epoch == Epoch::Initial {
             // No longer needed
             if let ConnectionSide::Client { token, .. } = &mut self.side {
                 *token = Bytes::new();
             }
         }
-        let space = &mut self.spaces[space_id];
-        space.crypto = None;
+        self.spaces[epoch].crypto = None;
+        let space = self.spaces[epoch].ensure_pns(epoch, path_id, &mut self.rng);
         space.time_of_last_ack_eliciting_packet = None;
         space.loss_time = None;
         let sent_packets = mem::take(&mut space.sent_packets);
         for packet in sent_packets.into_values() {
-            self.remove_in_flight(&packet);
+            self.paths
+                .get_mut(&path_id)
+                .map(|path| path.remove_in_flight(&packet));
         }
-        self.set_loss_detection_timer(now)
+        self.set_loss_detection_timer(now, path_id)
     }
 
     fn handle_coalesced(
         &mut self,
         now: Instant,
         remote: SocketAddr,
+        path_id: PathId,
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
     ) {
-        self.path.total_recvd = self.path.total_recvd.saturating_add(data.len() as u64);
+        let path_data = self.path_data_mut(path_id);
+        let local = path_data.addresses.local;
+        path_data.total_recvd = path_data.total_recvd.saturating_add(data.len() as u64);
         let mut remaining = Some(data);
+        let cid_len = self
+            .local_cid_states
+            .values()
+            .map(|cid_state| cid_state.cid_len())
+            .next()
+            .expect("no local CID states");
         while let Some(data) = remaining {
             match PartialDecode::new(
                 data,
-                &FixedLengthConnectionIdParser::new(self.local_cid_state.cid_len()),
+                &FixedLengthConnectionIdParser::new(cid_len),
                 &[self.version],
                 self.endpoint_config.grease_quic_bit,
             ) {
                 Ok((partial_decode, rest)) => {
                     remaining = rest;
-                    self.handle_decode(now, remote, ecn, partial_decode);
+                    self.handle_decode(
+                        now,
+                        FourTuple { remote, local },
+                        path_id,
+                        ecn,
+                        partial_decode,
+                    );
                 }
                 Err(e) => {
                     trace!("malformed header: {}", e);
@@ -2336,7 +3200,8 @@ impl Connection {
     fn handle_decode(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        addresses: FourTuple,
+        path_id: PathId,
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
@@ -2344,34 +3209,51 @@ impl Connection {
             partial_decode,
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
-            self.peer_params.stateless_reset_token,
+            self.stateless_reset_tokens.get(&path_id).copied(),
         ) {
-            self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
+            self.handle_packet(
+                now,
+                addresses,
+                path_id,
+                ecn,
+                decoded.packet,
+                decoded.stateless_reset,
+            );
         }
     }
 
     fn handle_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        addresses: FourTuple,
+        path_id: PathId,
         ecn: Option<EcnCodepoint>,
         packet: Option<Packet>,
         stateless_reset: bool,
     ) {
+        let remote = addresses.remote;
+        let local = addresses.local;
         self.stats.udp_rx.ios += 1;
         if let Some(ref packet) = packet {
             trace!(
                 "got {:?} packet ({} bytes) from {} using id {}",
-                packet.header.space(),
+                packet.header.epoch(),
                 packet.payload.len() + packet.header_data.len(),
                 remote,
                 packet.header.dst_cid(),
             );
         }
 
-        if self.is_handshaking() && remote != self.path.remote {
-            debug!("discarding packet with unexpected remote during handshake");
-            return;
+        if self.is_handshaking() {
+            if path_id != PathId::INITIAL {
+                // Handshake packets must be sent on the INITIAL path
+                debug!("discarding multipath packet during handshake");
+                return;
+            }
+            if remote != self.path_data(path_id).addresses.remote {
+                debug!("discarding packet with unexpected remote during handshake");
+                return;
+            }
         }
 
         let was_closed = self.state.is_closed();
@@ -2380,7 +3262,7 @@ impl Connection {
         let decrypted = match packet {
             None => Err(None),
             Some(mut packet) => self
-                .decrypt_packet(now, &mut packet)
+                .decrypt_packet(now, path_id, &mut packet)
                 .map(move |number| (packet, number)),
         };
         let result = match decrypted {
@@ -2395,7 +3277,7 @@ impl Connection {
             Err(None) => {
                 debug!("failed to authenticate packet");
                 self.authentication_failures += 1;
-                let integrity_limit = self.spaces[self.highest_space]
+                let integrity_limit = self.spaces[self.highest_epoch]
                     .crypto
                     .as_ref()
                     .unwrap()
@@ -2410,12 +3292,19 @@ impl Connection {
             }
             Ok((packet, number)) => {
                 let span = match number {
-                    Some(pn) => trace_span!("recv", space = ?packet.header.space(), pn),
-                    None => trace_span!("recv", space = ?packet.header.space()),
+                    Some(pn) => {
+                        trace_span!("recv", epoch = ?packet.header.epoch(), %path_id, pn)
+                    }
+                    None => trace_span!("recv", epoch = ?packet.header.epoch(), %path_id),
                 };
                 let _guard = span.enter();
 
-                let is_duplicate = |n| self.spaces[packet.header.space()].dedup.insert(n);
+                let is_duplicate = |n| {
+                    self.spaces[packet.header.epoch()]
+                        .ensure_pns(packet.header.epoch(), path_id, &mut self.rng)
+                        .dedup
+                        .insert(n)
+                };
                 if number.is_some_and(is_duplicate) {
                     debug!("discarding possible duplicate packet");
                     return;
@@ -2441,17 +3330,26 @@ impl Connection {
                             Header::Short { spin, .. } => spin,
                             _ => false,
                         };
-                        self.on_packet_authenticated(
-                            now,
-                            packet.header.space(),
-                            ecn,
-                            number,
-                            spin,
-                            packet.header.is_1rtt(),
-                        );
+
+                        // Create a new path if this is the first packet from a client and if its path ID is higher than 0
+                        if self.side().is_server() && !self.abandoned_paths.contains(&path_id) {
+                            self.ensure_path(path_id, local, remote, now, number);
+                        }
+
+                        if self.paths.contains_key(&path_id) {
+                            self.on_packet_authenticated(
+                                now,
+                                packet.header.epoch(),
+                                path_id,
+                                ecn,
+                                number,
+                                spin,
+                                packet.header.is_1rtt(),
+                            );
+                        }
                     }
 
-                    self.process_decrypted_packet(now, remote, number, packet)
+                    self.process_decrypted_packet(now, addresses, path_id, number, packet)
                 }
             }
         };
@@ -2499,21 +3397,30 @@ impl Connection {
 
         // Transmit CONNECTION_CLOSE if necessary
         if let State::Closed(_) = self.state {
-            self.close = remote == self.path.remote;
+            self.close = remote == self.path_data(path_id).addresses.remote;
         }
     }
 
     fn process_decrypted_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        addresses: FourTuple,
+        path_id: PathId,
         number: Option<u64>,
         packet: Packet,
     ) -> Result<(), ConnectionError> {
+        if !self.paths.contains_key(&path_id) {
+            // If we don't know about this path, we can't process the packet
+            trace!(%path_id, ?number, "discarding packet for unknown path");
+            return Ok(());
+        }
+
         let state = match self.state {
             State::Established => {
-                match packet.header.space() {
-                    SpaceId::Data => self.process_payload(now, remote, number.unwrap(), packet)?,
+                match packet.header.epoch() {
+                    Epoch::Data => {
+                        self.process_payload(now, addresses, path_id, number.unwrap(), packet)?
+                    }
                     _ if packet.header.has_frames() => self.process_early_payload(now, packet)?,
                     _ => {
                         trace!("discarding unexpected pre-handshake packet");
@@ -2566,7 +3473,7 @@ impl Connection {
                 if self.total_authed_packets > 1
                             || packet.payload.len() <= 16 // token + 16 byte tag
                             || !self.crypto.is_valid_retry(
-                                &self.rem_cids.active(),
+                                &self.rem_cids.get(&path_id).expect("retry packet must have remote CID").active(),
                                 &packet.header_data,
                                 &packet.payload,
                             )
@@ -2585,39 +3492,55 @@ impl Connection {
                 trace!("retrying with CID {}", rem_cid);
                 let client_hello = state.client_hello.take().unwrap();
                 self.retry_src_cid = Some(rem_cid);
-                self.rem_cids.update_initial_cid(rem_cid);
+                self.rem_cids
+                    .get_mut(&path_id)
+                    .expect("retry packet must have remote CID")
+                    .update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
 
-                let space = &mut self.spaces[SpaceId::Initial];
+                let space =
+                    self.spaces[Epoch::Initial].ensure_pns(Epoch::Initial, path_id, &mut self.rng);
                 if let Some(info) = space.take(0) {
                     self.on_packet_acked(
                         now,
+                        path_id,
                         info,
                         #[cfg(feature = "recv-ts")]
                         None,
                     );
                 };
 
-                self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
-                self.spaces[SpaceId::Initial] = PacketSpace {
-                    crypto: Some(self.crypto.initial_keys(&rem_cid, self.side.side())),
-                    next_packet_number: self.spaces[SpaceId::Initial].next_packet_number,
-                    crypto_offset: client_hello.len() as u64,
-                    ..PacketSpace::new(now)
-                };
-                self.spaces[SpaceId::Initial]
-                    .pending
-                    .crypto
-                    .push_back(frame::Crypto {
+                self.discard_spaces(now, Epoch::Initial, path_id); // Make sure we clean up after any retransmitted Initials
+                self.spaces[Epoch::Initial] = {
+                    let mut space = PacketSpace::new(now, Epoch::Initial, &mut self.rng);
+                    space.crypto = Some(self.crypto.initial_keys(&rem_cid, self.side.side()));
+                    space.crypto_offset = client_hello.len() as u64;
+
+                    space
+                        .ensure_pns(Epoch::Initial, path_id, &mut self.rng)
+                        .next_packet_number = self.spaces[Epoch::Initial]
+                        .ensure_pns(Epoch::Initial, path_id, &mut self.rng)
+                        .next_packet_number;
+
+                    space.pending.crypto.push_back(Crypto {
                         offset: 0,
                         data: client_hello,
                     });
+                    space
+                };
 
                 // Retransmit all 0-RTT data
-                let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
+                let zero_rtt = mem::take(
+                    &mut self.spaces[Epoch::Data]
+                        .ensure_pns(Epoch::Data, path_id, &mut self.rng)
+                        .sent_packets,
+                );
                 for info in zero_rtt.into_values() {
-                    self.remove_in_flight(&info);
-                    self.spaces[SpaceId::Data].pending |= info.retransmits;
+                    self.paths
+                        .get_mut(&path_id)
+                        .unwrap() // safe: the path is sure to exist after `handle_packet`
+                        .remove_in_flight(&info);
+                    self.spaces[Epoch::Data].pending |= info.retransmits;
                 }
                 self.streams.retransmit_all_for_0rtt();
 
@@ -2635,6 +3558,7 @@ impl Connection {
             }
             Header::Long {
                 ty: LongType::Handshake,
+                dst_cid: loc_cid,
                 src_cid: rem_cid,
                 ..
             } => {
@@ -2645,7 +3569,7 @@ impl Connection {
                     );
                     return Ok(());
                 }
-                self.on_path_validated();
+                self.on_initial_path_validated();
 
                 self.process_early_payload(now, packet)?;
                 if self.state.is_closed() {
@@ -2676,13 +3600,19 @@ impl Connection {
                             self.streams.zero_rtt_rejected();
 
                             // Discard already-queued frames
-                            self.spaces[SpaceId::Data].pending = Retransmits::default();
+                            self.spaces[Epoch::Data].pending = Retransmits::default();
 
                             // Discard 0-RTT packets
-                            let sent_packets =
-                                mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
+                            let sent_packets = mem::take(
+                                &mut self.spaces[Epoch::Data]
+                                    .ensure_pns(Epoch::Data, path_id, &mut self.rng)
+                                    .sent_packets,
+                            );
                             for packet in sent_packets.into_values() {
-                                self.remove_in_flight(&packet);
+                                self.paths
+                                    .get_mut(&path_id)
+                                    .unwrap() // safe: the path is sure to exist after `handle_packet`
+                                    .remove_in_flight(&packet);
                             }
                         } else {
                             self.accepted_0rtt = true;
@@ -2691,28 +3621,45 @@ impl Connection {
                     }
                     if let Some(token) = params.stateless_reset_token {
                         self.endpoint_events
-                            .push_back(EndpointEventInner::ResetToken(self.path.remote, token));
+                            .push_back(EndpointEventInner::ResetToken(
+                                PathId::INITIAL,
+                                self.path_data(path_id).addresses.remote,
+                                token,
+                            ));
                     }
-                    self.handle_peer_params(params)?;
+                    self.handle_peer_params(params, loc_cid, rem_cid)?;
                     self.issue_first_cids(now);
                 } else {
                     // Server-only
-                    self.spaces[SpaceId::Data].pending.handshake_done = true;
-                    self.discard_space(now, SpaceId::Handshake);
+                    self.spaces[Epoch::Data].pending.handshake_done = true;
+                    self.discard_spaces(now, Epoch::Handshake, path_id);
                 }
 
                 self.events.push_back(Event::Connected);
                 self.state = State::Established;
                 trace!("established");
+
+                // Generate CIDs for all additional paths (beyond the initial path 0)
+                if let Some(neg_max_path_id) = self.negotiated_max_path_id() {
+                    // Skip path ID 0 since it already has CIDs set up during handshake
+                    if neg_max_path_id.0 > 0 {
+                        self.issue_first_path_cids(now, PathId(1), neg_max_path_id);
+                    }
+                }
                 Ok(())
             }
             Header::Initial(InitialHeader {
-                src_cid: rem_cid, ..
+                dst_cid: loc_cid,
+                src_cid: rem_cid,
+                ..
             }) => {
                 if !state.rem_cid_set {
                     trace!("switching remote CID to {}", rem_cid);
                     let mut state = state.clone();
-                    self.rem_cids.update_initial_cid(rem_cid);
+                    self.rem_cids
+                        .get_mut(&path_id)
+                        .expect("Initial packet must have remote CID")
+                        .update_initial_cid(rem_cid);
                     self.rem_handshake_cid = rem_cid;
                     self.orig_rem_cid = rem_cid;
                     state.rem_cid_set = true;
@@ -2725,12 +3672,12 @@ impl Connection {
                     return Ok(());
                 }
 
-                let starting_space = self.highest_space;
+                let starting_space = self.highest_epoch;
                 self.process_early_payload(now, packet)?;
 
                 if self.side.is_server()
-                    && starting_space == SpaceId::Initial
-                    && self.highest_space != SpaceId::Initial
+                    && starting_space == Epoch::Initial
+                    && self.highest_epoch != Epoch::Initial
                 {
                     let params =
                         self.crypto
@@ -2740,7 +3687,7 @@ impl Connection {
                                 frame: None,
                                 reason: "transport parameters missing".into(),
                             })?;
-                    self.handle_peer_params(params)?;
+                    self.handle_peer_params(params, loc_cid, rem_cid)?;
                     self.issue_first_cids(now);
                     self.init_0rtt();
                 }
@@ -2750,7 +3697,7 @@ impl Connection {
                 ty: LongType::ZeroRtt,
                 ..
             } => {
-                self.process_payload(now, remote, number.unwrap(), packet)?;
+                self.process_payload(now, addresses, path_id, number.unwrap(), packet)?;
                 Ok(())
             }
             Header::VersionNegotiate { .. } => {
@@ -2782,7 +3729,7 @@ impl Connection {
         now: Instant,
         packet: Packet,
     ) -> Result<(), TransportError> {
-        debug_assert_ne!(packet.header.space(), SpaceId::Data);
+        debug_assert_ne!(packet.header.epoch(), Epoch::Data);
         let payload_len = packet.payload.len();
         let mut ack_eliciting = false;
         for result in frame::Iter::new(packet.payload.freeze(), false)? {
@@ -2801,10 +3748,10 @@ impl Connection {
             match frame {
                 Frame::Padding | Frame::Ping => {}
                 Frame::Crypto(frame) => {
-                    self.read_crypto(packet.header.space(), &frame, payload_len)?;
+                    self.read_crypto(packet.header.epoch(), &frame, payload_len)?;
                 }
                 Frame::Ack(ack) => {
-                    self.on_ack_received(now, packet.header.space(), ack)?;
+                    self.on_ack_received(now, packet.header.epoch(), ack)?;
                 }
                 Frame::Close(reason) => {
                     self.error = Some(reason.into());
@@ -2822,7 +3769,8 @@ impl Connection {
 
         if ack_eliciting {
             // In the initial and handshake spaces, ACKs must be sent immediately
-            self.spaces[packet.header.space()]
+            self.spaces[packet.header.epoch()]
+                .ensure_pns(packet.header.epoch(), PathId::INITIAL, &mut self.rng)
                 .pending_acks
                 .set_immediate_ack_required();
         }
@@ -2834,7 +3782,8 @@ impl Connection {
     fn process_payload(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        addresses: FourTuple,
+        path_id: PathId,
         number: u64,
         packet: Packet,
     ) -> Result<(), TransportError> {
@@ -2842,6 +3791,12 @@ impl Connection {
         let mut is_probing_packet = true;
         let mut close = None;
         let payload_len = payload.len();
+        self.stats
+            .paths
+            .entry(path_id)
+            .or_default()
+            .received_packets += 1;
+        self.stats.paths.entry(path_id).or_default().received_bytes += payload_len as u64;
         let mut ack_eliciting = false;
         #[cfg(feature = "recv-ts")]
         let ack_has_timestamps =
@@ -2849,7 +3804,10 @@ impl Connection {
         #[cfg(not(feature = "recv-ts"))]
         let ack_has_timestamps = false;
 
+        let local = addresses.local;
+        let remote = addresses.remote;
         for result in frame::Iter::new(payload, ack_has_timestamps)? {
+            let mut is_multipath_frame = false;
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -2897,43 +3855,97 @@ impl Connection {
                     is_probing_packet = false;
                 }
             }
+
+            match frame {
+                Frame::Ack(ref ack) if ack.path_id.is_some() => is_multipath_frame = true,
+                Frame::NewConnectionId(ref new_cid) if new_cid.path_id.is_some() => {
+                    is_multipath_frame = true
+                }
+                Frame::RetireConnectionId(ref retire_cid) if retire_cid.path_id.is_some() => {
+                    is_multipath_frame = true
+                }
+                Frame::PathAbandon(_)
+                | Frame::PathStatus(_)
+                | Frame::MaxPathId { .. }
+                | Frame::PathsBlocked { .. }
+                | Frame::PathCidsBlocked { .. } => is_multipath_frame = true,
+                _ => {}
+            }
+
+            if is_multipath_frame && packet.header.is_0rtt() {
+                return Err(TransportError::PROTOCOL_VIOLATION(
+                    "Multipath-specific frames MUST only be sent in 1-RTT packets",
+                ));
+            } else if is_multipath_frame && !self.multipath_enabled() {
+                return Err(TransportError::PROTOCOL_VIOLATION(
+                    "Multipath-specific frames received but multipath is not enabled",
+                ));
+            }
+
             match frame {
                 Frame::Crypto(frame) => {
-                    self.read_crypto(SpaceId::Data, &frame, payload_len)?;
+                    self.read_crypto(Epoch::Data, &frame, payload_len)?;
                 }
                 Frame::Stream(frame) => {
                     if self.streams.received(frame, payload_len)?.should_transmit() {
-                        self.spaces[SpaceId::Data].pending.max_data = true;
+                        self.spaces[Epoch::Data].pending.max_data = true;
                     }
                 }
                 Frame::Ack(ack) => {
-                    self.on_ack_received(now, SpaceId::Data, ack)?;
+                    self.on_ack_received(now, Epoch::Data, ack)?;
                 }
                 Frame::Padding | Frame::Ping => {}
                 Frame::Close(reason) => {
                     close = Some(reason);
                 }
                 Frame::PathChallenge(token) => {
-                    self.path_responses.push(number, token, remote);
-                    if remote == self.path.remote {
+                    let path_data = self.path_data_mut(path_id);
+                    let local = path_data.addresses.local;
+                    path_data.path_responses.push(number, token, remote);
+                    if remote == path_data.addresses.remote && path_data.validated {
                         // PATH_CHALLENGE on active path, possible off-path packet forwarding
                         // attack. Send a non-probing packet to recover the active path.
                         match self.peer_supports_ack_frequency() {
-                            true => self.immediate_ack(),
-                            false => self.ping(),
+                            true => self.immediate_ack(path_id),
+                            false => self.ping_on_path(path_id),
                         }
                     }
+                    if self.side.is_server() {
+                        debug!(?path_id, "New path opened");
+                        self.events.push_back(Event::Path(PathEvent::Opened {
+                            id: path_id,
+                            addr: local,
+                        }));
+                    }
+                    self.spaces[Epoch::Data]
+                        .pns_mut(path_id)
+                        .unwrap() // safe: called after `ensure_pns` in `handle_packet`
+                        .pending_acks
+                        .set_immediate_ack_required();
                 }
                 Frame::PathResponse(token) => {
-                    if self.path.challenge == Some(token) && remote == self.path.remote {
+                    // Should always be `Some` as we ensured the path exists at `handle_packet`
+                    let path = self
+                        .paths
+                        .get_mut(&path_id)
+                        .expect("path must exist when processing the packet's payload");
+                    if path.data.challenge == Some(token) && remote == path.data.addresses.remote {
                         trace!("new path validated");
-                        self.timers.stop(Timer::PathValidation);
-                        self.path.challenge = None;
-                        self.path.validated = true;
-                        if let Some((_, ref mut prev_path)) = self.prev_path {
+                        self.timers.stop(Timer::PathValidation(path_id));
+                        path.data.challenge = None;
+                        path.data.validated = true;
+                        if let Some((_, ref mut prev_path)) = path.prev {
                             prev_path.challenge = None;
                             prev_path.challenge_pending = false;
+                        } else {
+                            self.events
+                                .push_back(Event::Path(PathEvent::Validated { id: path_id }));
                         }
+                        self.spaces[Epoch::Data]
+                            .pns_mut(path_id)
+                            .unwrap()
+                            .pending_acks
+                            .set_immediate_ack_required();
                     } else {
                         debug!(token, "ignoring invalid PATH_RESPONSE");
                     }
@@ -2949,7 +3961,7 @@ impl Connection {
                 }
                 Frame::ResetStream(frame) => {
                     if self.streams.received_reset(frame)?.should_transmit() {
-                        self.spaces[SpaceId::Data].pending.max_data = true;
+                        self.spaces[Epoch::Data].pending.max_data = true;
                     }
                 }
                 Frame::DataBlocked { offset } => {
@@ -2993,40 +4005,75 @@ impl Connection {
                     }
                     self.streams.received_stop_sending(id, error_code);
                 }
-                Frame::RetireConnectionId { sequence } => {
+                Frame::RetireConnectionId(frame) => {
+                    let path_id = frame.path_id.unwrap_or_default();
+                    if path_id > self.local_max_path_id {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "(PATH_)RETIRE_CONNECTION_ID with path ID larger than announced max path ID",
+                        ));
+                    }
+                    let sequence = frame.sequence;
                     let allow_more_cids = self
-                        .local_cid_state
+                        .local_cid_states
+                        .get_mut(&path_id)
+                        .ok_or_else(|| {
+                            TransportError::PROTOCOL_VIOLATION(
+                                "(PATH_)RETIRE_CONNECTION_ID received but no path CID state found",
+                            )
+                        })?
                         .on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?;
                     self.endpoint_events
                         .push_back(EndpointEventInner::RetireConnectionId(
                             now,
+                            path_id,
                             sequence,
                             allow_more_cids,
                         ));
                 }
                 Frame::NewConnectionId(frame) => {
+                    // If multipath is enabled but still receiving `NEW_CONNECTION_ID` frames,
+                    // we automatically map them to the initial path.
+                    // What if the path ID 0 is abandoned?
+                    // TODO(@bastienvty): Should silently ignore as described in draft:
+                    // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-4-3
+                    let path_id = frame.path_id.unwrap_or_default();
                     trace!(
+                        path_id = %path_id,
                         sequence = frame.sequence,
                         id = %frame.id,
                         retire_prior_to = frame.retire_prior_to,
                     );
-                    if self.rem_cids.active().is_empty() {
+                    if path_id > self.local_max_path_id {
                         return Err(TransportError::PROTOCOL_VIOLATION(
-                            "NEW_CONNECTION_ID when CIDs aren't in use",
+                            "(PATH_)NEW_CONNECTION_ID with path ID larger than announced max path ID",
+                        ));
+                    }
+
+                    let rem_cids = self
+                        .rem_cids
+                        .entry(path_id)
+                        .or_insert(CidQueue::new(frame.id));
+
+                    if rem_cids.active().is_empty() {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "(PATH_)NEW_CONNECTION_ID when CIDs aren't in use",
                         ));
                     }
                     if frame.retire_prior_to > frame.sequence {
                         return Err(TransportError::PROTOCOL_VIOLATION(
-                            "NEW_CONNECTION_ID retiring unissued CIDs",
+                            "(PATH_)NEW_CONNECTION_ID retiring unissued CIDs",
                         ));
                     }
 
                     use crate::cid_queue::InsertError;
-                    match self.rem_cids.insert(frame) {
+                    match rem_cids.insert(frame) {
                         Ok(None) => {}
-                        Ok(Some((retired, reset_token))) => {
-                            let pending_retired =
-                                &mut self.spaces[SpaceId::Data].pending.retire_cids;
+                        Ok(Some((None, reset_token))) => {
+                            // No CIDs were retired, but we still got a reset token.
+                            self.set_reset_token(path_id, reset_token, Some(remote));
+                        }
+                        Ok(Some((Some(retired), reset_token))) => {
+                            let pending_retired = &mut self.spaces[Epoch::Data].pending.retire_cids;
                             /// Ensure `pending_retired` cannot grow without bound. Limit is
                             /// somewhat arbitrary but very permissive.
                             const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
@@ -3040,8 +4087,8 @@ impl Connection {
                                     "queued too many retired CIDs",
                                 ));
                             }
-                            pending_retired.extend(retired);
-                            self.set_reset_token(reset_token);
+                            pending_retired.extend(retired.map(|seq| (path_id, seq)));
+                            self.set_reset_token(path_id, reset_token, Some(remote));
                         }
                         Err(InsertError::ExceedsLimit) => {
                             return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(""));
@@ -3051,18 +4098,21 @@ impl Connection {
                             // RETIRE_CONNECTION_ID might not have been previously sent if e.g. a
                             // range of connection IDs larger than the active connection ID limit
                             // was retired all at once via retire_prior_to.
-                            self.spaces[SpaceId::Data]
+                            self.spaces[Epoch::Data]
                                 .pending
                                 .retire_cids
-                                .push(frame.sequence);
+                                .push((path_id, frame.sequence));
                             continue;
                         }
                     };
 
-                    if self.side.is_server() && self.rem_cids.active_seq() == 0 {
+                    if self.side.is_server()
+                        && path_id == PathId::INITIAL
+                        && self.rem_cids.get(&path_id).unwrap().active_seq() == 0
+                    {
                         // We're a server still using the initial remote CID for the client, so
                         // let's switch immediately to enable clientside stateless resets.
-                        self.update_rem_cid();
+                        self.update_rem_cid(path_id);
                     }
                 }
                 Frame::NewToken(NewToken { token }) => {
@@ -3090,30 +4140,36 @@ impl Connection {
                 }
                 Frame::AckFrequency(ack_frequency) => {
                     // This frame can only be sent in the Data space
-                    let space = &mut self.spaces[SpaceId::Data];
+                    let pns = self.spaces[Epoch::Data].pns_mut(path_id).ok_or(
+                        TransportError::PROTOCOL_VIOLATION(
+                            "AckFrequency frame received on unknown path",
+                        ),
+                    )?;
 
                     if !self
                         .ack_frequency
-                        .ack_frequency_received(&ack_frequency, &mut space.pending_acks)?
+                        .ack_frequency_received(&ack_frequency, &mut pns.pending_acks)?
                     {
                         // The AckFrequency frame is stale (we have already received a more recent one)
                         continue;
                     }
 
-                    // Our `max_ack_delay` has been updated, so we may need to adjust its associated
-                    // timeout
-                    if let Some(timeout) = space
-                        .pending_acks
-                        .max_ack_delay_timeout(self.ack_frequency.max_ack_delay)
-                    {
-                        self.timers.set(Timer::MaxAckDelay, timeout);
+                    for (&path_id, pns) in self.spaces[Epoch::Data].pns.iter_mut() {
+                        // Our `max_ack_delay` has been updated, so we may need to adjust its associated
+                        // timeout
+                        if let Some(timeout) = pns
+                            .pending_acks
+                            .max_ack_delay_timeout(self.ack_frequency.max_ack_delay)
+                        {
+                            self.timers.set(Timer::MaxAckDelay(path_id), timeout);
+                        }
                     }
                 }
                 Frame::ImmediateAck => {
                     // This frame can only be sent in the Data space
-                    self.spaces[SpaceId::Data]
-                        .pending_acks
-                        .set_immediate_ack_required();
+                    for pns in self.spaces[Epoch::Data].pns.values_mut() {
+                        pns.pending_acks.set_immediate_ack_required();
+                    }
                 }
                 Frame::HandshakeDone => {
                     if self.side.is_server() {
@@ -3121,27 +4177,175 @@ impl Connection {
                             "client sent HANDSHAKE_DONE",
                         ));
                     }
-                    if self.spaces[SpaceId::Handshake].crypto.is_some() {
-                        self.discard_space(now, SpaceId::Handshake);
+                    if self.spaces[Epoch::Handshake].crypto.is_some() {
+                        self.discard_spaces(now, Epoch::Handshake, path_id);
+                    }
+                }
+                Frame::PathAbandon(reason) => {
+                    let id = reason.path_id;
+                    let error_code = reason.error_code;
+                    if id > self.local_max_path_id {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "PATH_ABANDON with path ID larger than announced max path ID",
+                        ));
+                    }
+                    match self.close_path_inner(now, id, error_code) {
+                        Ok(()) => {
+                            trace!(?id, "path abandoned by peer");
+                            self.events
+                                .push_back(Event::Path(PathEvent::Closed { id, error_code }));
+                        }
+                        Err(ClosePathError::AlreadyClosed) => {
+                            trace!(?id, "path abandon confirmed by peer");
+                            self.events
+                                .push_back(Event::Path(PathEvent::Closed { id, error_code }));
+                        }
+                        Err(ClosePathError::LastPath) => {
+                            trace!("cannot abandon last remaining path, closing connection");
+                            let reason = Close::Connection(frame::ConnectionClose {
+                                error_code: TransportErrorCode::PROTOCOL_VIOLATION,
+                                frame_type: Some(FrameType::PATH_ABANDON),
+                                reason: Bytes::from_static(b"cannot abandon last remaining path"),
+                            });
+                            self.close_inner(now, reason.clone());
+                            self.error = Some(reason.into());
+                        }
+                    }
+                    self.timers.set(
+                        Timer::PathAbandon(id),
+                        now + 3 * self.pto(Epoch::Data, path_id),
+                    );
+                    self.timers.stop(Timer::PathNotAbandon(id));
+                }
+                Frame::PathStatus(status) => {
+                    let status_type = status.to_type();
+                    let status_inner = match status {
+                        PathStatus::Available(s) | PathStatus::Backup(s) => s,
+                    };
+                    let path_id = status_inner.path_id;
+                    if path_id > self.local_max_path_id {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "PATH_STATUS with path ID larger than announced max path ID",
+                        ));
+                    }
+                    let path_data = match self.path_mut(path_id) {
+                        Some(path) => path,
+                        None => {
+                            return Err(TransportError::PROTOCOL_VIOLATION(
+                                "PATH_STATUS for unknown path ID",
+                            ));
+                        }
+                    };
+                    if path_data
+                        .path_status
+                        .set_remote_status(status_inner.path_status_sequence, status_type)
+                        .is_err()
+                    {
+                        // Ignore frames with invalid sequence numbers
+                        continue;
+                    }
+                    self.events.push_back(Event::Path(PathEvent::RemoteStatus {
+                        id: path_id,
+                        status: status_type,
+                    }));
+                }
+                Frame::MaxPathId { max_path_id } => {
+                    let old_max = self.rem_max_path_id;
+                    self.rem_max_path_id = self.rem_max_path_id.max(max_path_id);
+                    if self.rem_max_path_id > old_max {
+                        self.issue_first_path_cids(
+                            now,
+                            PathId(old_max.0 + 1),
+                            self.negotiated_max_path_id().unwrap(), // safe: multipath is enabled
+                        );
+                    } else {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "MAX_PATH_ID frame violates monotonicity with a lower value",
+                        ));
+                    }
+                }
+                Frame::PathsBlocked { max_path_id } => {
+                    if max_path_id > self.local_max_path_id {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "PATHS_BLOCKED with path ID larger than announced max path ID",
+                        ));
+                    }
+                    // Let the user application decide what to do
+                    self.events.push_back(Event::Path(PathEvent::Blocked {
+                        max_path_id: max_path_id,
+                    }));
+                }
+                Frame::PathCidsBlocked {
+                    path_id,
+                    next_sequence,
+                } => {
+                    if path_id > self.local_max_path_id {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "PATH_CIDS_BLOCKED with path ID larger than announced max path ID",
+                        ));
+                    }
+                    // According to RFC: next sequence number cannot be larger than the current one.
+                    // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-4.7-13
+                    // What if it is lower than the current next sequence? RFC does not specify.
+                    // For now, we just ignore it.
+                    let cur_next_seq = self
+                        .local_cid_states
+                        .get(&path_id)
+                        .map_or(0, |state| state.max_active_seq() + 1);
+                    if next_sequence > cur_next_seq {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "PATH_CIDS_BLOCKED with next_sequence higher than local next sequence",
+                        ));
+                    }
+                    // Peer lacks CIDs for the path, to avoid amplification attacks we ensure by either
+                    // issuing the first CIDs if it doesn't have any or by requesting the remaining ones.
+                    if next_sequence == 0 {
+                        self.issue_first_path_cids(now, path_id, path_id);
+                    } else if !self.local_cid_states.contains_key(&path_id)
+                        || next_sequence < cur_next_seq
+                    {
+                        // next_seq is not 0 and we never sent CIDs for this path or it is
+                        // lower than current value, this is an error, we ignore the frame
+                        break;
+                    } else {
+                        // If the peer has at least one space for a new CID, we request the next CID.
+                        // If he does not and did not retire CIDs before sending this frame, we ignore the frame.
+                        let n = self
+                            .local_cid_states
+                            .get(&path_id)
+                            .unwrap() // safe here because we know for sure it exists
+                            .space(self.peer_params.issue_cids_limit());
+                        if n > 0 {
+                            self.endpoint_events
+                                .push_back(EndpointEventInner::NeedIdentifiers(now, path_id, n));
+                        }
                     }
                 }
             }
         }
 
-        let space = &mut self.spaces[SpaceId::Data];
+        // The `ensure_pns` call will create a new PNS if necessary, so we can safely
+        // call `pns` and `pns_mut` afterwards.`
+        let space = self.spaces[Epoch::Data].ensure_pns(Epoch::Data, path_id, &mut self.rng);
         if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
         {
-            self.timers
-                .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
+            if self.abandoned_paths.contains(&path_id) {
+                space.pending_acks.set_immediate_ack_required();
+            } else {
+                self.timers.set(
+                    Timer::MaxAckDelay(path_id),
+                    now + self.ack_frequency.max_ack_delay,
+                );
+            }
         }
 
         // Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets
         // on stopped streams. Incoming finishes/resets on open streams are not handled here as they
         // are only freed, and hence only issue credit, once the application has been notified
         // during a read on the stream.
-        let pending = &mut self.spaces[SpaceId::Data].pending;
+        let pending = &mut self.spaces[Epoch::Data].pending;
         self.streams.queue_max_stream_id(pending);
 
         if let Some(reason) = close {
@@ -3150,9 +4354,10 @@ impl Connection {
             self.close = true;
         }
 
-        if remote != self.path.remote
+        let addresses = self.path_data(path_id).addresses;
+        if remote != addresses.remote
             && !is_probing_packet
-            && number == self.spaces[SpaceId::Data].rx_packet
+            && number == self.spaces[Epoch::Data].pns(path_id).unwrap().rx_packet
         {
             let ConnectionSide::Server { ref server_config } = self.side else {
                 panic!("packets from unknown remote should be dropped by clients");
@@ -3161,162 +4366,330 @@ impl Connection {
                 server_config.migration,
                 "migration-initiating packets should have been dropped immediately"
             );
-            self.migrate(now, remote);
+            self.migrate(now, remote, path_id);
             // Break linkability, if possible
-            self.update_rem_cid();
+            self.update_rem_cid(path_id);
             self.spin = false;
+        } else if local != addresses.local
+            && !is_probing_packet
+            && number == self.spaces[Epoch::Data].pns(path_id).unwrap().rx_packet
+            && self.side.is_client()
+        {
+            self.events.push_back(Event::Path(PathEvent::Migrated {
+                prev_addr: addresses.local,
+                addr: local,
+            }));
+            self.path_data_mut(path_id).addresses.local = local;
         }
 
         Ok(())
     }
 
-    fn migrate(&mut self, now: Instant, remote: SocketAddr) {
+    fn migrate(&mut self, now: Instant, remote: SocketAddr, path_id: PathId) {
         trace!(%remote, "migration initiated");
-        self.path_counter = self.path_counter.wrapping_add(1);
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
         // Note that the congestion window will not grow until validation terminates. Helps mitigate
         // amplification attacks performed by spoofing source addresses.
-        let mut new_path = if remote.is_ipv4() && remote.ip() == self.path.remote.ip() {
-            PathData::from_previous(remote, &self.path, self.path_counter, now)
+        let prev_pto = self.pto(Epoch::Data, path_id);
+        let path = self
+            .paths
+            .get_mut(&path_id)
+            .expect("migration on unknown path");
+        let generation = self
+            .path_migration_counter
+            .get(&path_id)
+            .expect("migration counter for path must exist")
+            .wrapping_add(1);
+        self.path_migration_counter.insert(path_id, generation);
+        let local = path.data.addresses.local;
+        let mut new_path = if remote.is_ipv4() && remote.ip() == path.data.addresses.remote.ip() {
+            PathData::from_previous(remote, &path.data, generation, now)
         } else {
             let peer_max_udp_payload_size =
                 u16::try_from(self.peer_params.max_udp_payload_size.into_inner())
                     .unwrap_or(u16::MAX);
             PathData::new(
-                remote,
+                FourTuple { remote, local },
                 self.allow_mtud,
                 Some(peer_max_udp_payload_size),
-                self.path_counter,
+                generation,
                 now,
                 &self.config,
             )
         };
         #[cfg(feature = "recv-ts")]
         if new_path.ack_timestamp_builder.is_none() {
-            new_path.ack_timestamp_builder = self.path.ack_timestamp_builder.clone();
+            new_path.ack_timestamp_builder = path.data.ack_timestamp_builder.clone();
         }
         new_path.challenge = Some(self.rng.random());
         new_path.challenge_pending = true;
-        let prev_pto = self.pto(SpaceId::Data);
 
-        let mut prev = mem::replace(&mut self.path, new_path);
+        let mut prev = mem::replace(&mut path.data, new_path);
         // Don't clobber the original path if the previous one hasn't been validated yet
-        if prev.challenge.is_none() {
+        if prev.challenge.is_some() {
             prev.challenge = Some(self.rng.random());
             prev.challenge_pending = true;
             // We haven't updated the remote CID yet, this captures the remote CID we were using on
             // the previous path.
-            self.prev_path = Some((self.rem_cids.active(), prev));
+            // TODO(@bastienvty): Handle better failure if no rem_cid for path_id
+            let rem_cid = self
+                .rem_cids
+                .get(&path_id)
+                .map(|cid_queue| cid_queue.active())
+                .unwrap_or_else(|| {
+                    // If path_id doesn't exist, fall back to initial path
+                    self.rem_cids
+                        .get(&PathId::INITIAL)
+                        .map(|cid_queue| cid_queue.active())
+                        .expect("initial path CID must exist")
+                });
+            path.prev = Some((rem_cid, prev));
         }
 
         self.timers.set(
-            Timer::PathValidation,
-            now + 3 * cmp::max(self.pto(SpaceId::Data), prev_pto),
+            Timer::PathValidation(path_id),
+            now + 3 * cmp::max(self.pto(Epoch::Data, path_id), prev_pto),
         );
     }
 
     /// Handle a change in the local address, i.e. an active migration
-    pub fn local_address_changed(&mut self) {
-        self.update_rem_cid();
-        self.ping();
+    pub fn local_address_changed(&mut self, path_id: PathId) {
+        self.update_rem_cid(path_id);
+        self.ping_on_path(path_id);
     }
 
     /// Switch to a previously unused remote connection ID, if possible
-    fn update_rem_cid(&mut self) {
-        let (reset_token, retired) = match self.rem_cids.next() {
-            Some(x) => x,
-            None => return,
-        };
+    fn update_rem_cid(&mut self, path_id: PathId) {
+        if let Some(rem_cid) = self.rem_cids.get_mut(&path_id) {
+            let (reset_token, retired) = match rem_cid.next() {
+                Some(x) => x,
+                None => return,
+            };
 
-        // Retire the current remote CID and any CIDs we had to skip.
-        self.spaces[SpaceId::Data]
-            .pending
-            .retire_cids
-            .extend(retired);
-        self.set_reset_token(reset_token);
+            // Retire the current remote CID and any CIDs we had to skip.
+            self.spaces[Epoch::Data]
+                .pending
+                .retire_cids
+                .extend(retired.map(|seq| (path_id, seq)));
+            self.set_reset_token(path_id, reset_token, None);
+        }
     }
 
-    fn set_reset_token(&mut self, reset_token: ResetToken) {
+    /// Sets the stateless reset token for a path
+    ///
+    /// Associates a cryptographically secure reset token with a path, enabling stateless
+    /// connection reset detection on a per-path basis. The token is linked to the path's
+    /// currently active CID. Since each path uses only one active CID at a time, only one
+    /// reset token per path is needed.
+    ///
+    /// The token is stored locally and registered with the endpoint for stateless reset
+    /// detection.
+    ///
+    /// If the `remote` address is `None`, the path's current remote address is used. This
+    /// means the path must already exist in the connection's path map. If not a panic will
+    /// occur.
+    fn set_reset_token(
+        &mut self,
+        path_id: PathId,
+        reset_token: ResetToken,
+        remote: Option<SocketAddr>,
+    ) {
+        let remote = remote.unwrap_or_else(|| self.path_data(path_id).addresses.remote);
         self.endpoint_events
-            .push_back(EndpointEventInner::ResetToken(
-                self.path.remote,
-                reset_token,
-            ));
-        self.peer_params.stateless_reset_token = Some(reset_token);
+            .push_back(EndpointEventInner::ResetToken(path_id, remote, reset_token));
+
+        self.stateless_reset_tokens.insert(path_id, reset_token);
     }
 
     /// Issue an initial set of connection IDs to the peer upon connection
     fn issue_first_cids(&mut self, now: Instant) {
-        if self.local_cid_state.cid_len() == 0 {
-            return;
-        }
-
-        // Subtract 1 to account for the CID we supplied while handshaking
-        let mut n = self.peer_params.issue_cids_limit() - 1;
-        if let ConnectionSide::Server { server_config } = &self.side {
-            if server_config.has_preferred_address() {
-                // We also sent a CID in the transport parameters
-                n -= 1;
+        if let Some(cid_state) = self.local_cid_states.get(&PathId::INITIAL) {
+            if cid_state.cid_len() == 0 {
+                return;
             }
+
+            // Subtract 1 to account for the CID we supplied while handshaking
+            let mut n = self.peer_params.issue_cids_limit() - 1;
+            if let ConnectionSide::Server { server_config } = &self.side {
+                if server_config.has_preferred_address() {
+                    // We also sent a CID in the transport parameters
+                    n -= 1;
+                }
+            }
+            self.endpoint_events
+                .push_back(EndpointEventInner::NeedIdentifiers(now, PathId::INITIAL, n));
         }
-        self.endpoint_events
-            .push_back(EndpointEventInner::NeedIdentifiers(now, n));
+    }
+
+    fn issue_first_path_cids(&mut self, now: Instant, from_path_id: PathId, to_path_id: PathId) {
+        // Only iterate through the new path IDs that need CIDs
+        for path_id_value in from_path_id.0..=to_path_id.0 {
+            let path_id = PathId(path_id_value);
+
+            // Skip if this path already has issued CIDs
+            if self.rem_cids.contains_key(&path_id) {
+                continue;
+            }
+
+            // Request CIDs for this new path up to the active connection ID limit (same for all paths)
+            self.endpoint_events
+                .push_back(EndpointEventInner::NeedIdentifiers(
+                    now,
+                    path_id,
+                    self.peer_params.issue_cids_limit(),
+                ));
+        }
     }
 
     fn populate_packet(
         &mut self,
         now: Instant,
-        space_id: SpaceId,
+        epoch: Epoch,
+        path_id: PathId,
+        path_exclusive_only: bool,
         buf: &mut Vec<u8>,
         max_size: usize,
         pn: u64,
         #[cfg(feature = "recv-ts")] short_header: bool,
     ) -> SentFrames {
         let mut sent = SentFrames::default();
-        let space = &mut self.spaces[space_id];
-        let is_0rtt = space_id == SpaceId::Data && space.crypto.is_none();
-        space.pending_acks.maybe_ack_non_eliciting();
+        let multipath = epoch == Epoch::Data && self.multipath_enabled();
+        let path_id_size_bound = if multipath { frame::MP_SIZE_BOUND } else { 0 };
+
+        // PATH_ABANDON
+        while !path_exclusive_only && multipath && buf.len() + PathAbandon::SIZE_BOUND < max_size {
+            let (path_id, error_code) = match self.spaces[epoch].pending.path_abandons.iter().next()
+            {
+                Some((&to_be_abandoned_path_id, &error_code))
+                    // the current path should never be used for closing itself
+                    if to_be_abandoned_path_id != path_id =>
+                {
+                    (to_be_abandoned_path_id, error_code)
+                }
+                _ => break,
+            };
+
+            trace!(
+                "PATH_ABANDON for path ID {} with error code {:?}",
+                path_id, error_code
+            );
+            let abandon = PathAbandon {
+                path_id,
+                error_code,
+            };
+            abandon.encode(buf);
+            sent.retransmits
+                .get_or_create()
+                .path_abandons
+                .insert(path_id, error_code);
+            self.stats.frame_tx.path_abandon += 1;
+
+            self.timers.reset(
+                Timer::PathNotAbandon(path_id),
+                now + 3 * self.pto_max_path(Epoch::Data),
+            );
+            self.spaces[epoch].pending.path_abandons.remove(&path_id);
+        }
+
+        let path = self
+            .paths
+            .get_mut(&path_id)
+            .expect("path must exist to populate packet");
+        let space = &mut self.spaces[epoch];
+        let is_0rtt = epoch == Epoch::Data && space.crypto.is_none();
+        // Ensure the packet number space exists and is initialized, can then use unwrap safely
+        space
+            .ensure_pns(epoch, path_id, &mut self.rng)
+            .pending_acks
+            .maybe_ack_non_eliciting();
 
         // HANDSHAKE_DONE
-        if !is_0rtt && mem::replace(&mut space.pending.handshake_done, false) {
-            buf.write(frame::FrameType::HANDSHAKE_DONE);
+        if !is_0rtt
+            && !path_exclusive_only
+            && mem::replace(&mut space.pending.handshake_done, false)
+        {
+            buf.write(FrameType::HANDSHAKE_DONE);
             sent.retransmits.get_or_create().handshake_done = true;
             // This is just a u8 counter and the frame is typically just sent once
             self.stats.frame_tx.handshake_done =
                 self.stats.frame_tx.handshake_done.saturating_add(1);
         }
 
+        // PATH_RESPONSE
+        if buf.len() + 9 < max_size && epoch == Epoch::Data {
+            if let Some(token) = path
+                .data
+                .path_responses
+                .pop_on_path(path.data.addresses.remote)
+            {
+                sent.non_retransmits = true;
+                sent.requires_padding = true;
+                trace!("PATH_RESPONSE {:08x}", token);
+                buf.write(FrameType::PATH_RESPONSE);
+                buf.write(token);
+                self.stats.frame_tx.path_response += 1;
+            }
+        }
+
+        // PATH_CHALLENGE
+        if buf.len() + 9 < max_size && epoch == Epoch::Data {
+            // Transmit challenges with every outgoing frame on an unvalidated path
+            if let Some(token) = path.data.challenge {
+                // But only send a packet solely for that purpose at most once
+                path.data.challenge_pending = false;
+                sent.non_retransmits = true;
+                sent.requires_padding = true;
+                trace!("PATH_CHALLENGE {:08x}", token);
+                buf.write(FrameType::PATH_CHALLENGE);
+                buf.write(token);
+                self.stats.frame_tx.path_challenge += 1;
+            }
+        }
+
         // PING
-        if mem::replace(&mut space.ping_pending, false) {
+        if let Some(_) = space.pns_mut(path_id).unwrap().ping_pending.get(&path_id) {
             trace!("PING");
-            buf.write(frame::FrameType::PING);
+            buf.write(FrameType::PING);
             sent.non_retransmits = true;
             self.stats.frame_tx.ping += 1;
+            space
+                .pns_mut(path_id)
+                .unwrap()
+                .ping_pending
+                .remove(&path_id);
         }
 
         // IMMEDIATE_ACK
-        if mem::replace(&mut space.immediate_ack_pending, false) {
+        if mem::replace(
+            &mut space.pns_mut(path_id).unwrap().immediate_ack_pending,
+            false,
+        ) {
             trace!("IMMEDIATE_ACK");
-            buf.write(frame::FrameType::IMMEDIATE_ACK);
+            buf.write(FrameType::IMMEDIATE_ACK);
             sent.non_retransmits = true;
             self.stats.frame_tx.immediate_ack += 1;
         }
 
         // ACK
-        if space.pending_acks.can_send() {
+        if space.pns(path_id).unwrap().pending_acks.can_send() {
             self.populate_acks(
                 now,
+                path_id,
                 &mut sent,
-                space_id,
+                epoch,
                 #[cfg(feature = "recv-ts")]
                 short_header,
                 buf,
             );
         }
-        let space = &mut self.spaces[space_id];
+        let path = self
+            .paths
+            .get_mut(&path_id)
+            .expect("path must exist to populate packet");
+        let space = &mut self.spaces[epoch];
 
         // ACK_FREQUENCY
-        if mem::replace(&mut space.pending.ack_frequency, false) {
+        if !path_exclusive_only && mem::replace(&mut space.pending.ack_frequency, false) {
             let sequence_number = self.ack_frequency.next_sequence_number();
 
             // Safe to unwrap because this is always provided when ACK frequency is enabled
@@ -3324,14 +4697,14 @@ impl Connection {
 
             // Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
             let max_ack_delay = self.ack_frequency.candidate_max_ack_delay(
-                self.path.rtt.get(),
+                path.data.rtt.get(),
                 config,
                 &self.peer_params,
             );
 
             trace!(?max_ack_delay, "ACK_FREQUENCY");
 
-            frame::AckFrequency {
+            AckFrequency {
                 sequence: sequence_number,
                 ack_eliciting_threshold: config.ack_eliciting_threshold,
                 request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
@@ -3345,35 +4718,8 @@ impl Connection {
             self.stats.frame_tx.ack_frequency += 1;
         }
 
-        // PATH_CHALLENGE
-        if buf.len() + 9 < max_size && space_id == SpaceId::Data {
-            // Transmit challenges with every outgoing frame on an unvalidated path
-            if let Some(token) = self.path.challenge {
-                // But only send a packet solely for that purpose at most once
-                self.path.challenge_pending = false;
-                sent.non_retransmits = true;
-                sent.requires_padding = true;
-                trace!("PATH_CHALLENGE {:08x}", token);
-                buf.write(frame::FrameType::PATH_CHALLENGE);
-                buf.write(token);
-                self.stats.frame_tx.path_challenge += 1;
-            }
-        }
-
-        // PATH_RESPONSE
-        if buf.len() + 9 < max_size && space_id == SpaceId::Data {
-            if let Some(token) = self.path_responses.pop_on_path(self.path.remote) {
-                sent.non_retransmits = true;
-                sent.requires_padding = true;
-                trace!("PATH_RESPONSE {:08x}", token);
-                buf.write(frame::FrameType::PATH_RESPONSE);
-                buf.write(token);
-                self.stats.frame_tx.path_response += 1;
-            }
-        }
-
         // CRYPTO
-        while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt {
+        while !is_0rtt && !path_exclusive_only && buf.len() + Crypto::SIZE_BOUND < max_size {
             let mut frame = match space.pending.crypto.pop_front() {
                 Some(x) => x,
                 None => break,
@@ -3396,7 +4742,7 @@ impl Connection {
                 .min(max_crypto_data_size);
 
             let data = frame.data.split_to(len);
-            let truncated = frame::Crypto {
+            let truncated = Crypto {
                 offset: frame.offset,
                 data,
             };
@@ -3414,7 +4760,7 @@ impl Connection {
             }
         }
 
-        if space_id == SpaceId::Data {
+        if epoch == Epoch::Data {
             self.streams.write_control_frames(
                 buf,
                 &mut space.pending,
@@ -3424,44 +4770,168 @@ impl Connection {
             );
         }
 
-        // NEW_CONNECTION_ID
-        while buf.len() + NewConnectionId::SIZE_BOUND < max_size {
+        // 1-RTT MPQUIC frames
+        if !path_exclusive_only && multipath {
+            // PATH_STATUS_AVAILABLE or PATH_STATUS_BACKUP
+            while buf.len() + PathStatus::SIZE_BOUND < max_size {
+                let path_id = match space.pending.path_status_updates.iter().next() {
+                    Some(x) => *x,
+                    None => break,
+                };
+                space.pending.path_status_updates.remove(&path_id);
+                let Some(state) = self.paths.get_mut(&path_id) else {
+                    // Path was removed before we could send the update, skip it
+                    continue;
+                };
+                let status = state.data.path_status.local_status();
+                let frame_name = match status {
+                    PathStatusType::Available => "PATH_STATUS_AVAILABLE",
+                    PathStatusType::Backup => "PATH_STATUS_BACKUP",
+                };
+                trace!(
+                    path_id = %path_id,
+                    path_status = ?state.data.path_status,
+                    frame_name = %frame_name
+                );
+                let next_sequence = state.data.path_status.next_sequence();
+                status.to_frame(path_id, next_sequence).encode(buf);
+                sent.retransmits
+                    .get_or_create()
+                    .path_status_updates
+                    .insert(path_id);
+                match status {
+                    PathStatusType::Available => self.stats.frame_tx.path_status_available += 1,
+                    PathStatusType::Backup => self.stats.frame_tx.path_status_backup += 1,
+                }
+            }
+
+            // MAX_PATH_ID
+            if space.pending.max_path_id && buf.len() + path_id_size_bound < max_size {
+                space.pending.max_path_id = false;
+                trace!(val = %self.local_max_path_id, "MAX_PATH_ID");
+
+                buf.write(FrameType::MAX_PATH_ID);
+                buf.write(self.local_max_path_id);
+                sent.retransmits.get_or_create().max_path_id = true;
+                self.stats.frame_tx.max_path_id += 1;
+            }
+
+            // PATHS_BLOCKED
+            if space.pending.paths_blocked && buf.len() + path_id_size_bound < max_size {
+                space.pending.paths_blocked = false;
+                trace!(val = %self.rem_max_path_id, "PATHS_BLOCKED");
+
+                buf.write(FrameType::PATHS_BLOCKED);
+                buf.write(self.rem_max_path_id);
+                sent.retransmits.get_or_create().paths_blocked = true;
+                self.stats.frame_tx.paths_blocked += 1;
+            }
+
+            // PATH_CIDS_BLOCKED
+            while buf.len() + path_id_size_bound + 8 < max_size {
+                let blocked_path_id = match space.pending.path_cids_blocked.iter().next() {
+                    Some(x) => *x,
+                    None => break,
+                };
+                space.pending.path_cids_blocked.remove(&blocked_path_id);
+                let next_sequence = match self.rem_cids.get(&blocked_path_id) {
+                    Some(cid) => cid.active_seq() + 1,
+                    None => 0,
+                };
+
+                trace!(
+                    path_id = %blocked_path_id,
+                    next_sequence = next_sequence,
+                    "PATH_CIDS_BLOCKED"
+                );
+                buf.write(FrameType::PATH_CIDS_BLOCKED);
+                buf.write(blocked_path_id);
+                buf.write_var(next_sequence);
+                sent.retransmits
+                    .get_or_create()
+                    .path_cids_blocked
+                    .insert(blocked_path_id);
+                self.stats.frame_tx.path_cids_blocked += 1;
+            }
+        }
+
+        // NEW_CONNECTION_ID or PATH_NEW_CONNECTION_ID if multipath is enabled
+        while !path_exclusive_only
+            && buf.len() + path_id_size_bound + NewConnectionId::SIZE_BOUND < max_size
+        {
             let issued = match space.pending.new_cids.pop() {
                 Some(x) => x,
                 None => break,
             };
+
+            let frame_name = if multipath {
+                "PATH_NEW_CONNECTION_ID"
+            } else {
+                "NEW_CONNECTION_ID"
+            };
             trace!(
+                path_id = %issued.path_id,
                 sequence = issued.sequence,
                 id = %issued.id,
-                "NEW_CONNECTION_ID"
+                frame_name
             );
-            frame::NewConnectionId {
+            let Some(retire_prior_to) = self
+                .local_cid_states
+                .get(&issued.path_id)
+                .map(|state| state.retire_prior_to())
+            else {
+                // A NEW_CONNECTION_ID was issued for a path with no CID state, ignore it
+                continue;
+            };
+            NewConnectionId {
+                path_id: multipath.then_some(issued.path_id),
                 sequence: issued.sequence,
-                retire_prior_to: self.local_cid_state.retire_prior_to(),
+                retire_prior_to,
                 id: issued.id,
                 reset_token: issued.reset_token,
             }
             .encode(buf);
             sent.retransmits.get_or_create().new_cids.push(issued);
-            self.stats.frame_tx.new_connection_id += 1;
+            if multipath {
+                self.stats.frame_tx.path_new_connection_id += 1;
+            } else {
+                self.stats.frame_tx.new_connection_id += 1;
+            }
         }
 
-        // RETIRE_CONNECTION_ID
-        while buf.len() + frame::RETIRE_CONNECTION_ID_SIZE_BOUND < max_size {
-            let seq = match space.pending.retire_cids.pop() {
+        // RETIRE_CONNECTION_ID or PATH_RETIRE_CONNECTION_ID if multipath is enabled
+        while !path_exclusive_only
+            && buf.len() + path_id_size_bound + RetireConnectionId::SIZE_BOUND < max_size
+        {
+            let ret = match space.pending.retire_cids.pop() {
                 Some(x) => x,
                 None => break,
             };
-            trace!(sequence = seq, "RETIRE_CONNECTION_ID");
-            buf.write(frame::FrameType::RETIRE_CONNECTION_ID);
-            buf.write_var(seq);
-            sent.retransmits.get_or_create().retire_cids.push(seq);
-            self.stats.frame_tx.retire_connection_id += 1;
+            let frame_name = if multipath {
+                "PATH_RETIRE_CONNECTION_ID"
+            } else {
+                "RETIRE_CONNECTION_ID"
+            };
+            trace!(path_id = %ret.0, sequence = ret.1, frame_name);
+            RetireConnectionId {
+                path_id: multipath.then_some(ret.0),
+                sequence: ret.1,
+            }
+            .encode(buf);
+            sent.retransmits.get_or_create().retire_cids.push(ret);
+            if multipath {
+                self.stats.frame_tx.path_retire_connection_id += 1;
+            } else {
+                self.stats.frame_tx.retire_connection_id += 1;
+            }
         }
 
         // DATAGRAM
         let mut sent_datagrams = false;
-        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
+        while !path_exclusive_only
+            && buf.len() + Datagram::SIZE_BOUND < max_size
+            && epoch == Epoch::Data
+        {
             match self.datagrams.write(buf, max_size) {
                 true => {
                     sent_datagrams = true;
@@ -3477,46 +4947,48 @@ impl Connection {
         }
 
         // NEW_TOKEN
-        while let Some(remote_addr) = space.pending.new_tokens.pop() {
-            debug_assert_eq!(space_id, SpaceId::Data);
-            let ConnectionSide::Server { server_config } = &self.side else {
-                panic!("NEW_TOKEN frames should not be enqueued by clients");
-            };
+        if !path_exclusive_only {
+            while let Some(remote_addr) = space.pending.new_tokens.pop() {
+                debug_assert_eq!(epoch, Epoch::Data);
+                let ConnectionSide::Server { server_config } = &self.side else {
+                    panic!("NEW_TOKEN frames should not be enqueued by clients");
+                };
 
-            if remote_addr != self.path.remote {
-                // NEW_TOKEN frames contain tokens bound to a client's IP address, and are only
-                // useful if used from the same IP address.  Thus, we abandon enqueued NEW_TOKEN
-                // frames upon an path change. Instead, when the new path becomes validated,
-                // NEW_TOKEN frames may be enqueued for the new path instead.
-                continue;
+                if remote_addr != self.paths.get(&path_id).unwrap().data.addresses.remote {
+                    // NEW_TOKEN frames contain tokens bound to a client's IP address, and are only
+                    // useful if used from the same IP address.  Thus, we abandon enqueued NEW_TOKEN
+                    // frames upon an path change. Instead, when the new path becomes validated,
+                    // NEW_TOKEN frames may be enqueued for the new path instead.
+                    continue;
+                }
+
+                let token = Token::new(
+                    TokenPayload::Validation {
+                        ip: remote_addr.ip(),
+                        issued: server_config.time_source.now(),
+                    },
+                    &mut self.rng,
+                );
+                let new_token = NewToken {
+                    token: token.encode(&*server_config.token_key).into(),
+                };
+
+                if buf.len() + new_token.size() >= max_size {
+                    self.spaces[epoch].pending.new_tokens.push(remote_addr);
+                    break;
+                }
+
+                new_token.encode(buf);
+                sent.retransmits
+                    .get_or_create()
+                    .new_tokens
+                    .push(remote_addr);
+                self.stats.frame_tx.new_token += 1;
             }
-
-            let token = Token::new(
-                TokenPayload::Validation {
-                    ip: remote_addr.ip(),
-                    issued: server_config.time_source.now(),
-                },
-                &mut self.rng,
-            );
-            let new_token = NewToken {
-                token: token.encode(&*server_config.token_key).into(),
-            };
-
-            if buf.len() + new_token.size() >= max_size {
-                space.pending.new_tokens.push(remote_addr);
-                break;
-            }
-
-            new_token.encode(buf);
-            sent.retransmits
-                .get_or_create()
-                .new_tokens
-                .push(remote_addr);
-            self.stats.frame_tx.new_token += 1;
         }
 
         // STREAM
-        if space_id == SpaceId::Data {
+        if !path_exclusive_only && epoch == Epoch::Data {
             sent.stream_frames =
                 self.streams
                     .write_stream_frames(buf, max_size, self.config.send_fairness);
@@ -3529,28 +5001,48 @@ impl Connection {
     /// Write pending ACKs into a buffer
     ///
     /// This method assumes ACKs are pending, and should only be called if
-    /// `!PendingAcks::ranges().is_empty()` returns `true`.
+    /// `!PendingAcks::ranges().is_empty()` returns `true` and that `pns(path_id)` returns `Some`.
     fn populate_acks(
         &mut self,
         now: Instant,
+        path_id: PathId,
         sent: &mut SentFrames,
-        space_id: SpaceId,
+        epoch: Epoch,
         #[cfg(feature = "recv-ts")] is_short_header: bool,
         buf: &mut Vec<u8>,
     ) {
-        let space = &mut self.spaces[space_id];
-        debug_assert!(!space.pending_acks.ranges().is_empty());
+        let multipath = epoch == Epoch::Data && self.multipath_enabled();
+
+        #[cfg(feature = "recv-ts")]
+        let recv_timestamps = self
+            .path_data_mut(path_id)
+            .ack_timestamp_builder
+            .as_mut()
+            .and_then(|builder| {
+                if is_short_header {
+                    Some(builder.prepare())
+                } else {
+                    None
+                }
+            });
+
+        let space = &mut self.spaces[epoch];
+        let pns = space
+            .pns(path_id)
+            .expect("populate_acks called with no PNS");
+        let ranges = pns.pending_acks.ranges();
+        debug_assert!(!ranges.is_empty());
 
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(space.crypto.is_some(), "tried to send ACK in 0-RTT");
         let ecn = if self.receiving_ecn {
-            Some(&space.ecn_counters)
+            Some(&pns.ecn_counters)
         } else {
             None
         };
-        sent.largest_acked = space.pending_acks.ranges().max();
+        sent.largest_acked = ranges.max();
 
-        let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
+        let delay_micros = pns.pending_acks.ack_delay(now).as_micros() as u64;
 
         // TODO: This should come from `TransportConfig` if that gets configurable.
         let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
@@ -3558,45 +5050,51 @@ impl Connection {
 
         trace!(
             "ACK {:?}, Delay = {}us",
-            space.pending_acks.ranges(),
+            pns.pending_acks.ranges(),
             delay_micros
         );
 
         frame::Ack::encode(
+            multipath.then_some(path_id),
             delay as _,
-            space.pending_acks.ranges(),
+            pns.pending_acks.ranges(),
             ecn,
             #[cfg(feature = "recv-ts")]
-            self.path
-                .ack_timestamp_builder
-                .as_mut()
-                .and_then(|builder| {
-                    if is_short_header {
-                        Some(builder.prepare())
-                    } else {
-                        None
-                    }
-                }),
+            recv_timestamps,
             buf,
         );
 
-        self.stats.frame_tx.acks += 1;
+        if multipath {
+            self.stats.frame_tx.path_acks += 1;
+        } else {
+            self.stats.frame_tx.acks += 1;
+        }
     }
 
     fn close_common(&mut self) {
         trace!("connection closed");
-        for &timer in &Timer::VALUES {
-            self.timers.stop(timer);
-        }
+        self.timers.clear();
     }
 
     fn set_close_timer(&mut self, now: Instant) {
-        self.timers
-            .set(Timer::Close, now + 3 * self.pto(self.highest_space));
+        self.timers.set(
+            Timer::Close,
+            now + 3 * self.pto_max_path(self.highest_epoch),
+        );
     }
 
     /// Handle transport parameters received from the peer
-    fn handle_peer_params(&mut self, params: TransportParameters) -> Result<(), TransportError> {
+    fn handle_peer_params(
+        &mut self,
+        params: TransportParameters,
+        loc_cid: ConnectionId,
+        rem_cid: ConnectionId,
+    ) -> Result<(), TransportError> {
+        if params.initial_max_path_id.is_some() && (loc_cid.is_empty() || rem_cid.is_empty()) {
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "Zero-length CIDs use is forbidden for multipath",
+            ));
+        }
         if Some(self.orig_rem_cid) != params.initial_src_cid
             || (self.side.is_client()
                 && (Some(self.initial_dst_cid) != params.original_dst_cid
@@ -3609,6 +5107,14 @@ impl Connection {
 
         self.set_peer_params(params);
 
+        if self.multipath_enabled() {
+            self.packet_scheduler = self
+                .config
+                .packet_scheduler
+                .as_ref()
+                .map(|factory| factory.clone().build())
+        }
+
         Ok(())
     }
 
@@ -3617,8 +5123,10 @@ impl Connection {
         self.idle_timeout =
             negotiate_max_idle_timeout(self.config.max_idle_timeout, Some(params.max_idle_timeout));
         trace!("negotiated max idle timeout {:?}", self.idle_timeout);
+        let path_id = PathId::INITIAL;
         if let Some(ref info) = params.preferred_address {
-            self.rem_cids.insert(frame::NewConnectionId {
+            self.rem_cids.get_mut(&path_id).expect("preferred address CID is missing").insert(NewConnectionId {
+                path_id: Some(path_id), // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-2.2-3
                 sequence: 1,
                 id: info.connection_id,
                 reset_token: info.stateless_reset_token,
@@ -3629,29 +5137,49 @@ impl Connection {
 
         #[cfg(feature = "recv-ts")]
         if params.max_receive_timestamps_per_ack.is_some() {
-            self.path.ack_timestamp_builder.get_or_insert_with(|| {
-                // TODO: This should come from `TransportConfig` if that gets configurable.
-                let shift = TransportParameters::default()
-                    .receive_timestamps_exponent
-                    .into_inner();
-                let max_per_ack = params.max_receive_timestamps_per_ack.unwrap().into_inner();
-                ack_recv_timestamp::AckTimestampBuilder::new(shift, max_per_ack)
-            });
+            self.path_data_mut(path_id)
+                .ack_timestamp_builder
+                .get_or_insert_with(|| {
+                    // TODO: This should come from `TransportConfig` if that gets configurable.
+                    let shift = TransportParameters::default()
+                        .receive_timestamps_exponent
+                        .into_inner();
+                    let max_per_ack = params.max_receive_timestamps_per_ack.unwrap().into_inner();
+                    ack_recv_timestamp::AckTimestampBuilder::new(shift, max_per_ack)
+                });
         }
+
+        if let (Some(local_max_path_id), Some(peer_max_path_id)) =
+            (self.config.max_additional_paths, params.initial_max_path_id)
+        {
+            self.local_max_path_id = local_max_path_id.into();
+            self.rem_max_path_id = peer_max_path_id;
+            trace!(local_max_path_id = %self.local_max_path_id, rem_max_path_id = %self.rem_max_path_id, "negotiated multipath parameters");
+        }
+
+        if let Some(token) = params.stateless_reset_token {
+            self.stateless_reset_tokens.insert(path_id, token);
+        }
+
         self.peer_params = params;
-        self.path.mtud.on_peer_max_udp_payload_size_received(
-            u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX),
-        );
+        let peer_params_max_udp_payload_size = self.peer_params.max_udp_payload_size;
+        self.path_data_mut(path_id)
+            .mtud
+            .on_peer_max_udp_payload_size_received(
+                u16::try_from(peer_params_max_udp_payload_size.into_inner()).unwrap_or(u16::MAX),
+            );
     }
 
     fn decrypt_packet(
         &mut self,
         now: Instant,
+        path_id: PathId,
         packet: &mut Packet,
     ) -> Result<Option<u64>, Option<TransportError>> {
         let result = packet_crypto::decrypt_packet_body(
             packet,
             &self.spaces,
+            self.multipath_enabled().then_some(path_id),
             self.zero_rtt_crypto.as_ref(),
             self.key_phase,
             self.prev_crypto.as_ref(),
@@ -3666,14 +5194,14 @@ impl Connection {
         if result.outgoing_key_update_acked {
             if let Some(prev) = self.prev_crypto.as_mut() {
                 prev.end_packet = Some((result.number, now));
-                self.set_key_discard_timer(now, packet.header.space());
+                self.set_key_discard_timer(now, packet.header.epoch());
             }
         }
 
         if result.incoming_key_update {
             trace!("key update authenticated");
             self.update_keys(Some((result.number, now)), true);
-            self.set_key_discard_timer(now, packet.header.space());
+            self.set_key_discard_timer(now, packet.header.epoch());
         }
 
         Ok(Some(result.number))
@@ -3693,14 +5221,17 @@ impl Connection {
             .confidentiality_limit()
             .saturating_sub(KEY_UPDATE_MARGIN);
         let old = mem::replace(
-            &mut self.spaces[SpaceId::Data]
+            &mut self.spaces[Epoch::Data]
                 .crypto
                 .as_mut()
                 .unwrap() // safe because update_keys() can only be triggered by short packets
                 .packet,
             mem::replace(self.next_crypto.as_mut().unwrap(), new),
         );
-        self.spaces[SpaceId::Data].sent_with_keys = 0;
+        // Reset sent_with_keys for all PNS in Data epoch
+        for pns in self.spaces[Epoch::Data].pns_values_mut() {
+            pns.sent_with_keys = 0;
+        }
         self.prev_crypto = Some(PrevCrypto {
             crypto: old,
             end_packet,
@@ -3717,19 +5248,22 @@ impl Connection {
     ///
     /// According to the spec, this will result in an error if the remote endpoint does not support
     /// the Acknowledgement Frequency extension
-    pub(crate) fn immediate_ack(&mut self) {
-        self.spaces[self.highest_space].immediate_ack_pending = true;
+    pub(crate) fn immediate_ack(&mut self, path_id: PathId) {
+        if let Some(pns) = self.spaces[self.highest_epoch].pns_mut(path_id) {
+            pns.immediate_ack_pending = true;
+        }
     }
 
     /// Decodes a packet, returning its decrypted payload, so it can be inspected in tests
     #[cfg(test)]
     pub(crate) fn decode_packet(&self, event: &ConnectionEvent) -> Option<Vec<u8>> {
-        let (first_decode, remaining) = match &event.0 {
+        let (path_id, first_decode, remaining) = match &event.0 {
             ConnectionEventInner::Datagram(DatagramConnectionEvent {
+                path_id,
                 first_decode,
                 remaining,
                 ..
-            }) => (first_decode, remaining),
+            }) => (path_id, first_decode, remaining),
             _ => return None,
         };
 
@@ -3741,13 +5275,14 @@ impl Connection {
             first_decode.clone(),
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
-            self.peer_params.stateless_reset_token,
+            self.stateless_reset_tokens.get(path_id).copied(),
         )?;
 
         let mut packet = decrypted_header.packet?;
         packet_crypto::decrypt_packet_body(
             &mut packet,
             &self.spaces,
+            self.multipath_enabled().then_some(*path_id),
             self.zero_rtt_crypto.as_ref(),
             self.key_phase,
             self.prev_crypto.as_ref(),
@@ -3762,25 +5297,30 @@ impl Connection {
     /// acknowledged or declared lost.
     #[cfg(test)]
     pub(crate) fn bytes_in_flight(&self) -> u64 {
-        self.path.in_flight.bytes
+        self.path_data(PathId(0)).in_flight.bytes
     }
 
     /// Number of bytes worth of non-ack-only packets that may be sent
     #[cfg(test)]
     pub(crate) fn congestion_window(&self) -> u64 {
-        self.path
+        self.path_data(PathId(0))
             .congestion
             .window()
-            .saturating_sub(self.path.in_flight.bytes)
+            .saturating_sub(self.path_data(PathId(0)).in_flight.bytes)
     }
 
     /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        Timer::VALUES
-            .iter()
-            .filter(|&&t| !matches!(t, Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard))
-            .filter_map(|&t| Some((t, self.timers.get(t)?)))
+        self.timers
+            .into_iter()
+            .filter(|(&t, _)| {
+                !matches!(
+                    t,
+                    Timer::KeepAlive | Timer::PushNewCid(_) | Timer::KeyDiscard
+                )
+            })
+            .map(|(&t, &time)| (t, time))
             .min_by_key(|&(_, time)| time)
             .map_or(true, |(timer, _)| timer == Timer::Idle)
     }
@@ -3788,69 +5328,82 @@ impl Connection {
     /// Whether explicit congestion notification is in use on outgoing packets.
     #[cfg(test)]
     pub(crate) fn using_ecn(&self) -> bool {
-        self.path.sending_ecn
+        self.path_data(PathId(0)).sending_ecn
     }
 
     /// The number of received bytes in the current path
     #[cfg(test)]
     pub(crate) fn total_recvd(&self) -> u64 {
-        self.path.total_recvd
+        self.path_data(PathId(0)).total_recvd
     }
 
     #[cfg(test)]
-    pub(crate) fn active_local_cid_seq(&self) -> (u64, u64) {
-        self.local_cid_state.active_seq()
+    pub(crate) fn active_local_cid_seq(&self, path_id: PathId) -> (u64, u64) {
+        self.local_cid_states
+            .get(&path_id)
+            .map(|cid_state| cid_state.active_seq())
+            .unwrap_or((0, 0))
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn active_local_path_cid_seq(&self, path_id: u32) -> (u64, u64) {
+        self.local_cid_states
+            .get(&PathId(path_id))
+            .unwrap()
+            .active_seq()
     }
 
     /// Instruct the peer to replace previously issued CIDs by sending a NEW_CONNECTION_ID frame
     /// with updated `retire_prior_to` field set to `v`
     #[cfg(test)]
-    pub(crate) fn rotate_local_cid(&mut self, v: u64, now: Instant) {
-        let n = self.local_cid_state.assign_retire_seq(v);
-        self.endpoint_events
-            .push_back(EndpointEventInner::NeedIdentifiers(now, n));
+    pub(crate) fn rotate_local_cid(&mut self, path_id: PathId, v: u64, now: Instant) {
+        if let Some(cid_state) = self.local_cid_states.get_mut(&path_id) {
+            let n = cid_state.assign_retire_seq(v);
+            self.endpoint_events
+                .push_back(EndpointEventInner::NeedIdentifiers(now, path_id, n));
+        }
     }
 
     /// Check the current active remote CID sequence
     #[cfg(test)]
-    pub(crate) fn active_rem_cid_seq(&self) -> u64 {
-        self.rem_cids.active_seq()
+    pub(crate) fn active_rem_cid_seq(&self, path_id: PathId) -> u64 {
+        self.rem_cids
+            .get(&path_id)
+            .map(|rem_cid| rem_cid.active_seq())
+            .unwrap_or(0)
     }
 
     /// Returns the detected maximum udp payload size for the current path
     #[cfg(test)]
     pub(crate) fn path_mtu(&self) -> u16 {
-        self.path.current_mtu()
+        self.path_data(PathId(0)).current_mtu()
     }
 
     /// Whether we have 1-RTT data to send
     ///
-    /// See also `self.space(SpaceId::Data).can_send()`
-    fn can_send_1rtt(&self, max_size: usize) -> bool {
-        self.streams.can_send_stream_data()
-            || self.path.challenge_pending
-            || self
-                .prev_path
-                .as_ref()
-                .is_some_and(|(_, x)| x.challenge_pending)
-            || !self.path_responses.is_empty()
+    /// See also `self.spaces[Epoch::Data].pns(<path_id>).can_send()`
+    fn can_send_1rtt(&self, path_id: PathId, max_size: usize, is_backup: bool) -> SendableFrames {
+        let path_exclusive = self.paths.get(&path_id).is_some_and(|path| {
+            path.data.challenge_pending
+                || path
+                    .prev
+                    .as_ref()
+                    .is_some_and(|(_, path)| path.challenge_pending)
+                || !path.data.path_responses.is_empty()
+        });
+
+        let other = !is_backup && self.streams.can_send_stream_data()
             || self
                 .datagrams
                 .outgoing
                 .front()
-                .is_some_and(|x| x.size(true) <= max_size)
-    }
+                .is_some_and(|x| x.size(true) <= max_size);
 
-    /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
-    fn remove_in_flight(&mut self, packet: &SentPacket) {
-        // Visit known paths from newest to oldest to find the one `packet` was sent on
-        for path in [&mut self.path]
-            .into_iter()
-            .chain(self.prev_path.as_mut().map(|(_, data)| data))
-        {
-            if path.remove_in_flight(packet) {
-                return;
-            }
+        SendableFrames {
+            acks: false,
+            other,
+            path_exclusive,
         }
     }
 
@@ -3862,11 +5415,15 @@ impl Connection {
         self.endpoint_events.push_back(EndpointEventInner::Drained);
     }
 
-    /// Storage size required for the largest packet known to be supported by the current path
+    /// Storage size required for the largest packet known to be supported by all the paths
     ///
     /// Buffers passed to [`Connection::poll_transmit`] should be at least this large.
-    pub fn current_mtu(&self) -> u16 {
-        self.path.current_mtu()
+    pub fn current_max_mtu(&self) -> u16 {
+        self.paths
+            .values()
+            .map(|path| path.data.current_mtu())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Size of non-frame data for a 1-RTT packet
@@ -3875,23 +5432,37 @@ impl Connection {
     /// frames. Changes if the length of the remote connection ID changes, which is expected to be
     /// rare. If `pn` is specified, may additionally change unpredictably due to variations in
     /// latency and packet loss.
-    fn predict_1rtt_overhead(&self, pn: Option<u64>) -> usize {
-        let pn_len = match pn {
-            Some(pn) => PacketNumber::new(
-                pn,
-                self.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0),
-            )
-            .len(),
+    fn predict_1rtt_overhead(&self, pn_path: Option<(u64, PathId)>) -> usize {
+        let no_pn_len = 4;
+        let pn_len = match pn_path {
+            Some((pn, path_id)) => self.spaces[Epoch::Data]
+                .pns(path_id)
+                .map_or(no_pn_len, |pns| {
+                    PacketNumber::new(pn, pns.largest_acked_packet.unwrap_or(0)).len()
+                }),
             // Upper bound
-            None => 4,
+            None => no_pn_len,
+        };
+
+        let cid_len = if let Some((_, path_id)) = pn_path {
+            self.rem_cids
+                .get(&path_id)
+                .map_or(20, |cids| cids.active().len())
+        } else {
+            // TODO(@bastienvty): Good idea to check on all paths? Are they all the same length?
+            self.rem_cids
+                .values()
+                .map(|cids| cids.active().len())
+                .max()
+                .unwrap_or(20)
         };
 
         // 1 byte for flags
-        1 + self.rem_cids.active().len() + pn_len + self.tag_len_1rtt()
+        1 + cid_len + pn_len + self.tag_len_1rtt()
     }
 
     fn tag_len_1rtt(&self) -> usize {
-        let key = match self.spaces[SpaceId::Data].crypto.as_ref() {
+        let key = match self.spaces[Epoch::Data].crypto.as_ref() {
             Some(crypto) => Some(&*crypto.packet.local),
             None => self.zero_rtt_crypto.as_ref().map(|x| &*x.packet),
         };
@@ -3902,15 +5473,18 @@ impl Connection {
     }
 
     /// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
-    fn on_path_validated(&mut self) {
-        self.path.validated = true;
+    fn on_initial_path_validated(&mut self) {
+        let path_id = PathId::INITIAL;
+        let path_data = self.path_data_mut(path_id);
+        path_data.validated = true;
+        let remote = path_data.addresses.remote;
         let ConnectionSide::Server { server_config } = &self.side else {
             return;
         };
-        let new_tokens = &mut self.spaces[SpaceId::Data as usize].pending.new_tokens;
+        let new_tokens = &mut self.spaces[Epoch::Data as usize].pending.new_tokens;
         new_tokens.clear();
         for _ in 0..server_config.validation_token.sent {
-            new_tokens.push(self.path.remote);
+            new_tokens.push(remote);
         }
     }
 
@@ -3919,10 +5493,14 @@ impl Connection {
         self.dscp = dscp;
     }
 
-    fn sync_black_hole_timer(&mut self) {
-        match self.path.mtud.black_hole_detection_timeout() {
-            Some(t) => self.timers.set(Timer::BlackHoleDetection, t),
-            None => self.timers.stop(Timer::BlackHoleDetection),
+    fn sync_black_hole_timer(&mut self, path_id: PathId) {
+        let timeout = self
+            .paths
+            .get(&path_id)
+            .and_then(|p| p.data.mtud.black_hole_detection_timeout());
+        match timeout {
+            Some(t) => self.timers.set(Timer::BlackHoleDetection(path_id), t),
+            None => self.timers.stop(Timer::BlackHoleDetection(path_id)),
         }
     }
 }
@@ -4039,10 +5617,10 @@ pub enum ConnectionError {
     TransportError(#[from] TransportError),
     /// The peer's QUIC stack aborted the connection automatically
     #[error("aborted by peer: {0}")]
-    ConnectionClosed(frame::ConnectionClose),
+    ConnectionClosed(ConnectionClose),
     /// The peer closed the connection
     #[error("closed by peer: {0}")]
-    ApplicationClosed(frame::ApplicationClose),
+    ApplicationClosed(ApplicationClose),
     /// The peer is unable to continue processing this connection, usually due to having restarted
     #[error("reset by peer")]
     Reset,
@@ -4170,6 +5748,8 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
+    /// A path event occurred
+    Path(PathEvent),
 }
 
 fn instant_saturating_sub(x: Instant, y: Instant) -> Duration {
@@ -4222,6 +5802,15 @@ impl SentFrames {
             && !self.non_retransmits
             && self.stream_frames.is_empty()
             && self.retransmits.is_empty(streams)
+    }
+
+    /// Returns whether the packet contains no frames or was not yet processed
+    fn is_empty(&self, streams: &StreamsState) -> bool {
+        self.largest_acked.is_none()
+            && self.stream_frames.is_empty()
+            && self.retransmits.is_empty(streams)
+            && !self.non_retransmits
+            && !self.requires_padding
     }
 }
 

@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    collections::VecDeque,
     fmt,
     future::Future,
     io,
@@ -11,22 +12,25 @@ use std::{
 
 use bytes::Bytes;
 use pin_project_lite::pin_project;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
-use tracing::{Instrument, Span, debug_span};
+use tracing::{Instrument, Span, debug, debug_span};
 
 use crate::{
-    ConnectionEvent, Duration, Instant, VarInt,
+    ConnectionEvent, Duration, Instant, SocketEvent, VarInt,
+    endpoint::SocketWrapper,
     mutex::Mutex,
+    path::{Path, PendingPath},
     recv_stream::RecvStream,
-    runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
+    runtime::{AsyncTimer, Runtime, UdpPoller},
     send_stream::SendStream,
     udp_transmit,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, congestion::Controller,
+    ClosePathError, ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent,
+    PathError, PathEvent, PathId, Side, StreamEvent, StreamId, TransportErrorCode,
+    congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -42,8 +46,10 @@ impl Connecting {
         handle: ConnectionHandle,
         conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        socket_events: mpsc::UnboundedSender<SocketEvent>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
-        socket: Arc<dyn AsyncUdpSocket>,
+        initial_socket: SocketWrapper,
+        sockets: FxHashSet<SocketWrapper>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         let (on_handshake_data_send, on_handshake_data_recv) = oneshot::channel();
@@ -52,10 +58,12 @@ impl Connecting {
             handle,
             conn,
             endpoint_events,
+            socket_events,
             conn_events,
             on_handshake_data_send,
             on_connected_send,
-            socket,
+            initial_socket,
+            sockets,
             runtime.clone(),
         );
 
@@ -166,27 +174,34 @@ impl Connecting {
     /// The local IP address which was used when the peer established
     /// the connection
     ///
-    /// This can be different from the address the endpoint is bound to, in case
+    /// This will be the same as the address the endpoint is bound to, even if
     /// the endpoint is bound to a wildcard address like `0.0.0.0` or `::`.
     ///
-    /// This will return `None` for clients, or when the platform does not expose this
-    /// information. See [`quinn_udp::RecvMeta::dst_ip`](udp::RecvMeta::dst_ip) for a list of
-    /// supported platforms when using [`quinn_udp`](udp) for I/O, which is the default.
+    /// This will return `None` if the initial path has been closed.
     ///
     /// Will panic if called after `poll` has returned `Ready`.
     pub fn local_ip(&self) -> Option<IpAddr> {
         let conn = self.conn.as_ref().unwrap();
         let inner = conn.state.lock("local_ip");
 
-        inner.inner.local_ip()
+        inner
+            .inner
+            .local_address(Some(PathId::INITIAL))
+            .ok()
+            .map(|addr| addr.ip())
     }
 
-    /// The peer's UDP address
+    /// The peer's initial UDP address
     ///
     /// Will panic if called after `poll` has returned `Ready`.
     pub fn remote_address(&self) -> SocketAddr {
         let conn_ref: &ConnectionRef = self.conn.as_ref().expect("used after yielding Ready");
-        conn_ref.state.lock("remote_address").inner.remote_address()
+        conn_ref
+            .state
+            .lock("remote_address")
+            .inner
+            .remote_address(Some(PathId::INITIAL))
+            .unwrap() // safe to unwrap because initial path cannot be closed during connection establishment
     }
 }
 
@@ -466,6 +481,95 @@ impl Connection {
         }
     }
 
+    /// Open a new path to the specified socket address
+    ///
+    /// Creates an additional path for multipath QUIC connections, allowing traffic to be
+    /// sent over multiple network paths simultaneously. Requires multipath support to be
+    /// negotiated during connection handshake.
+    pub fn open_path(
+        &self,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<PendingPath, PathError> {
+        let mut state = self.0.state.lock("open_path");
+        if let Some(ref e) = state.error {
+            return Err(PathError::ConnectionLost(e.clone()));
+        }
+        if !state.inner.side().is_client() {
+            return Err(PathError::ValidationFailed);
+        }
+
+        match (local.is_ipv4(), remote.is_ipv4()) {
+            (true, false) | (false, true) => {
+                return Err(PathError::ValidationFailed);
+            }
+            _ => {}
+        }
+
+        let now = state.runtime.now();
+        let runtime = state.runtime.clone();
+        let path_id = state.inner.open_path(local, remote, now)?;
+
+        // Try to get or create a socket for this path at the given address
+        match state
+            .sockets
+            .get_or_create_for_path(runtime, path_id, local)
+        {
+            Ok(socket) => {
+                // Update the actual local address used (in case of wildcard binding)
+                state
+                    .inner
+                    .set_path_local_address(path_id, socket.local_addr().unwrap())?;
+                state
+                    .io_pollers
+                    .insert(path_id, socket.0.clone().create_io_poller());
+
+                let _ = state.socket_events.send(SocketEvent::Lease(socket));
+            }
+            Err(_e) => {
+                return Err(PathError::Io);
+            }
+        }
+
+        // Create a oneshot channel for this specific path
+        let (tx, rx) = oneshot::channel();
+        state.pending_path_validations.insert(path_id, tx);
+
+        state.wake();
+        drop(state);
+
+        Ok(PendingPath {
+            path_id,
+            conn: self.0.clone(),
+            validation_rx: rx,
+        })
+    }
+
+    /// List of currently active paths
+    pub fn paths(&self) -> Vec<PathId> {
+        self.0.state.lock("paths").inner.paths()
+    }
+
+    /// Request that a PING frame be sent to the peer
+    pub fn ping(&self) {
+        let mut state = self.0.state.lock("ping");
+        if state.error.is_some() {
+            return;
+        }
+        state.inner.ping();
+        state.wake();
+    }
+
+    /// Request that a PING frame be sent to the peer on a specific path
+    pub fn ping_on_path(&self, path_id: PathId) {
+        let mut state = self.0.state.lock("ping_on_path");
+        if state.error.is_some() {
+            return;
+        }
+        state.inner.ping_on_path(path_id);
+        state.wake();
+    }
+
     /// Compute the maximum size of datagrams that may be passed to [`send_datagram()`].
     ///
     /// Returns `None` if datagrams are unsupported by the peer or disabled locally.
@@ -483,7 +587,7 @@ impl Connection {
             .lock("max_datagram_size")
             .inner
             .datagrams()
-            .max_size()
+            .max_size(None)
     }
 
     /// Bytes available in the outgoing datagram buffer
@@ -506,28 +610,68 @@ impl Connection {
 
     /// The peer's UDP address
     ///
+    /// Returns the remote address of the first available path in the connection.
     /// If `ServerConfig::migration` is `true`, clients may change addresses at will, e.g. when
     /// switching to a cellular internet connection.
     pub fn remote_address(&self) -> SocketAddr {
-        self.0.state.lock("remote_address").inner.remote_address()
+        self.0
+            .state
+            .lock("remote_address")
+            .inner
+            .remote_address(None)
+            .unwrap() // safe to unwrap, there is always at least one path
     }
 
-    /// The local IP address which was used when the peer established
-    /// the connection
+    /// The peer's UDP address for a specific path
     ///
-    /// This can be different from the address the endpoint is bound to, in case
+    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if no path with the given [`PathId`] exists.
+    pub fn path_remote_address(&self, path_id: PathId) -> Result<SocketAddr, PathError> {
+        self.0
+            .state
+            .lock("path_remote_address")
+            .inner
+            .remote_address(Some(path_id))
+    }
+
+    /// The local IP address
+    ///
+    /// This will be the same as the address the endpoint is bound to, even if
     /// the endpoint is bound to a wildcard address like `0.0.0.0` or `::`.
     ///
-    /// This will return `None` for clients, or when the platform does not expose this
-    /// information. See [`quinn_udp::RecvMeta::dst_ip`](udp::RecvMeta::dst_ip) for a list of
-    /// supported platforms when using [`quinn_udp`](udp) for I/O, which is the default.
-    pub fn local_ip(&self) -> Option<IpAddr> {
-        self.0.state.lock("local_ip").inner.local_ip()
+    /// This will return the IP address of the first available path in the connection.
+    pub fn local_ip(&self) -> IpAddr {
+        self.0
+            .state
+            .lock("local_ip")
+            .inner
+            .local_address(None)
+            .unwrap() // safe to unwrap, there is always at least one path
+            .ip()
+    }
+
+    /// The local UDP address for a specific path
+    ///
+    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if no path with the given [`PathId`] exists.
+    pub fn path_local_address(&self, path_id: PathId) -> Result<SocketAddr, PathError> {
+        self.0
+            .state
+            .lock("path_local_address")
+            .inner
+            .local_address(Some(path_id))
     }
 
     /// Current best estimate of this connection's latency (round-trip-time)
+    ///
+    /// If multipath is enabled, this returns the minimum RTT among all paths.
     pub fn rtt(&self) -> Duration {
-        self.0.state.lock("rtt").inner.rtt()
+        self.0.state.lock("rtt").inner.rtt(None).unwrap_or_default()
+    }
+
+    /// Current best estimate of a specific path's latency (round-trip-time)
+    ///
+    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if no path with the given [`PathId`] exists.
+    pub fn path_rtt(&self, path_id: PathId) -> Result<Duration, PathError> {
+        self.0.state.lock("path_rtt").inner.rtt(Some(path_id))
     }
 
     /// Returns connection statistics
@@ -536,13 +680,28 @@ impl Connection {
     }
 
     /// Current state of the congestion control algorithm, for debugging purposes
+    ///
+    /// Returns the congestion state of the first available path in the connection.
     pub fn congestion_state(&self) -> Box<dyn Controller> {
         self.0
             .state
             .lock("congestion_state")
             .inner
-            .congestion_state()
+            .congestion_state(None)
+            .unwrap() // safe because congestion state is always available with `None`
             .clone_box()
+    }
+
+    /// Current state of the congestion control algorithm for a specific path, for debugging purposes
+    ///
+    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if no path with the given [`PathId`] exists.
+    pub fn path_congestion_state(&self, path_id: PathId) -> Result<Box<dyn Controller>, PathError> {
+        self.0
+            .state
+            .lock("path_congestion_state")
+            .inner
+            .congestion_state(Some(path_id))
+            .map(|c| c.clone_box())
     }
 
     /// Parameters negotiated during the handshake
@@ -655,6 +814,130 @@ impl Connection {
     /// Set the dscp field for outgoing packets from this connection
     pub fn set_dscp(&self, dscp: Option<u8>) {
         self.0.state.lock("set_dscp").inner.set_dscp(dscp);
+    }
+
+    /// Get the maximum path ID that can be used locally
+    ///
+    /// Returns `None` if multipath is not enabled
+    pub fn local_max_path_id(&self) -> Option<PathId> {
+        let conn = self.0.state.lock("local_max_path_id");
+        self.is_multipath_enabled()
+            .then(|| conn.inner.local_max_path_id())
+    }
+
+    /// Get the maximum path ID that the remote peer allows
+    ///
+    /// Returns `None` if multipath is not enabled
+    pub fn remote_max_path_id(&self) -> Option<PathId> {
+        let conn = self.0.state.lock("remote_max_path_id");
+        self.is_multipath_enabled()
+            .then(|| conn.inner.remote_max_path_id())
+    }
+
+    /// See [`proto::TransportConfig::max_paths()`]
+    pub fn set_max_path_id(&self, path_id: u32) {
+        let mut conn = self.0.state.lock("set_max_path_id");
+        let now = conn.runtime.now();
+        conn.inner.set_max_path_id(now, path_id.into());
+        // May need to send MAX_PATH_ID to make progress
+        conn.wake();
+    }
+
+    /// Returns true if multipath is enabled for this connection
+    pub fn is_multipath_enabled(&self) -> bool {
+        let conn = self.0.state.lock("is_multipath_enabled");
+        conn.inner.multipath_enabled()
+    }
+
+    /// Get a handle to the initial path
+    ///
+    /// Returns `Some(Path)` if multipath is enabled and the initial path is still active.
+    /// Returns `None` if multipath is not enabled or if the initial path has been closed.
+    ///
+    /// The initial path is the path that was used to establish the connection. For multipath
+    /// connections, you may want to manipulate this path (e.g., set it as backup, close it,
+    /// or monitor its status).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use quinn::{Endpoint, PathStatusType};
+    /// # async fn example(endpoint: Endpoint) -> Result<(), Box<dyn std::error::Error>> {
+    /// let conn = endpoint.connect(([127, 0, 0, 1], 4433).into(), "localhost")?.await?;
+    ///
+    /// // Get the initial path if multipath is enabled
+    /// if let Some(initial_path) = conn.initial_path() {
+    ///     // Set it as backup
+    ///     initial_path.set_status(PathStatusType::Backup)?;
+    ///
+    ///     // Later, you might close it
+    ///     initial_path.close().await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn initial_path(&self) -> Option<Path> {
+        let state = self.0.state.lock("initial_path");
+
+        // Only return path if multipath is enabled
+        if !state.inner.multipath_enabled() {
+            return None;
+        }
+
+        // Check if initial path still exists
+        if state.inner.paths().contains(&PathId::INITIAL) {
+            drop(state);
+            Some(Path {
+                id: PathId::INITIAL,
+                conn: self.0.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Receive the next path event
+    ///
+    /// Returns a future that resolves to the next path event that occurs on this connection.
+    /// Path events notify the application about changes to multipath state, including:
+    /// - Path validation completion
+    /// - Remote path status changes (available/backup)
+    /// - Path closure (locally or remotely initiated)
+    /// - Path abandonment (all state cleaned up)
+    /// - Path migration
+    /// - Peer path ID limits reached
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use quinn::Endpoint;
+    /// # async fn example(endpoint: Endpoint) -> Result<(), Box<dyn std::error::Error>> {
+    /// let conn = endpoint.connect(([127, 0, 0, 1], 4433).into(), "localhost")?.await?;
+    ///
+    /// // Spawn a task to handle path events
+    /// let conn_clone = conn.clone();
+    /// tokio::spawn(async move {
+    ///     loop {
+    ///         match conn_clone.read_path_event().await {
+    ///             Ok(event) => {
+    ///                 println!("Path event: {:?}", event);
+    ///                 // Handle the event...
+    ///             }
+    ///             Err(e) => {
+    ///                 eprintln!("Connection closed: {}", e);
+    ///                 break;
+    ///             }
+    ///         }
+    ///     }
+    /// });
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn read_path_event(&self) -> ReadPathEvent<'_> {
+        ReadPathEvent {
+            conn: &self.0,
+            notify: self.0.shared.path_event_received.notified(),
+        }
     }
 }
 
@@ -875,6 +1158,158 @@ impl Future for SendDatagram<'_> {
     }
 }
 
+pin_project! {
+    pub struct ReadPathEvent<'a> {
+        conn: &'a ConnectionRef,
+        #[pin]
+        notify: Notified<'a>,
+    }
+}
+
+impl Future for ReadPathEvent<'_> {
+    type Output = Result<PathEvent, ConnectionError>;
+    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        let mut state = this.conn.state.lock("ReadPathEvent::poll");
+        if let Some(event) = state.path_events.pop_front() {
+            return Poll::Ready(Ok(event));
+        } else if let Some(ref e) = state.error {
+            return Poll::Ready(Err(e.clone()));
+        }
+        loop {
+            match this.notify.as_mut().poll(ctx) {
+                // `state` lock ensures
+                Poll::Pending => return Poll::Pending,
+                // Spurious wakeup, get a new future
+                Poll::Ready(()) => this
+                    .notify
+                    .set(this.conn.shared.path_event_received.notified()),
+            }
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct SocketRegistry {
+    /// Active sockets assigned to paths
+    active: FxHashMap<PathId, SocketWrapper>,
+    /// Sockets available for new paths, keyed by local address
+    /// These are sockets that have been created but not yet assigned to a specific path
+    available: FxHashMap<SocketAddr, SocketWrapper>,
+}
+
+impl SocketRegistry {
+    fn new() -> Self {
+        Self {
+            active: FxHashMap::default(),
+            available: FxHashMap::default(),
+        }
+    }
+
+    /// Assign a socket to a path
+    fn assign(&mut self, path_id: PathId, socket: SocketWrapper) -> Option<SocketWrapper> {
+        self.active.insert(path_id, socket)
+    }
+
+    /// Unassign a socket from a path, making it available for future use
+    fn unassign(&mut self, path_id: PathId) -> Option<SocketAddr> {
+        self.active.remove(&path_id).and_then(|socket| {
+            self.make_available(socket.clone());
+            socket.local_addr().ok()
+        })
+    }
+
+    /// Mark a socket as available for future path use
+    fn make_available(&mut self, socket: SocketWrapper) {
+        if let Ok(addr) = socket.local_addr() {
+            self.available.insert(addr, socket);
+        }
+    }
+
+    /// Get socket for a specific path
+    fn get(&self, path_id: PathId) -> Option<&SocketWrapper> {
+        self.active.get(&path_id)
+    }
+
+    /// Get or create a socket for a path at the given address
+    /// Returns existing socket if one is available at that address, otherwise creates new one
+    fn get_or_create_for_path(
+        &mut self,
+        runtime: Arc<dyn Runtime>,
+        path_id: PathId,
+        addr: SocketAddr,
+    ) -> io::Result<SocketWrapper> {
+        // Check if we have an available socket at this address
+        if let Some(socket) = self.available.remove(&addr) {
+            self.active.insert(path_id, socket.clone());
+            return Ok(socket);
+        }
+
+        // Check if any active path uses this address (can reuse the socket)
+        // Clone the socket outside the loop to avoid borrow checker issues
+        let existing_socket = self
+            .active
+            .values()
+            .find(|&socket| socket.same_address(addr))
+            .cloned();
+
+        if let Some(socket) = existing_socket {
+            self.active.insert(path_id, socket.clone());
+            return Ok(socket);
+        }
+
+        // Create a new socket
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+        if addr.is_ipv6() {
+            if let Err(e) = socket.set_only_v6(false) {
+                tracing::debug!(%e, "unable to make socket dual-stack");
+            }
+        }
+        socket.bind(&addr.into())?;
+        let socket = SocketWrapper(runtime.wrap_udp_socket(socket.into())?);
+        self.active.insert(path_id, socket.clone());
+        Ok(socket)
+    }
+
+    /// Rebind all paths using prev_addr to use the new socket
+    fn rebind(&mut self, prev_addr: SocketAddr, new_socket: SocketWrapper) -> Vec<PathId> {
+        let mut rebound_paths = Vec::new();
+
+        // Find all paths using the old address
+        for (&path_id, socket) in &mut self.active {
+            if socket.same_address(prev_addr) {
+                *socket = new_socket.clone();
+                rebound_paths.push(path_id);
+            }
+        }
+
+        if !rebound_paths.is_empty() {
+            return rebound_paths;
+        }
+
+        // We did not find any active paths using the old address
+        // Check if we have an available socket at this address
+        // If so, replace it with the new socket
+        if let Some(_) = self.available.remove(&prev_addr) {
+            self.available.insert(
+                new_socket
+                    .local_addr()
+                    .expect("Failed to get local addr during rebind"),
+                new_socket,
+            );
+        }
+
+        // Empty list
+        rebound_paths
+    }
+
+    /// Iterate over all active paths and their sockets
+    fn iter(&self) -> impl Iterator<Item = (PathId, &SocketWrapper)> {
+        self.active.iter().map(|(k, v)| (*k, v))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ConnectionRef(Arc<ConnectionInner>);
 
@@ -884,12 +1319,28 @@ impl ConnectionRef {
         handle: ConnectionHandle,
         conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        socket_events: mpsc::UnboundedSender<SocketEvent>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         on_handshake_data: oneshot::Sender<()>,
         on_connected: oneshot::Sender<bool>,
-        socket: Arc<dyn AsyncUdpSocket>,
+        initial_socket: SocketWrapper,
+        sockets: FxHashSet<SocketWrapper>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
+        let mut socket_reg = SocketRegistry::new();
+        let mut io_pollers = FxHashMap::default();
+
+        // For initial sockets, we need to handle them specially:
+        // The initial path (PathId::INITIAL) will use the first socket
+        // Any additional sockets are made available for future paths
+        io_pollers.insert(PathId::INITIAL, initial_socket.0.clone().create_io_poller());
+        socket_reg.assign(PathId::INITIAL, initial_socket);
+
+        // Make remaining sockets available for future paths
+        for socket in sockets {
+            socket_reg.make_available(socket);
+        }
+
         Self(Arc::new(ConnectionInner {
             state: Mutex::new(State {
                 inner: conn,
@@ -902,16 +1353,20 @@ impl ConnectionRef {
                 timer_deadline: None,
                 conn_events,
                 endpoint_events,
+                socket_events,
                 blocked_writers: FxHashMap::default(),
                 blocked_readers: FxHashMap::default(),
                 stopped: FxHashMap::default(),
+                pending_path_validations: FxHashMap::default(),
+                pending_path_closes: FxHashMap::default(),
                 error: None,
                 ref_count: 0,
-                io_poller: socket.clone().create_io_poller(),
-                socket,
+                io_pollers,
+                sockets: socket_reg,
                 runtime,
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
+                path_events: VecDeque::with_capacity(MAX_PATH_EVENTS),
             }),
             shared: Shared::default(),
         }))
@@ -967,6 +1422,8 @@ pub(crate) struct Shared {
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
     datagrams_unblocked: Notify,
+    /// Notified on path events reception
+    path_event_received: Notify,
     closed: Notify,
 }
 
@@ -981,19 +1438,25 @@ pub(crate) struct State {
     timer_deadline: Option<Instant>,
     conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+    socket_events: mpsc::UnboundedSender<SocketEvent>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
+    pending_path_validations: FxHashMap<PathId, oneshot::Sender<Result<(), PathError>>>,
+    pub(crate) pending_path_closes:
+        FxHashMap<PathId, oneshot::Sender<Result<TransportErrorCode, ClosePathError>>>,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
     /// Number of live handles that can be used to initiate or handle I/O; excludes the driver
     ref_count: usize,
-    socket: Arc<dyn AsyncUdpSocket>,
-    io_poller: Pin<Box<dyn UdpPoller>>,
-    runtime: Arc<dyn Runtime>,
+    sockets: SocketRegistry,
+    io_pollers: FxHashMap<PathId, Pin<Box<dyn UdpPoller>>>,
+    pub(crate) runtime: Arc<dyn Runtime>,
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
     buffered_transmit: Option<proto::Transmit>,
+    /// Buffered path events waiting to be delivered to the application
+    path_events: VecDeque<PathEvent>,
 }
 
 impl State {
@@ -1001,9 +1464,14 @@ impl State {
         let now = self.runtime.now();
         let mut transmits = 0;
 
+        // Get max_transmit_segments from any available socket
+        // TODO(@bastienvty): How to handle when paths have different limits?
         let max_datagrams = self
-            .socket
-            .max_transmit_segments()
+            .sockets
+            .iter()
+            .next()
+            .map(|(_, socket)| socket.max_transmit_segments())
+            .unwrap_or(1)
             .min(MAX_TRANSMIT_SEGMENTS);
 
         loop {
@@ -1012,7 +1480,8 @@ impl State {
                 Some(t) => t,
                 None => {
                     self.send_buffer.clear();
-                    self.send_buffer.reserve(self.inner.current_mtu() as usize);
+                    self.send_buffer
+                        .reserve(self.inner.current_max_mtu() as usize);
                     match self
                         .inner
                         .poll_transmit(now, max_datagrams, &mut self.send_buffer)
@@ -1029,17 +1498,33 @@ impl State {
                 }
             };
 
-            if self.io_poller.as_mut().poll_writable(cx)?.is_pending() {
-                // Retry after a future wakeup
-                self.buffered_transmit = Some(t);
-                return Ok(false);
-            }
+            let path_id = t.path_id;
+            match self.io_pollers.get_mut(&path_id) {
+                None => {
+                    debug!("No IO poller for path ID {}", path_id);
+                    self.buffered_transmit = Some(t);
+                    return Ok(true);
+                }
+                Some(poller) => {
+                    // debug!("Polling IO for path ID {}", path_id);
+                    if poller.as_mut().poll_writable(cx)?.is_pending() {
+                        // Retry after a future wakeup
+                        self.buffered_transmit = Some(t);
+                        return Ok(false);
+                    }
+                }
+            };
 
             let len = t.size;
-            let retry = match self
-                .socket
-                .try_send(&udp_transmit(&t, &self.send_buffer[..len]))
-            {
+            let socket = match self.sockets.get(path_id) {
+                Some(socket) => socket,
+                None => {
+                    debug!("No socket for path ID {}", path_id);
+                    self.buffered_transmit = Some(t);
+                    return Ok(true);
+                }
+            };
+            let retry = match socket.try_send(&udp_transmit(&t, &self.send_buffer[..len])) {
                 Ok(()) => false,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => true,
                 Err(e) => return Err(e),
@@ -1080,10 +1565,16 @@ impl State {
     ) -> Result<(), ConnectionError> {
         loop {
             match self.conn_events.poll_recv(cx) {
-                Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
-                    self.socket = socket;
-                    self.io_poller = self.socket.clone().create_io_poller();
-                    self.inner.local_address_changed();
+                Poll::Ready(Some(ConnectionEvent::Rebind { prev_addr, socket })) => {
+                    let rebound_paths = self.sockets.rebind(prev_addr, socket.clone());
+                    for path_id in rebound_paths {
+                        self.io_pollers
+                            .insert(path_id, socket.0.clone().create_io_poller());
+                        self.inner.local_address_changed(path_id);
+                    }
+                }
+                Poll::Ready(Some(ConnectionEvent::Bind(socket))) => {
+                    self.sockets.make_available(socket);
                 }
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);
@@ -1154,6 +1645,79 @@ impl State {
                     wake_stream_notify(id, &mut self.stopped);
                     wake_stream(id, &mut self.blocked_writers);
                 }
+                Path(path_event) => {
+                    match &path_event {
+                        PathEvent::Opened { id, addr } => {
+                            if self.inner.side().is_server() {
+                                // Check if this path already has a socket assigned
+                                if self.sockets.get(*id).is_some() {
+                                    debug!("Path ID {} already has a socket assigned", id);
+                                } else {
+                                    // Try to get or create a socket for this path
+                                    let runtime = self.runtime.clone();
+                                    match self.sockets.get_or_create_for_path(runtime, *id, *addr) {
+                                        Ok(socket) => {
+                                            self.io_pollers
+                                                .insert(*id, socket.0.clone().create_io_poller());
+                                        }
+                                        Err(_) => {
+                                            debug!(
+                                                "Failed to create socket for path ID {} at address {:?}",
+                                                id, addr
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PathEvent::Validated { id } => {
+                            if let Some(tx) = self.pending_path_validations.remove(id) {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                        PathEvent::LocallyClosed { id, error } => {
+                            if let Some(tx) = self.pending_path_validations.remove(id) {
+                                let _ = tx.send(Err(error.clone()));
+                            }
+                            if let Some(tx) = self.pending_path_closes.remove(id) {
+                                let _ = tx.send(Err(ClosePathError::AlreadyClosed));
+                            }
+                        }
+                        PathEvent::Closed { id, error_code } => {
+                            if let Some(tx) = self.pending_path_validations.remove(id) {
+                                let _ = tx.send(Err(PathError::ValidationFailed));
+                            }
+                            if let Some(tx) = self.pending_path_closes.remove(id) {
+                                let _ = tx.send(Ok(*error_code));
+                            }
+                        }
+                        PathEvent::Migrated { prev_addr, addr } => {
+                            if self.inner.side().is_client() {
+                                // Migration means the path is now using a different address
+                                // We need to rebind the socket associated with the old address to the new one
+                                let _ = self.socket_events.send(SocketEvent::Release(*prev_addr));
+                                // Note: The socket manager already handles socket reuse,
+                                // so paths will automatically use the right socket for the new address
+                                debug!("Path migrated from {:?} to {:?}", prev_addr, addr);
+                            }
+                        }
+                        PathEvent::Abandoned { id, path_stats: _ } => {
+                            // The socket gets available for future paths
+                            if let Some(addr) = self.sockets.unassign(*id) {
+                                // TODO(@bastienvty): Really release the socket? Endpoint will never remove it
+                                // as it is still used by this connection (as available socket).
+                                let _ = self.socket_events.send(SocketEvent::Release(addr));
+                            }
+                            self.io_pollers.remove(id);
+                        }
+                        _ => {} // Other events do not require specific action
+                    }
+                    if self.path_events.len() >= MAX_PATH_EVENTS {
+                        self.path_events.pop_front();
+                    }
+                    self.path_events.push_back(path_event);
+                    shared.path_event_received.notify_waiters();
+                }
             }
         }
     }
@@ -1221,6 +1785,12 @@ impl State {
         if let Some(x) = self.on_handshake_data.take() {
             let _ = x.send(());
         }
+        if let Some((_, x)) = self.pending_path_validations.drain().next() {
+            let _ = x.send(Err(PathError::ValidationFailed));
+        }
+        if let Some((_, x)) = self.pending_path_closes.drain().next() {
+            let _ = x.send(Err(ClosePathError::AlreadyClosed));
+        }
         wake_all(&mut self.blocked_writers);
         wake_all(&mut self.blocked_readers);
         shared.stream_budget_available[Dir::Uni as usize].notify_waiters();
@@ -1229,6 +1799,7 @@ impl State {
         shared.stream_incoming[Dir::Bi as usize].notify_waiters();
         shared.datagram_received.notify_waiters();
         shared.datagrams_unblocked.notify_waiters();
+        shared.path_event_received.notify_waiters();
         if let Some(x) = self.on_connected.take() {
             let _ = x.send(false);
         }
@@ -1330,3 +1901,10 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+/// Maximum number of path events that can be buffered
+///
+/// Path events are infrequent compared to datagrams or stream events.
+/// This buffer size should be sufficient for normal operation while preventing
+/// unbounded memory growth.
+const MAX_PATH_EVENTS: usize = 32;

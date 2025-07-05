@@ -157,6 +157,7 @@ impl crypto::Session for TlsSession {
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
         let secrets = self.next_secrets.as_mut()?;
         let keys = secrets.next_packet_keys();
+
         Some(KeyPair {
             local: Box::new(keys.local),
             remote: Box::new(keys.remote),
@@ -602,22 +603,29 @@ pub(crate) fn initial_keys(
 }
 
 impl crypto::PacketKey for Box<dyn PacketKey> {
-    fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+    fn encrypt(&self, path_id: Option<u32>, packet: u64, buf: &mut [u8], header_len: usize) {
         let (header, payload_tag) = buf.split_at_mut(header_len);
         let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
-        let tag = self.encrypt_in_place(packet, &*header, payload).unwrap();
+        let tag = match path_id {
+            Some(pid) => self.encrypt_in_place_for_path(pid, packet, &*header, payload),
+            None => self.encrypt_in_place(packet, &*header, payload),
+        }
+        .unwrap();
         tag_storage.copy_from_slice(tag.as_ref());
     }
 
     fn decrypt(
         &self,
+        path_id: Option<u32>,
         packet: u64,
         header: &[u8],
         payload: &mut BytesMut,
     ) -> Result<(), CryptoError> {
-        let plain = self
-            .decrypt_in_place(packet, header, payload.as_mut())
-            .map_err(|_| CryptoError)?;
+        let plain = match path_id {
+            Some(pid) => self.decrypt_in_place_for_path(pid, packet, header, payload),
+            None => self.decrypt_in_place(packet, header, payload),
+        }
+        .map_err(|_| CryptoError)?;
         let plain_len = plain.len();
         payload.truncate(plain_len);
         Ok(())

@@ -1,5 +1,8 @@
+// Portions of this code adapted from https://github.com/n0-computer/quinn
+// Copyright (c) 2025 iroh Authors
+
 use rand::Rng;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     cmp,
     collections::{BTreeMap, VecDeque},
@@ -11,18 +14,180 @@ use tracing::trace;
 use super::assembler::Assembler;
 use crate::connection::delivery_rate;
 use crate::{
-    Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, connection::StreamsState,
-    crypto::Keys, frame, packet::SpaceId, range_set::ArrayRangeSet, shared::IssuedCid,
+    Dir, Duration, Instant, SocketAddr, StreamId, TransportError, TransportErrorCode, VarInt,
+    connection::StreamsState, crypto::Keys, frame, packet::Epoch, range_set::ArrayRangeSet,
+    shared::IssuedCid,
 };
+
+use super::paths::PathId;
 
 pub(super) struct PacketSpace {
     pub(super) crypto: Option<Keys>,
+    /// Incoming cryptographic handshake stream
+    pub(super) crypto_stream: Assembler,
+    /// Current offset of outgoing cryptographic handshake stream
+    pub(super) crypto_offset: u64,
+
+    /// Data to send
+    pub(super) pending: Retransmits,
+    /// Packet number space
+    pub(super) pns: FxHashMap<PathId, PacketNumberSpace>,
+}
+
+impl PacketSpace {
+    pub(super) fn new(now: Instant, epoch: Epoch, rng: &mut (impl Rng + ?Sized)) -> Self {
+        Self {
+            crypto: None,
+            crypto_stream: Assembler::new(),
+            crypto_offset: 0,
+
+            pending: Retransmits::default(),
+            pns: FxHashMap::from_iter([(PathId::new(0), PacketNumberSpace::new(now, epoch, rng))]),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
+        Self {
+            crypto: None,
+            crypto_stream: Assembler::new(),
+            crypto_offset: 0,
+
+            pending: Retransmits::default(),
+            pns: FxHashMap::from_iter([(
+                PathId::new(0),
+                PacketNumberSpace::new_deterministic(now, epoch),
+            )]),
+        }
+    }
+
+    /// Get immutable reference to a packet space
+    #[inline]
+    pub(super) fn pns(&self, path_id: PathId) -> Option<&PacketNumberSpace> {
+        self.pns.get(&path_id)
+    }
+
+    /// Get mutable reference to a packet space
+    #[inline]
+    pub(super) fn pns_mut(&mut self, path_id: PathId) -> Option<&mut PacketNumberSpace> {
+        self.pns.get_mut(&path_id)
+    }
+
+    pub(super) fn ensure_pns(
+        &mut self,
+        epoch: Epoch,
+        path_id: PathId,
+        rng: &mut (impl Rng + ?Sized),
+    ) -> &mut PacketNumberSpace {
+        let now = Instant::now();
+        self.pns
+            .entry(path_id)
+            .or_insert_with(|| PacketNumberSpace::new(now, epoch, rng))
+    }
+
+    /// Get mutable iterator over all packet number spaces
+    pub(super) fn pns_values_mut(&mut self) -> impl Iterator<Item = &mut PacketNumberSpace> {
+        self.pns.values_mut()
+    }
+
+    /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
+    ///
+    /// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never
+    /// deem a packet lost until we receive an ACK that should have included it, but if a trailing
+    /// run of packets (or their ACKs) are lost, this might not happen in a timely fashion. We send
+    /// probe packets to force an ACK, and exempt them from congestion control to prevent a deadlock
+    /// when the congestion window is filled with lost tail packets.
+    ///
+    /// We prefer to send new data, to make the most efficient use of bandwidth. If there's no data
+    /// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
+    /// in-flight data either, we're probably a client guarding against a handshake
+    /// anti-amplification deadlock and we just make something up.
+    pub(super) fn maybe_queue_probe(
+        &mut self,
+        path_id: PathId,
+        request_immediate_ack: bool,
+        streams: &StreamsState,
+    ) {
+        let Some(pns) = self.pns(path_id) else {
+            return;
+        };
+
+        // If we are here, we know for sure that there is a packet number space for this path ID
+
+        if pns.loss_probes == 0 {
+            return;
+        }
+
+        if request_immediate_ack {
+            // The probe should be ACKed without delay (should only be used in the Data space and
+            // when the peer supports the acknowledgement frequency extension)
+            self.pns_mut(path_id).unwrap().immediate_ack_pending = true;
+        }
+
+        if !self.pending.is_empty(streams) {
+            // There's real data to send here, no need to make something up
+            return;
+        }
+
+        // Retransmit the data of the oldest in-flight packet
+        for packet in self
+            .pns
+            .values_mut()
+            .flat_map(|s| s.sent_packets.values_mut())
+        {
+            if !packet.retransmits.is_empty(streams) {
+                // Remove retransmitted data from the old packet so we don't end up retransmitting
+                // it *again* even if the copy we're sending now gets acknowledged.
+                self.pending |= mem::take(&mut packet.retransmits);
+                return;
+            }
+        }
+
+        // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
+        // happen in rare cases during the handshake when the server becomes blocked by
+        // anti-amplification.
+        let pns = self.pns_mut(path_id).unwrap();
+        if !pns.immediate_ack_pending {
+            pns.ping_pending.insert(path_id);
+        }
+    }
+
+    pub(super) fn can_send(
+        &self,
+        path_id: PathId,
+        streams: &StreamsState,
+        is_backup: bool,
+    ) -> SendableFrames {
+        let Some(pns) = self.pns(path_id) else {
+            return SendableFrames::empty();
+        };
+
+        SendableFrames {
+            acks: pns.pending_acks.can_send(),
+            other: !is_backup && !self.pending.is_empty(streams),
+            path_exclusive: pns.ping_pending.contains(&path_id) || pns.immediate_ack_pending,
+        }
+    }
+}
+
+impl Index<Epoch> for [PacketSpace; 3] {
+    type Output = PacketSpace;
+    fn index(&self, epoch: Epoch) -> &PacketSpace {
+        &self.as_ref()[epoch as usize]
+    }
+}
+
+impl IndexMut<Epoch> for [PacketSpace; 3] {
+    fn index_mut(&mut self, epoch: Epoch) -> &mut PacketSpace {
+        &mut self.as_mut()[epoch as usize]
+    }
+}
+
+pub(super) struct PacketNumberSpace {
     pub(super) dedup: Dedup,
     /// Highest received packet number
     pub(super) rx_packet: u64,
 
-    /// Data to send
-    pub(super) pending: Retransmits,
     /// Packet numbers to acknowledge
     pub(super) pending_acks: PendingAcks,
 
@@ -49,11 +214,6 @@ pub(super) struct PacketSpace {
     /// ACK already processed in another space.
     pub(super) ecn_feedback: frame::EcnCounts,
 
-    /// Incoming cryptographic handshake stream
-    pub(super) crypto_stream: Assembler,
-    /// Current offset of outgoing cryptographic handshake stream
-    pub(super) crypto_offset: u64,
-
     /// The time the most recently sent retransmittable packet was sent.
     pub(super) time_of_last_ack_eliciting_packet: Option<Instant>,
     /// The time at which the earliest sent packet in this space will be considered lost based on
@@ -62,20 +222,25 @@ pub(super) struct PacketSpace {
     pub(super) loss_time: Option<Instant>,
     /// Number of tail loss probes to send
     pub(super) loss_probes: u32,
-    pub(super) ping_pending: bool,
+    pub(super) ping_pending: FxHashSet<PathId>,
     pub(super) immediate_ack_pending: bool,
     /// Number of packets sent in the current key phase
     pub(super) sent_with_keys: u64,
+
+    /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
+    pn_filter: Option<PacketNumberFilter>,
 }
 
-impl PacketSpace {
-    pub(super) fn new(now: Instant) -> Self {
+impl PacketNumberSpace {
+    pub(super) fn new(now: Instant, epoch: Epoch, rng: &mut (impl Rng + ?Sized)) -> Self {
+        let pn_filter = match epoch {
+            Epoch::Initial | Epoch::Handshake => None,
+            Epoch::Data => Some(PacketNumberFilter::new(rng)),
+        };
         Self {
-            crypto: None,
             dedup: Dedup::new(),
             rx_packet: 0,
 
-            pending: Retransmits::default(),
             pending_acks: PendingAcks::new(),
 
             next_packet_number: 0,
@@ -87,65 +252,46 @@ impl PacketSpace {
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
 
-            crypto_stream: Assembler::new(),
-            crypto_offset: 0,
+            time_of_last_ack_eliciting_packet: None,
+            loss_time: None,
+            loss_probes: 0,
+            ping_pending: FxHashSet::default(),
+            immediate_ack_pending: false,
+            sent_with_keys: 0,
+
+            pn_filter,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
+        let pn_filter = match epoch {
+            Epoch::Initial | Epoch::Handshake => None,
+            Epoch::Data => Some(PacketNumberFilter::disabled()),
+        };
+        Self {
+            dedup: Dedup::new(),
+            rx_packet: 0,
+
+            pending_acks: PendingAcks::new(),
+
+            next_packet_number: 0,
+            largest_acked_packet: None,
+            largest_acked_packet_sent: now,
+            largest_ack_eliciting_sent: 0,
+            unacked_non_ack_eliciting_tail: 0,
+            sent_packets: BTreeMap::new(),
+            ecn_counters: frame::EcnCounts::ZERO,
+            ecn_feedback: frame::EcnCounts::ZERO,
 
             time_of_last_ack_eliciting_packet: None,
             loss_time: None,
             loss_probes: 0,
-            ping_pending: false,
+            ping_pending: FxHashSet::default(),
             immediate_ack_pending: false,
             sent_with_keys: 0,
-        }
-    }
 
-    /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
-    ///
-    /// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never
-    /// deem a packet lost until we receive an ACK that should have included it, but if a trailing
-    /// run of packets (or their ACKs) are lost, this might not happen in a timely fashion. We send
-    /// probe packets to force an ACK, and exempt them from congestion control to prevent a deadlock
-    /// when the congestion window is filled with lost tail packets.
-    ///
-    /// We prefer to send new data, to make the most efficient use of bandwidth. If there's no data
-    /// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
-    /// in-flight data either, we're probably a client guarding against a handshake
-    /// anti-amplification deadlock and we just make something up.
-    pub(super) fn maybe_queue_probe(
-        &mut self,
-        request_immediate_ack: bool,
-        streams: &StreamsState,
-    ) {
-        if self.loss_probes == 0 {
-            return;
-        }
-
-        if request_immediate_ack {
-            // The probe should be ACKed without delay (should only be used in the Data space and
-            // when the peer supports the acknowledgement frequency extension)
-            self.immediate_ack_pending = true;
-        }
-
-        if !self.pending.is_empty(streams) {
-            // There's real data to send here, no need to make something up
-            return;
-        }
-
-        // Retransmit the data of the oldest in-flight packet
-        for packet in self.sent_packets.values_mut() {
-            if !packet.retransmits.is_empty(streams) {
-                // Remove retransmitted data from the old packet so we don't end up retransmitting
-                // it *again* even if the copy we're sending now gets acknowledged.
-                self.pending |= mem::take(&mut packet.retransmits);
-                return;
-            }
-        }
-
-        // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
-        // happen in rare cases during the handshake when the server becomes blocked by
-        // anti-amplification.
-        if !self.immediate_ack_pending {
-            self.ping_pending = true;
+            pn_filter,
         }
     }
 
@@ -162,12 +308,56 @@ impl PacketSpace {
         x
     }
 
-    pub(super) fn can_send(&self, streams: &StreamsState) -> SendableFrames {
-        let acks = self.pending_acks.can_send();
-        let other =
-            !self.pending.is_empty(streams) || self.ping_pending || self.immediate_ack_pending;
+    pub(super) fn allocate(&mut self, rng: &mut (impl Rng + ?Sized)) -> u64 {
+        if self.pn_filter.is_none() {
+            // If we don't have a filter, just return the next packet number
+            return self.get_tx_number();
+        }
 
-        SendableFrames { acks, other }
+        let n = self.get_tx_number();
+        let filter = self.pn_filter.as_mut().unwrap();
+
+        if n != filter.next_skipped_packet_number {
+            return n;
+        }
+
+        trace!("skipping pn {n}");
+        // Skip this packet number, and choose the next one to skip
+        filter.prev_skipped_packet_number = Some(filter.next_skipped_packet_number);
+        let next_exponent = filter.exponent.saturating_add(1);
+        filter.next_skipped_packet_number = rng
+            .random_range(2u64.saturating_pow(filter.exponent)..2u64.saturating_pow(next_exponent));
+        filter.exponent = next_exponent;
+
+        self.get_tx_number()
+    }
+
+    pub(super) fn peek(&self) -> u64 {
+        match &self.pn_filter {
+            Some(filter) => {
+                let n = self.next_packet_number;
+                if n != filter.next_skipped_packet_number {
+                    return n;
+                }
+                n + 1
+            }
+            None => self.next_packet_number,
+        }
+    }
+
+    pub(super) fn check_ack(
+        &self,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> Result<(), TransportError> {
+        if let Some(pn_filter) = &self.pn_filter {
+            if pn_filter
+                .prev_skipped_packet_number
+                .is_some_and(|x| range.contains(&x))
+            {
+                return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
+            }
+        }
+        Ok(())
     }
 
     /// Verifies sanity of an ECN block and returns whether congestion was encountered.
@@ -264,19 +454,6 @@ impl PacketSpace {
     }
 }
 
-impl Index<SpaceId> for [PacketSpace; 3] {
-    type Output = PacketSpace;
-    fn index(&self, space: SpaceId) -> &PacketSpace {
-        &self.as_ref()[space as usize]
-    }
-}
-
-impl IndexMut<SpaceId> for [PacketSpace; 3] {
-    fn index_mut(&mut self, space: SpaceId) -> &mut PacketSpace {
-        &mut self.as_mut()[space as usize]
-    }
-}
-
 /// Represents one or more packets subject to retransmission
 #[derive(Debug, Clone)]
 pub(super) struct SentPacket {
@@ -309,15 +486,25 @@ pub(super) struct SentPacket {
 #[allow(unreachable_pub)] // fuzzing only
 #[derive(Debug, Default, Clone)]
 pub struct Retransmits {
+    /// Whether a MAX_DATA frame needs to be transmitted to update the connection-level flow control limit
     pub(super) max_data: bool,
+    /// Whether MAX_STREAMS frames need to be sent for each stream direction (bidirectional, unidirectional)
     pub(super) max_stream_id: [bool; 2],
+    /// Queue of RESET_STREAM frames pending transmission, containing stream ID and error code pairs
     pub(super) reset_stream: Vec<(StreamId, VarInt)>,
+    /// Queue of STOP_SENDING frames pending transmission to request stream termination
     pub(super) stop_sending: Vec<frame::StopSending>,
+    /// Set of stream IDs requiring MAX_STREAM_DATA frames to update per-stream flow control limits
     pub(super) max_stream_data: FxHashSet<StreamId>,
+    /// Queue of CRYPTO frames that need to be retransmitted for handshake data recovery
     pub(super) crypto: VecDeque<frame::Crypto>,
+    /// Queue of NEW_CONNECTION_ID frames pending transmission to provide new connection identifiers
     pub(super) new_cids: Vec<IssuedCid>,
-    pub(super) retire_cids: Vec<u64>,
+    /// Queue of RETIRE_CONNECTION_ID frames pending transmission with path ID and sequence number pairs
+    pub(super) retire_cids: Vec<(PathId, u64)>,
+    /// Whether an ACK_FREQUENCY frame needs to be sent to adjust acknowledgment behavior
     pub(super) ack_frequency: bool,
+    /// Whether a HANDSHAKE_DONE frame needs to be transmitted to confirm handshake completion
     pub(super) handshake_done: bool,
     /// For each enqueued NEW_TOKEN frame, a copy of the path's remote address
     ///
@@ -336,6 +523,16 @@ pub struct Retransmits {
     /// something. However, due to the architecture of Quinn, it is considerably simpler to not do
     /// that; consider what such a change would mean for implementing `BitOrAssign` on Self.
     pub(super) new_tokens: Vec<SocketAddr>,
+    /// Queue of PATH_ABANDON frames pending transmission with path ID and error code pairs
+    pub(super) path_abandons: FxHashMap<PathId, TransportErrorCode>,
+    /// Set of path IDs that need PATH_STATUS frames to be transmitted
+    pub(super) path_status_updates: FxHashSet<PathId>,
+    /// Whether a MAX_PATH_ID frame needs to be sent to announce the maximum supported path ID
+    pub(super) max_path_id: bool,
+    /// Whether a PATHS_BLOCKED frame needs to be sent to indicate path creation is blocked
+    pub(super) paths_blocked: bool,
+    /// Set of path IDs requiring PATH_CIDS_BLOCKED frames to indicate connection ID shortage
+    pub(super) path_cids_blocked: FxHashSet<PathId>,
 }
 
 impl Retransmits {
@@ -354,6 +551,11 @@ impl Retransmits {
             && !self.ack_frequency
             && !self.handshake_done
             && self.new_tokens.is_empty()
+            && self.path_abandons.is_empty()
+            && self.path_status_updates.is_empty()
+            && !self.max_path_id
+            && !self.paths_blocked
+            && self.path_cids_blocked.is_empty()
     }
 }
 
@@ -376,6 +578,11 @@ impl ::std::ops::BitOrAssign for Retransmits {
         self.ack_frequency |= rhs.ack_frequency;
         self.handshake_done |= rhs.handshake_done;
         self.new_tokens.extend_from_slice(&rhs.new_tokens);
+        self.path_abandons.extend(rhs.path_abandons);
+        self.path_status_updates.extend(rhs.path_status_updates);
+        self.max_path_id |= rhs.max_path_id;
+        self.paths_blocked |= rhs.paths_blocked;
+        self.path_cids_blocked.extend(rhs.path_cids_blocked);
     }
 }
 
@@ -564,6 +771,7 @@ impl Dedup {
 pub(super) struct SendableFrames {
     pub(super) acks: bool,
     pub(super) other: bool,
+    pub(super) path_exclusive: bool,
 }
 
 impl SendableFrames {
@@ -572,12 +780,21 @@ impl SendableFrames {
         Self {
             acks: false,
             other: false,
+            path_exclusive: false,
         }
     }
 
     /// Whether no data is sendable
     pub(super) fn is_empty(&self) -> bool {
-        !self.acks && !self.other
+        !self.acks && !self.other && !self.path_exclusive
+    }
+}
+
+impl ::std::ops::BitOrAssign for SendableFrames {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.acks |= rhs.acks;
+        self.other |= rhs.other;
+        self.path_exclusive |= rhs.path_exclusive;
     }
 }
 
@@ -816,7 +1033,7 @@ impl PendingAcks {
 /// arrive after the packets they reference are sent.
 ///
 /// [optimistic ACK attacks]: https://www.rfc-editor.org/rfc/rfc9000.html#name-optimistic-ack-attack
-pub(super) struct PacketNumberFilter {
+struct PacketNumberFilter {
     /// Next outgoing packet number to skip
     next_skipped_packet_number: u64,
     /// Most recently skipped packet number
@@ -826,7 +1043,7 @@ pub(super) struct PacketNumberFilter {
 }
 
 impl PacketNumberFilter {
-    pub(super) fn new(rng: &mut (impl Rng + ?Sized)) -> Self {
+    fn new(rng: &mut (impl Rng + ?Sized)) -> Self {
         // First skipped PN is in 0..64
         let exponent = 6;
         Self {
@@ -837,56 +1054,12 @@ impl PacketNumberFilter {
     }
 
     #[cfg(test)]
-    pub(super) fn disabled() -> Self {
+    fn disabled() -> Self {
         Self {
             next_skipped_packet_number: u64::MAX,
             prev_skipped_packet_number: None,
             exponent: u32::MAX,
         }
-    }
-
-    pub(super) fn peek(&self, space: &PacketSpace) -> u64 {
-        let n = space.next_packet_number;
-        if n != self.next_skipped_packet_number {
-            return n;
-        }
-        n + 1
-    }
-
-    pub(super) fn allocate(
-        &mut self,
-        rng: &mut (impl Rng + ?Sized),
-        space: &mut PacketSpace,
-    ) -> u64 {
-        let n = space.get_tx_number();
-        if n != self.next_skipped_packet_number {
-            return n;
-        }
-
-        trace!("skipping pn {n}");
-        // Skip this packet number, and choose the next one to skip
-        self.prev_skipped_packet_number = Some(self.next_skipped_packet_number);
-        let next_exponent = self.exponent.saturating_add(1);
-        self.next_skipped_packet_number = rng
-            .random_range(2u64.saturating_pow(self.exponent)..2u64.saturating_pow(next_exponent));
-        self.exponent = next_exponent;
-
-        space.get_tx_number()
-    }
-
-    pub(super) fn check_ack(
-        &self,
-        space_id: SpaceId,
-        range: std::ops::RangeInclusive<u64>,
-    ) -> Result<(), TransportError> {
-        if space_id == SpaceId::Data
-            && self
-                .prev_skipped_packet_number
-                .is_some_and(|x| range.contains(&x))
-        {
-            return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
-        }
-        Ok(())
     }
 }
 

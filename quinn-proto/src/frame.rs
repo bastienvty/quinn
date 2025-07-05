@@ -11,6 +11,7 @@ use crate::{
     Dir, MAX_CID_SIZE, RESET_TOKEN_SIZE, ResetToken, StreamId, TransportError, TransportErrorCode,
     VarInt,
     coding::{self, BufExt, BufMutExt, UnexpectedEnd},
+    connection::{PathId, PathStatusType},
     range_set::ArrayRangeSet,
     shared::{ConnectionId, EcnCodepoint},
 };
@@ -133,6 +134,17 @@ frame_types! {
     // ACK Frequency
     ACK_FREQUENCY = 0xaf,
     IMMEDIATE_ACK = 0x1f,
+    // MPQUIC
+    PATH_ACK = 0x15228c00,
+    PATH_ACK_ECN = 0x15228c01,
+    PATH_ABANDON = 0x15228c05,
+    PATH_STATUS_BACKUP = 0x15228c07,
+    PATH_STATUS_AVAILABLE = 0x15228c08,
+    PATH_NEW_CONNECTION_ID = 0x15228c09,
+    PATH_RETIRE_CONNECTION_ID = 0x15228c0a,
+    MAX_PATH_ID = 0x15228c0c,
+    PATHS_BLOCKED = 0x15228c0d,
+    PATH_CIDS_BLOCKED = 0x15228c0e,
     // DATAGRAM
 }
 
@@ -156,7 +168,7 @@ pub(crate) enum Frame {
     StreamDataBlocked { id: StreamId, offset: u64 },
     StreamsBlocked { dir: Dir, limit: u64 },
     NewConnectionId(NewConnectionId),
-    RetireConnectionId { sequence: u64 },
+    RetireConnectionId(RetireConnectionId),
     PathChallenge(u64),
     PathResponse(u64),
     Close(Close),
@@ -164,6 +176,11 @@ pub(crate) enum Frame {
     AckFrequency(AckFrequency),
     ImmediateAck,
     HandshakeDone,
+    PathAbandon(PathAbandon),
+    PathStatus(PathStatus),
+    MaxPathId { max_path_id: PathId },
+    PathsBlocked { max_path_id: PathId },
+    PathCidsBlocked { path_id: PathId, next_sequence: u64 },
 }
 
 impl Frame {
@@ -184,8 +201,20 @@ impl Frame {
             StreamsBlocked { dir: Dir::Bi, .. } => FrameType::STREAMS_BLOCKED_BIDI,
             StreamsBlocked { dir: Dir::Uni, .. } => FrameType::STREAMS_BLOCKED_UNI,
             StopSending { .. } => FrameType::STOP_SENDING,
-            RetireConnectionId { .. } => FrameType::RETIRE_CONNECTION_ID,
-            Ack(_) => FrameType::ACK,
+            RetireConnectionId(ref x) => {
+                if x.path_id.is_some() {
+                    FrameType::PATH_RETIRE_CONNECTION_ID
+                } else {
+                    FrameType::RETIRE_CONNECTION_ID
+                }
+            }
+            Ack(ref x) => {
+                if x.path_id.is_some() {
+                    FrameType::PATH_ACK
+                } else {
+                    FrameType::ACK
+                }
+            }
             Stream(ref x) => {
                 let mut ty = *STREAM_TYS.start();
                 if x.fin {
@@ -198,13 +227,25 @@ impl Frame {
             }
             PathChallenge(_) => FrameType::PATH_CHALLENGE,
             PathResponse(_) => FrameType::PATH_RESPONSE,
-            NewConnectionId { .. } => FrameType::NEW_CONNECTION_ID,
+            NewConnectionId(ref x) => {
+                if x.path_id.is_some() {
+                    FrameType::PATH_NEW_CONNECTION_ID
+                } else {
+                    FrameType::NEW_CONNECTION_ID
+                }
+            }
             Crypto(_) => FrameType::CRYPTO,
             NewToken(_) => FrameType::NEW_TOKEN,
             Datagram(_) => FrameType(*DATAGRAM_TYS.start()),
             AckFrequency(_) => FrameType::ACK_FREQUENCY,
             ImmediateAck => FrameType::IMMEDIATE_ACK,
             HandshakeDone => FrameType::HANDSHAKE_DONE,
+            PathAbandon(_) => FrameType::PATH_ABANDON,
+            PathStatus(self::PathStatus::Backup(_)) => FrameType::PATH_STATUS_BACKUP,
+            PathStatus(self::PathStatus::Available(_)) => FrameType::PATH_STATUS_AVAILABLE,
+            MaxPathId { .. } => FrameType::MAX_PATH_ID,
+            PathsBlocked { .. } => FrameType::PATHS_BLOCKED,
+            PathCidsBlocked { .. } => FrameType::PATH_CIDS_BLOCKED,
         }
     }
 
@@ -340,6 +381,7 @@ impl ApplicationClose {
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Ack {
+    pub path_id: Option<PathId>,
     pub largest: u64,
     pub delay: u64,
     pub additional: Bytes,
@@ -361,6 +403,7 @@ impl fmt::Debug for Ack {
         ranges.push(']');
 
         f.debug_struct("Ack")
+            .field("path_id", &self.path_id)
             .field("largest", &self.largest)
             .field("delay", &self.delay)
             .field("ecn", &self.ecn)
@@ -380,6 +423,7 @@ impl<'a> IntoIterator for &'a Ack {
 
 impl Ack {
     pub fn encode<W: BufMut>(
+        path_id: Option<PathId>,
         delay: u64,
         ranges: &ArrayRangeSet,
         ecn: Option<&EcnCounts>,
@@ -392,11 +436,23 @@ impl Ack {
         let first = rest.next().unwrap();
         let largest = first.end - 1;
         let first_size = first.end - first.start;
-        buf.write(if ecn.is_some() {
-            FrameType::ACK_ECN
+        let ty = if path_id.is_some() {
+            if ecn.is_some() {
+                FrameType::PATH_ACK_ECN
+            } else {
+                FrameType::PATH_ACK
+            }
         } else {
-            FrameType::ACK
-        });
+            if ecn.is_some() {
+                FrameType::ACK_ECN
+            } else {
+                FrameType::ACK
+            }
+        };
+        buf.write(ty);
+        if let Some(path_id) = path_id {
+            buf.write(path_id);
+        }
         buf.write_var(largest);
         buf.write_var(delay);
         buf.write_var(ranges.len() as u64 - 1);
@@ -654,17 +710,27 @@ impl Iter {
                 id: self.bytes.get()?,
                 error_code: self.bytes.get()?,
             }),
-            FrameType::RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
+            FrameType::RETIRE_CONNECTION_ID => Frame::RetireConnectionId(RetireConnectionId {
+                path_id: None,
                 sequence: self.bytes.get_var()?,
-            },
-            FrameType::ACK | FrameType::ACK_ECN => {
+            }),
+            FrameType::PATH_RETIRE_CONNECTION_ID => Frame::RetireConnectionId(RetireConnectionId {
+                path_id: Some(self.bytes.get()?),
+                sequence: self.bytes.get_var()?,
+            }),
+            FrameType::ACK | FrameType::ACK_ECN | FrameType::PATH_ACK | FrameType::PATH_ACK_ECN => {
+                let path_id = if matches!(ty, FrameType::PATH_ACK | FrameType::PATH_ACK_ECN) {
+                    Some(self.bytes.get::<PathId>()?)
+                } else {
+                    None
+                };
                 let largest = self.bytes.get_var()?;
                 let delay = self.bytes.get_var()?;
                 let extra_blocks = self.bytes.get_var()? as usize;
                 let n = scan_ack_blocks(&self.bytes, largest, extra_blocks)?;
                 let additional = self.bytes.split_to(n);
 
-                let ecn = if ty != FrameType::ACK_ECN {
+                let ecn = if !matches!(ty, FrameType::ACK_ECN | FrameType::PATH_ACK_ECN) {
                     None
                 } else {
                     Some(EcnCounts {
@@ -684,6 +750,7 @@ impl Iter {
                 };
 
                 Frame::Ack(Ack {
+                    path_id,
                     delay,
                     largest,
                     additional,
@@ -693,7 +760,12 @@ impl Iter {
             }
             FrameType::PATH_CHALLENGE => Frame::PathChallenge(self.bytes.get()?),
             FrameType::PATH_RESPONSE => Frame::PathResponse(self.bytes.get()?),
-            FrameType::NEW_CONNECTION_ID => {
+            FrameType::NEW_CONNECTION_ID | FrameType::PATH_NEW_CONNECTION_ID => {
+                let path_id = if ty == FrameType::PATH_NEW_CONNECTION_ID {
+                    Some(self.bytes.get::<PathId>()?)
+                } else {
+                    None
+                };
                 let sequence = self.bytes.get_var()?;
                 let retire_prior_to = self.bytes.get_var()?;
                 if retire_prior_to > sequence {
@@ -715,6 +787,7 @@ impl Iter {
                 let mut reset_token = [0; RESET_TOKEN_SIZE];
                 self.bytes.copy_to_slice(&mut reset_token);
                 Frame::NewConnectionId(NewConnectionId {
+                    path_id,
                     sequence,
                     retire_prior_to,
                     id,
@@ -736,6 +809,28 @@ impl Iter {
                 reordering_threshold: self.bytes.get()?,
             }),
             FrameType::IMMEDIATE_ACK => Frame::ImmediateAck,
+            FrameType::PATH_ABANDON => Frame::PathAbandon(PathAbandon {
+                path_id: self.bytes.get()?,
+                error_code: self.bytes.get()?,
+            }),
+            FrameType::PATH_STATUS_BACKUP => Frame::PathStatus(PathStatus::Backup(Status {
+                path_id: self.bytes.get()?,
+                path_status_sequence: self.bytes.get_var()?,
+            })),
+            FrameType::PATH_STATUS_AVAILABLE => Frame::PathStatus(PathStatus::Available(Status {
+                path_id: self.bytes.get()?,
+                path_status_sequence: self.bytes.get_var()?,
+            })),
+            FrameType::MAX_PATH_ID => Frame::MaxPathId {
+                max_path_id: self.bytes.get()?,
+            },
+            FrameType::PATHS_BLOCKED => Frame::PathsBlocked {
+                max_path_id: self.bytes.get()?,
+            },
+            FrameType::PATH_CIDS_BLOCKED => Frame::PathCidsBlocked {
+                path_id: self.bytes.get()?,
+                next_sequence: self.bytes.get_var()?,
+            },
             _ => {
                 if let Some(s) = ty.stream() {
                     Frame::Stream(Stream {
@@ -986,6 +1081,7 @@ impl StopSending {
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct NewConnectionId {
+    pub(crate) path_id: Option<PathId>,
     pub(crate) sequence: u64,
     pub(crate) retire_prior_to: u64,
     pub(crate) id: ConnectionId,
@@ -994,12 +1090,23 @@ pub(crate) struct NewConnectionId {
 
 impl NewConnectionId {
     pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
-        out.write(FrameType::NEW_CONNECTION_ID);
+        out.write(self.get_type());
+        if let Some(path_id) = self.path_id {
+            out.write(path_id);
+        }
         out.write_var(self.sequence);
         out.write_var(self.retire_prior_to);
         out.write(self.id.len() as u8);
         out.put_slice(&self.id);
         out.put_slice(&self.reset_token);
+    }
+
+    fn get_type(&self) -> FrameType {
+        if self.path_id.is_some() {
+            FrameType::PATH_NEW_CONNECTION_ID
+        } else {
+            FrameType::NEW_CONNECTION_ID
+        }
     }
 }
 
@@ -1007,8 +1114,33 @@ impl FrameStruct for NewConnectionId {
     const SIZE_BOUND: usize = 1 + 8 + 8 + 1 + MAX_CID_SIZE + RESET_TOKEN_SIZE;
 }
 
-/// Smallest number of bytes this type of frame is guaranteed to fit within.
-pub(crate) const RETIRE_CONNECTION_ID_SIZE_BOUND: usize = 9;
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct RetireConnectionId {
+    pub(crate) path_id: Option<PathId>,
+    pub(crate) sequence: u64,
+}
+
+impl RetireConnectionId {
+    pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
+        out.write(self.get_type());
+        if let Some(path_id) = self.path_id {
+            out.write(path_id);
+        }
+        out.write_var(self.sequence);
+    }
+
+    fn get_type(&self) -> FrameType {
+        if self.path_id.is_some() {
+            FrameType::PATH_RETIRE_CONNECTION_ID
+        } else {
+            FrameType::RETIRE_CONNECTION_ID
+        }
+    }
+}
+
+impl FrameStruct for RetireConnectionId {
+    const SIZE_BOUND: usize = 1 + 8;
+}
 
 /// An unreliable datagram
 #[derive(Debug, Clone)]
@@ -1058,10 +1190,77 @@ impl AckFrequency {
     }
 }
 
+// VarInt as 0x15228cXX (4) + 8 bytes for PathId
+pub(crate) const MP_SIZE_BOUND: usize = 4 + 8;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct PathAbandon {
+    pub(crate) path_id: PathId,
+    /// Class of error as encoded in the specification
+    pub(crate) error_code: TransportErrorCode,
+}
+
+impl PathAbandon {
+    pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
+        out.write(FrameType::PATH_ABANDON);
+        out.write(self.path_id);
+        out.write(self.error_code);
+    }
+}
+
+impl FrameStruct for PathAbandon {
+    const SIZE_BOUND: usize = MP_SIZE_BOUND + 8;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PathStatus {
+    Available(Status),
+    Backup(Status),
+}
+
+impl PathStatus {
+    pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
+        match self {
+            Self::Available(status) => status.encode(out, true),
+            Self::Backup(status) => status.encode(out, false),
+        }
+    }
+
+    pub(crate) fn to_type(&self) -> PathStatusType {
+        match self {
+            Self::Available(_) => PathStatusType::Available,
+            Self::Backup(_) => PathStatusType::Backup,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Status {
+    pub(crate) path_id: PathId,
+    pub(crate) path_status_sequence: u64,
+}
+
+impl Status {
+    pub(crate) fn encode<W: BufMut>(&self, out: &mut W, available: bool) {
+        let ty = if available {
+            FrameType::PATH_STATUS_AVAILABLE
+        } else {
+            FrameType::PATH_STATUS_BACKUP
+        };
+        out.write(ty);
+        out.write(self.path_id);
+        out.write_var(self.path_status_sequence);
+    }
+}
+
+impl FrameStruct for PathStatus {
+    const SIZE_BOUND: usize = MP_SIZE_BOUND + 8;
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::coding::Codec;
+    use crate::{coding::Codec, frame};
     use assert_matches::assert_matches;
 
     fn frames(buf: Vec<u8>) -> Vec<Frame> {
@@ -1097,6 +1296,7 @@ mod test {
         };
 
         Ack::encode(
+            None,
             42,
             &ranges,
             Some(&ECN),
@@ -1111,6 +1311,7 @@ mod test {
                 let mut packets = ack.iter().flatten().collect::<Vec<_>>();
                 packets.sort_unstable();
                 assert_eq!(&packets[..], PACKETS);
+                assert_eq!(ack.path_id, None);
                 assert_eq!(ack.ecn, Some(ECN));
 
                 #[cfg(feature = "recv-ts")]
@@ -1150,5 +1351,121 @@ mod test {
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         assert_matches!(&frames[0], Frame::ImmediateAck);
+    }
+
+    #[test]
+    fn multipath_ack_coding() {
+        const PACKETS: &[u64] = &[1, 2, 3, 5, 10, 11, 14];
+        const PATH: PathId = PathId(1);
+        let mut ranges = ArrayRangeSet::new();
+        for &packet in PACKETS {
+            ranges.insert(packet..packet + 1);
+        }
+        let mut buf = Vec::new();
+        const ECN: EcnCounts = EcnCounts {
+            ect0: 42,
+            ect1: 24,
+            ce: 12,
+        };
+        #[cfg(feature = "recv-ts")]
+        let timestamps = {
+            use tinyvec::TinyVec;
+            let mut ts = TinyVec::new();
+            let mut inner = TinyVec::new();
+            inner.push(1000);
+            inner.push(50);
+            ts.push((14u64, inner));
+            Some(ts)
+        };
+
+        Ack::encode(
+            Some(PATH),
+            42,
+            &ranges,
+            Some(&ECN),
+            #[cfg(feature = "recv-ts")]
+            timestamps,
+            &mut buf,
+        );
+        let frames = frames(buf);
+        assert_eq!(frames.len(), 1);
+        match frames[0] {
+            Frame::Ack(ref ack) => {
+                let mut packets = ack.iter().flatten().collect::<Vec<_>>();
+                packets.sort_unstable();
+                assert_eq!(&packets[..], PACKETS);
+                assert_eq!(ack.path_id, Some(PATH));
+                assert_eq!(ack.ecn, Some(ECN));
+
+                #[cfg(feature = "recv-ts")]
+                {
+                    let ts: Vec<_> = ack.timestamps().collect();
+                    assert_eq!(ts.len(), 2);
+                    assert_eq!(ts[0], (14, 1000));
+                    assert_eq!(ts[1], (13, 950));
+                }
+            }
+            ref x => panic!("incorrect frame {x:?}"),
+        }
+    }
+
+    #[test]
+    fn multipath_coding() {
+        const PATH: PathId = PathId(1);
+        let mut buf = Vec::new();
+        let path_new_cid = NewConnectionId {
+            path_id: Some(PATH),
+            sequence: 42,
+            retire_prior_to: 0,
+            id: ConnectionId::new(&[0; 20]),
+            reset_token: ResetToken::from([0xCD; crate::RESET_TOKEN_SIZE]),
+        };
+        path_new_cid.encode(&mut buf);
+
+        let retire_cid = RetireConnectionId {
+            path_id: Some(PATH),
+            sequence: 42,
+        };
+        retire_cid.encode(&mut buf);
+
+        let path_abandon = PathAbandon {
+            path_id: PATH,
+            error_code: TransportErrorCode::PROTOCOL_VIOLATION,
+        };
+        path_abandon.encode(&mut buf);
+        let path_status_available = PathStatus::Available(Status {
+            path_id: PATH,
+            path_status_sequence: 1,
+        });
+        path_status_available.encode(&mut buf);
+        let path_status_backup = PathStatus::Backup(Status {
+            path_id: PATH,
+            path_status_sequence: 2,
+        });
+        path_status_backup.encode(&mut buf);
+
+        buf.write(frame::FrameType::MAX_PATH_ID);
+        buf.write(PATH);
+
+        buf.write(FrameType::PATHS_BLOCKED);
+        buf.write(PATH);
+
+        buf.write(FrameType::PATH_CIDS_BLOCKED);
+        buf.write(PATH);
+        buf.write_var(42); // next_sequence
+
+        let frames = frames(buf);
+        assert_eq!(frames.len(), 8);
+        assert_matches!(&frames[0], Frame::NewConnectionId(frame) if frame.path_id.is_some());
+        assert_matches!(&frames[1], Frame::RetireConnectionId(frame) if frame.path_id.is_some());
+        assert_matches!(&frames[2], Frame::PathAbandon { .. });
+        assert_matches!(
+            &frames[3],
+            Frame::PathStatus(self::PathStatus::Available(_))
+        );
+        assert_matches!(&frames[4], Frame::PathStatus(self::PathStatus::Backup(_)));
+        assert_matches!(&frames[5], Frame::MaxPathId { .. });
+        assert_matches!(&frames[6], Frame::PathsBlocked { .. });
+        assert_matches!(&frames[7], Frame::PathCidsBlocked { .. });
     }
 }

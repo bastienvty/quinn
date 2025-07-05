@@ -66,7 +66,7 @@ impl Incoming {
     }
 
     /// The local IP address which was used when the peer established the connection
-    pub fn local_ip(&self) -> Option<IpAddr> {
+    pub fn local_ip(&self) -> IpAddr {
         self.0.as_ref().unwrap().inner.local_ip()
     }
 

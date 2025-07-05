@@ -20,11 +20,7 @@
 #![allow(clippy::too_many_arguments)]
 #![warn(clippy::use_self)]
 
-use std::{
-    fmt,
-    net::{IpAddr, SocketAddr},
-    ops,
-};
+use std::{fmt, net::SocketAddr, ops};
 
 mod cid_queue;
 pub mod coding;
@@ -44,10 +40,11 @@ pub use bloom_token_log::BloomTokenLog;
 
 mod connection;
 pub use crate::connection::{
-    Chunk, Chunks, ClosedStream, Connection, ConnectionError, ConnectionStats, Datagrams, Event,
-    FinishError, FrameStats, PathStats, RateSampler, ReadError, ReadableError, RecvStream,
-    RttEstimator, SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, UdpStats,
-    WriteError, Written,
+    Chunk, Chunks, ClosePathError, ClosedStream, Connection, ConnectionError, ConnectionStats,
+    Datagrams, Event, FinishError, FrameStats, MaxPathIdError, PathError, PathEvent, PathId,
+    PathStats, PathStatusType, RateSampler, ReadError, ReadableError, RecvStream, RttEstimator,
+    SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError,
+    Written,
 };
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;
@@ -87,6 +84,7 @@ mod transport_error;
 pub use crate::transport_error::{Code as TransportErrorCode, Error as TransportError};
 
 pub mod congestion;
+pub mod scheduler;
 
 mod cid_generator;
 pub use crate::cid_generator::{
@@ -317,15 +315,17 @@ pub struct Transmit {
     /// The segment size if this transmission contains multiple datagrams.
     /// This is `None` if the transmit only contains a single datagram
     pub segment_size: Option<usize>,
-    /// Optional source IP address for the datagram
-    pub src_ip: Option<IpAddr>,
+    /// The socket this datagram should be sent from
+    pub source: SocketAddr,
+    /// The path ID this datagram is associated with
+    pub path_id: PathId,
 }
 
 //
 // Useful internal constants
 //
 
-/// The maximum number of CIDs we bother to issue per connection
+/// The maximum number of CIDs we bother to issue per path per connection
 const LOC_CID_COUNT: u64 = 8;
 const RESET_TOKEN_SIZE: usize = 16;
 const MAX_CID_SIZE: usize = 20;

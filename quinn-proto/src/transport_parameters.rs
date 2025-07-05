@@ -22,6 +22,7 @@ use crate::{
     cid_queue::CidQueue,
     coding::{BufExt, BufMutExt, UnexpectedEnd},
     config::{EndpointConfig, ServerConfig, TransportConfig},
+    connection::PathId,
     shared::ConnectionId,
 };
 
@@ -121,6 +122,10 @@ macro_rules! make_struct {
             /// the sending endpoint would like to receive in an ACK frame.
             #[cfg(feature = "recv-ts")]
             pub(crate) max_receive_timestamps_per_ack: Option<VarInt>,
+            /// Initial maximum number of paths that the endpoint can support
+            ///
+            /// If a value is provided, it implies that the endpoint supports Multipath QUIC
+            pub(crate) initial_max_path_id: Option<PathId>,
         }
 
         // We deliberately don't implement the `Default` trait, since that would be public, and
@@ -146,6 +151,7 @@ macro_rules! make_struct {
                     write_order: None,
                     #[cfg(feature = "recv-ts")]
                     max_receive_timestamps_per_ack: None,
+                    initial_max_path_id: None,
                 }
             }
         }
@@ -184,7 +190,7 @@ impl TransportParameters {
                 .datagram_receive_buffer_size
                 .map(|x| (x.min(u16::MAX.into()) as u16).into()),
             grease_quic_bit: endpoint_config.grease_quic_bit,
-            min_ack_delay: Some(
+            min_ack_delay: config.ack_frequency_config.is_some().then_some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),
             ),
             grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
@@ -197,6 +203,7 @@ impl TransportParameters {
             max_receive_timestamps_per_ack: Some(VarInt(32)),
             #[cfg(feature = "recv-ts")]
             receive_timestamps_exponent: VarInt(2),
+            initial_max_path_id: config.max_additional_paths.map(PathId::from),
             ..Self::default()
         }
     }
@@ -227,6 +234,14 @@ impl TransportParameters {
     /// b) LOC_CID_COUNT used locally
     pub(crate) fn issue_cids_limit(&self) -> u64 {
         self.active_connection_id_limit.0.min(LOC_CID_COUNT)
+    }
+
+    /// Check if multipath extension is enabled
+    ///
+    /// Returns `true` if the peer has advertised support for multipath QUIC
+    /// by including the `initial_max_path_id` transport parameter
+    pub(crate) fn multipath_enabled(&self) -> bool {
+        self.initial_max_path_id.is_some()
     }
 }
 
@@ -407,6 +422,13 @@ impl TransportParameters {
                 }
                 #[cfg(not(feature = "recv-ts"))]
                 TransportParameterId::MaxReceiveTimestampsPerAck => {}
+                TransportParameterId::InitialMaxPathId => {
+                    if let Some(x) = self.initial_max_path_id {
+                        w.write_var(id as u64);
+                        w.write_var(x.size() as u64);
+                        w.write(x);
+                    }
+                }
                 id => {
                     macro_rules! write_params {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -509,6 +531,9 @@ impl TransportParameters {
                 TransportParameterId::MaxReceiveTimestampsPerAck => {
                     params.max_receive_timestamps_per_ack = Some(r.get().unwrap())
                 }
+                TransportParameterId::InitialMaxPathId => {
+                    params.initial_max_path_id = Some(r.get().unwrap());
+                }
                 _ => {
                     macro_rules! parse {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -545,6 +570,10 @@ impl TransportParameters {
             || params.min_ack_delay.is_some_and(|min_ack_delay| {
                 // min_ack_delay uses microseconds, whereas max_ack_delay uses milliseconds
                 min_ack_delay.0 > params.max_ack_delay.0 * 1_000
+            })
+            // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#section-2.1-5
+            || params.initial_max_path_id.is_some_and(|path_id| {
+                path_id > PathId::MAX
             })
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-8
             || (side.is_server()
@@ -675,11 +704,14 @@ pub(crate) enum TransportParameterId {
     // https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html
     MaxReceiveTimestampsPerAck = 0xff0a002,
     ReceiveTimestampsExponent = 0xff0a003,
+
+    // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#transport-parameters
+    InitialMaxPathId = 0x0F739BBC1B666D0D,
 }
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 23] = [
+    const SUPPORTED: [Self; 24] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -703,6 +735,7 @@ impl TransportParameterId {
         Self::MinAckDelayDraft07,
         Self::MaxReceiveTimestampsPerAck,
         Self::ReceiveTimestampsExponent,
+        Self::InitialMaxPathId,
     ];
 }
 
@@ -744,6 +777,7 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::MinAckDelayDraft07 == id => Self::MinAckDelayDraft07,
             id if Self::MaxReceiveTimestampsPerAck == id => Self::MaxReceiveTimestampsPerAck,
             id if Self::ReceiveTimestampsExponent == id => Self::ReceiveTimestampsExponent,
+            id if Self::InitialMaxPathId == id => Self::InitialMaxPathId,
             _ => return Err(()),
         };
         Ok(param)
@@ -781,6 +815,7 @@ mod test {
             }),
             grease_quic_bit: true,
             min_ack_delay: Some(2_000u32.into()),
+            initial_max_path_id: Some(PathId::MAX),
             ..TransportParameters::default()
         };
         params.write(&mut buf);

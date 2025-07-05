@@ -4,7 +4,7 @@ use bytes::Bytes;
 use thiserror::Error;
 use tracing::{debug, trace};
 
-use super::Connection;
+use super::{Connection, PathId};
 use crate::{
     TransportError,
     frame::{Datagram, FrameStruct},
@@ -30,7 +30,7 @@ impl Datagrams<'_> {
             return Err(SendDatagramError::Disabled);
         }
         let max = self
-            .max_size()
+            .max_size(None)
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         if data.len() > max {
             return Err(SendDatagramError::TooLarge);
@@ -66,13 +66,18 @@ impl Datagrams<'_> {
     /// limit is large this is guaranteed to be a little over a kilobyte at minimum.
     ///
     /// Not necessarily the maximum size of received datagrams.
-    pub fn max_size(&self) -> Option<usize> {
+    pub fn max_size(&self, path_id: Option<PathId>) -> Option<usize> {
         // We use the conservative overhead bound for any packet number, reducing the budget by at
         // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
         // datagrams to suffer avoidable packet loss.
-        let max_size = self.conn.path.current_mtu() as usize
-            - self.conn.predict_1rtt_overhead(None)
-            - Datagram::SIZE_BOUND;
+        let max_size = match path_id {
+            Some(path_id) => self.conn.path(path_id).map_or_else(
+                || self.conn.current_max_mtu() as usize,
+                |data| data.current_mtu() as usize,
+            ),
+            None => self.conn.current_max_mtu() as usize,
+        };
+        let max_size = max_size - self.conn.predict_1rtt_overhead(None) - Datagram::SIZE_BOUND;
         let limit = self
             .conn
             .peer_params

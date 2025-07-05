@@ -2,10 +2,9 @@ use std::{
     collections::VecDeque,
     fmt,
     future::Future,
-    io,
-    io::IoSliceMut,
-    mem,
-    net::{SocketAddr, SocketAddrV6},
+    hash::{Hash, Hasher},
+    io::{self, IoSliceMut},
+    net::{SocketAddr, SocketAddrV6, UdpSocket},
     pin::Pin,
     str,
     sync::{Arc, Mutex},
@@ -15,7 +14,7 @@ use std::{
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring")))]
 use crate::runtime::default_runtime;
 use crate::{
-    Instant,
+    Instant, SocketEvent,
     runtime::{AsyncUdpSocket, Runtime},
     udp_transmit,
 };
@@ -25,7 +24,7 @@ use proto::{
     self as proto, ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent,
     EndpointEvent, ServerConfig,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring"),))]
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::{Notify, futures::Notified, mpsc};
@@ -36,6 +35,44 @@ use crate::{
     ConnectionEvent, EndpointConfig, IO_LOOP_BOUND, RECV_TIME_BOUND, VarInt,
     connection::Connecting, incoming::Incoming, work_limiter::WorkLimiter,
 };
+
+/// Wrapper around Arc<dyn AsyncUdpSocket> that implements Hash and Eq based on pointer equality
+#[derive(Debug, Clone)]
+pub(crate) struct SocketWrapper(pub(crate) Arc<dyn AsyncUdpSocket>);
+
+impl SocketWrapper {
+    fn count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    pub(crate) fn same_address(&self, other_addr: SocketAddr) -> bool {
+        match (self.0.local_addr(), other_addr) {
+            (Ok(addr1), addr2) => addr1 == addr2,
+            _ => false, // If either fails to get address, they're not the same
+        }
+    }
+}
+
+impl Hash for SocketWrapper {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl PartialEq for SocketWrapper {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SocketWrapper {}
+
+impl std::ops::Deref for SocketWrapper {
+    type Target = Arc<dyn AsyncUdpSocket>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// A QUIC endpoint.
 ///
@@ -79,6 +116,29 @@ impl Endpoint {
         socket.bind(&addr.into())?;
         let runtime =
             default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
+
+        // let mut sockets = FxHashSet::default();
+        // let arc = runtime.wrap_udp_socket(socket.into())?;
+        // let arc_ptr = arc.clone();
+        // tracing::debug!("Same pointers with {:?} and {:?}", &arc_ptr, &arc);
+        // tracing::debug!(
+        //     "Arc pointers with {:p} and {:p}",
+        //     Arc::as_ptr(&arc_ptr),
+        //     Arc::as_ptr(&arc)
+        // );
+        // tracing::debug!("Pointers value with {:p} and {:p}", &arc_ptr, &arc);
+        // tracing::debug!(
+        //     "0. Arc ref count for arc_ptr: {}, for arc: {}",
+        //     Arc::strong_count(&arc_ptr),
+        //     Arc::strong_count(&arc)
+        // );
+        // sockets.insert(SocketWrapper(arc));
+        // sockets.insert(SocketWrapper(arc_ptr)); // This will be ignored due to pointer equality
+
+        // for s in sockets.iter() {
+        //     tracing::debug!("Socket: {:?}", s.as_ref());
+        // }
+
         Self::new_with_abstract_socket(
             EndpointConfig::default(),
             None,
@@ -100,7 +160,7 @@ impl Endpoint {
     /// communicate within.
     #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring")))] // `EndpointConfig::default()` is only available with these
     pub fn server(config: ServerConfig, addr: SocketAddr) -> io::Result<Self> {
-        let socket = std::net::UdpSocket::bind(addr)?;
+        let socket = UdpSocket::bind(addr)?;
         let runtime =
             default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
         Self::new_with_abstract_socket(
@@ -116,7 +176,7 @@ impl Endpoint {
     pub fn new(
         config: EndpointConfig,
         server_config: Option<ServerConfig>,
-        socket: std::net::UdpSocket,
+        socket: UdpSocket,
         runtime: Arc<dyn Runtime>,
     ) -> io::Result<Self> {
         let socket = runtime.wrap_udp_socket(socket)?;
@@ -136,7 +196,7 @@ impl Endpoint {
         let addr = socket.local_addr()?;
         let allow_mtud = !socket.may_fragment();
         let rc = EndpointRef::new(
-            socket,
+            SocketWrapper(socket),
             proto::Endpoint::new(
                 Arc::new(config),
                 server_config.map(Arc::new),
@@ -208,37 +268,140 @@ impl Endpoint {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<Connecting, ConnectError> {
+        self.initiate_connection(config, None, addr, server_name)
+    }
+
+    /// Connect to a remote endpoint from a specific local address
+    ///
+    /// This method allows you to specify which local socket address to use when the endpoint
+    /// has multiple bound sockets. This is useful for multipath scenarios or when you need
+    /// to control which network interface is used for the connection.
+    ///
+    /// **Important:** Before calling this function, you must first add the socket with the
+    /// desired local address using [`listen()`] or [`listen_abstract()`] or use the socket
+    /// specified at the endpoint creation. If the specified `local_addr` is not found among
+    /// the endpoint's sockets, this function will return [`ConnectError::NoLocalSocket`].
+    ///
+    /// See [`connect()`] for details about the connection process.
+    ///
+    /// [`connect()`]: Endpoint::connect
+    /// [`listen()`]: Endpoint::listen
+    /// [`listen_abstract()`]: Endpoint::listen_abstract
+    pub fn connect_from(
+        &self,
+        local_addr: SocketAddr,
+        server_addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<Connecting, ConnectError> {
+        let config = match &self.default_client_config {
+            Some(config) => config.clone(),
+            None => return Err(ConnectError::NoDefaultClientConfig),
+        };
+
+        self.connect_from_with(config, local_addr, server_addr, server_name)
+    }
+
+    /// Connect to a remote endpoint from a specific local address using a custom configuration
+    ///
+    /// Combines the functionality of [`connect_with()`] and [`connect_from()`].
+    ///
+    /// See [`connect_from()`] for details.
+    ///
+    /// [`connect_with()`]: Endpoint::connect_with
+    /// [`connect_from()`]: Endpoint::connect_from
+    pub fn connect_from_with(
+        &self,
+        config: ClientConfig,
+        local_addr: SocketAddr,
+        server_addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<Connecting, ConnectError> {
+        self.initiate_connection(config, Some(local_addr), server_addr, server_name)
+    }
+
+    /// Handle connection establishment for all variants
+    ///
+    /// This function is the core implementation behind [`connect()`], [`connect_with()`],
+    /// [`connect_from()`], and [`connect_from_with()`]. It handles:
+    /// - Socket selection based on the optional local address
+    /// - Endpoint state validation (not stopped, valid IPv6 configuration)
+    /// - Protocol-level connection initiation
+    /// - Multipath socket distribution to the new connection
+    ///
+    /// [`connect()`]: Endpoint::connect
+    /// [`connect_with()`]: Endpoint::connect_with
+    /// [`connect_from()`]: Endpoint::connect_from
+    /// [`connect_from_with()`]: Endpoint::connect_from_with
+    fn initiate_connection(
+        &self,
+        config: ClientConfig,
+        local_addr: Option<SocketAddr>,
+        server_addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<Connecting, ConnectError> {
         let mut endpoint = self.inner.state.lock().unwrap();
         if endpoint.driver_lost || endpoint.recv_state.connections.close.is_some() {
             return Err(ConnectError::EndpointStopping);
         }
-        if addr.is_ipv6() && !endpoint.ipv6 {
-            return Err(ConnectError::InvalidRemoteAddress(addr));
+        if server_addr.is_ipv6() && !endpoint.ipv6 {
+            return Err(ConnectError::InvalidRemoteAddress(server_addr));
         }
-        let addr = if endpoint.ipv6 {
-            SocketAddr::V6(ensure_ipv6(addr))
+        let server_addr = if endpoint.ipv6 {
+            SocketAddr::V6(ensure_ipv6(server_addr))
         } else {
-            addr
+            server_addr
         };
 
-        let (ch, conn) = endpoint
-            .inner
-            .connect(self.runtime.now(), config, addr, server_name)?;
+        let (local_addr, initial_socket) = match local_addr {
+            Some(addr) => {
+                // Find socket with matching local address
+                let socket = match endpoint
+                    .sockets
+                    .iter()
+                    .find(|&s| s.same_address(addr))
+                    .cloned()
+                {
+                    Some(s) => s,
+                    None => return Err(ConnectError::NoLocalSocket(addr)),
+                };
+                (addr, socket)
+            }
+            None => {
+                // Use the first socket in the set
+                let socket = endpoint.sockets.iter().next().unwrap().clone();
+                (socket.local_addr().ok().unwrap(), socket)
+            }
+        };
+        let (ch, conn) = endpoint.inner.connect(
+            self.runtime.now(),
+            config,
+            local_addr,
+            server_addr,
+            server_name,
+        )?;
 
-        let socket = endpoint.socket.clone();
+        let sockets = endpoint
+            .sockets
+            .iter()
+            .filter(|&s| s != &initial_socket)
+            .cloned()
+            .collect();
         endpoint.stats.outgoing_handshakes += 1;
-        Ok(endpoint
-            .recv_state
-            .connections
-            .insert(ch, conn, socket, self.runtime.clone()))
+        Ok(endpoint.recv_state.connections.insert(
+            ch,
+            conn,
+            initial_socket,
+            sockets,
+            self.runtime.clone(),
+        ))
     }
 
     /// Switch to a new UDP socket
     ///
     /// See [`Endpoint::rebind_abstract()`] for details.
     #[cfg(not(wasm_browser))]
-    pub fn rebind(&self, socket: std::net::UdpSocket) -> io::Result<()> {
-        self.rebind_abstract(self.runtime.wrap_udp_socket(socket)?)
+    pub fn rebind(&self, socket: UdpSocket, old_addr: Option<SocketAddr>) -> io::Result<()> {
+        self.rebind_abstract(self.runtime.wrap_udp_socket(socket)?, old_addr)
     }
 
     /// Switch to a new UDP socket
@@ -246,17 +409,59 @@ impl Endpoint {
     /// Allows the endpoint's address to be updated live, affecting all active connections. Incoming
     /// connections and connections to servers unreachable from the new address will be lost.
     ///
+    /// If `old_addr` is `Some(addr)`, the socket with that local address will be replaced. If
+    /// `None`, the first socket in the set will be replaced.
+    ///
     /// On error, the old UDP socket is retained.
-    pub fn rebind_abstract(&self, socket: Arc<dyn AsyncUdpSocket>) -> io::Result<()> {
+    pub fn rebind_abstract(
+        &self,
+        socket: Arc<dyn AsyncUdpSocket>,
+        old_addr: Option<SocketAddr>,
+    ) -> io::Result<()> {
         let addr = socket.local_addr()?;
         let mut inner = self.inner.state.lock().unwrap();
-        inner.prev_socket = Some(mem::replace(&mut inner.socket, socket));
+        let new_socket = SocketWrapper(socket);
+
+        let socket_to_replace = match old_addr {
+            Some(old_addr) => {
+                // Find socket with matching local address
+                inner
+                    .sockets
+                    .iter()
+                    .find(|s| s.same_address(old_addr))
+                    .cloned()
+            }
+            None => {
+                // Replace the first socket in the set
+                inner.sockets.iter().nth(0).cloned()
+            }
+        };
+
+        let prev_addr: SocketAddr;
+        if let Some(to_replace) = socket_to_replace {
+            prev_addr = to_replace.0.local_addr()?;
+            match (addr.is_ipv4(), prev_addr.is_ipv4()) {
+                (true, false) | (false, true) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "address family mismatch",
+                    ));
+                }
+                _ => inner.sockets.insert(new_socket.clone()),
+            };
+        } else {
+            return Err(io::Error::new(io::ErrorKind::Other, "No socket to replace"));
+        }
+
         inner.ipv6 = addr.is_ipv6();
 
         // Update connection socket references
         for sender in inner.recv_state.connections.senders.values() {
             // Ignoring errors from dropped connections
-            let _ = sender.send(ConnectionEvent::Rebind(inner.socket.clone()));
+            let _ = sender.send(ConnectionEvent::Rebind {
+                prev_addr,
+                socket: new_socket.clone(),
+            });
         }
         if let Some(driver) = inner.driver.take() {
             // Ensure the driver can register for wake-ups from the new socket
@@ -278,9 +483,64 @@ impl Endpoint {
             .set_server_config(server_config.map(Arc::new))
     }
 
+    /// Add an additional UDP socket to the endpoint
+    ///
+    /// See [`listen_abstract()`] for details.
+    ///
+    /// [`listen_abstract()`]: Endpoint::listen_abstract
+    pub fn listen(&self, socket: UdpSocket) -> io::Result<()> {
+        self.listen_abstract(self.runtime.wrap_udp_socket(socket)?)
+    }
+
+    /// Add an additional abstract UDP socket to the endpoint
+    ///
+    /// Adds a new socket to the endpoint's set of sockets, allowing it to send and receive
+    /// packets on multiple network interfaces or addresses. This is essential for:
+    /// - **Multipath scenarios**: Using multiple network paths simultaneously
+    /// - **Network interface control**: Selecting specific interfaces for connections
+    /// - **Multi-homed setups**: Listening on multiple addresses
+    ///
+    /// The socket must be bound to a local address before being passed to this function.
+    /// Once added, the socket can be used with [`connect_from()`] or [`connect_from_with()`]
+    /// to initiate connections from its local address, and will automatically accept incoming
+    /// connections.
+    ///
+    /// All existing connections will be notified of the new socket and can use it for
+    /// additional paths in multipath scenarios.
+    ///
+    /// [`connect_from()`]: Endpoint::connect_from
+    /// [`connect_from_with()`]: Endpoint::connect_from_with
+    pub fn listen_abstract(&self, socket: Arc<dyn AsyncUdpSocket>) -> io::Result<()> {
+        let mut inner = self.inner.state.lock().unwrap();
+        let new_socket = SocketWrapper(socket);
+
+        inner.sockets.insert(new_socket.clone());
+
+        // Update connection socket references
+        for sender in inner.recv_state.connections.senders.values() {
+            // Ignoring errors from dropped connections
+            let _ = sender.send(ConnectionEvent::Bind(new_socket.clone()));
+        }
+        if let Some(driver) = inner.driver.take() {
+            // Ensure the driver can register for wake-ups from the new socket
+            driver.wake();
+        }
+
+        Ok(())
+    }
+
     /// Get the local `SocketAddr` the underlying socket is bound to
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.state.lock().unwrap().socket.local_addr()
+        // TODO: handle sockets
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .sockets
+            .iter()
+            .nth(0)
+            .unwrap()
+            .local_addr()
     }
 
     /// Get the number of connections that are currently open
@@ -349,7 +609,7 @@ impl Endpoint {
 pub struct EndpointStats {
     /// Cummulative number of Quic handshakes accepted by this [Endpoint]
     pub accepted_handshakes: u64,
-    /// Cummulative number of Quic handshakees sent from this [Endpoint]
+    /// Cummulative number of Quic handshakes sent from this [Endpoint]
     pub outgoing_handshakes: u64,
     /// Cummulative number of Quic handshakes refused on this [Endpoint]
     pub refused_handshakes: u64,
@@ -382,6 +642,7 @@ impl Future for EndpointDriver {
 
         let now = endpoint.runtime.now();
         let mut keep_going = false;
+        endpoint.handle_socket_events(cx);
         keep_going |= endpoint.drive_recv(cx, now)?;
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
 
@@ -429,23 +690,38 @@ impl EndpointInner {
     ) -> Result<Connecting, ConnectionError> {
         let mut state = self.state.lock().unwrap();
         let mut response_buffer = Vec::new();
+        let initial_socket = state
+            .sockets
+            .iter()
+            .find(|&s| s.same_address(incoming.local_address()))
+            .expect("no socket for incoming address")
+            .clone();
+        let sockets = state
+            .sockets
+            .iter()
+            .filter(|&s| s != &initial_socket)
+            .cloned()
+            .collect();
         let now = state.runtime.now();
+
         match state
             .inner
             .accept(incoming, now, &mut response_buffer, server_config)
         {
             Ok((handle, conn)) => {
                 state.stats.accepted_handshakes += 1;
-                let socket = state.socket.clone();
                 let runtime = state.runtime.clone();
-                Ok(state
-                    .recv_state
-                    .connections
-                    .insert(handle, conn, socket, runtime))
+                Ok(state.recv_state.connections.insert(
+                    handle,
+                    conn,
+                    initial_socket,
+                    sockets,
+                    runtime,
+                ))
             }
             Err(error) => {
                 if let Some(transmit) = error.response {
-                    respond(transmit, &response_buffer, &*state.socket);
+                    respond(transmit, &response_buffer, &**initial_socket);
                 }
                 Err(error.cause)
             }
@@ -457,14 +733,22 @@ impl EndpointInner {
         state.stats.refused_handshakes += 1;
         let mut response_buffer = Vec::new();
         let transmit = state.inner.refuse(incoming, &mut response_buffer);
-        respond(transmit, &response_buffer, &*state.socket);
+        respond(
+            transmit,
+            &response_buffer,
+            &***state.sockets.iter().nth(0).unwrap(),
+        );
     }
 
     pub(crate) fn retry(&self, incoming: proto::Incoming) -> Result<(), proto::RetryError> {
         let mut state = self.state.lock().unwrap();
         let mut response_buffer = Vec::new();
         let transmit = state.inner.retry(incoming, &mut response_buffer)?;
-        respond(transmit, &response_buffer, &*state.socket);
+        respond(
+            transmit,
+            &response_buffer,
+            &***state.sockets.iter().nth(0).unwrap(),
+        );
         Ok(())
     }
 
@@ -477,20 +761,19 @@ impl EndpointInner {
 
 #[derive(Debug)]
 pub(crate) struct State {
-    socket: Arc<dyn AsyncUdpSocket>,
-    /// During an active migration, abandoned_socket receives traffic
-    /// until the first packet arrives on the new socket.
-    prev_socket: Option<Arc<dyn AsyncUdpSocket>>,
+    sockets: FxHashSet<SocketWrapper>,
     inner: proto::Endpoint,
     recv_state: RecvState,
     driver: Option<Waker>,
-    ipv6: bool,
+    ipv6: bool, // TODO(@bastienvty): update with multiple sockets?
     events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
+    socket_events: mpsc::UnboundedReceiver<SocketEvent>,
     /// Number of live handles that can be used to initiate or handle I/O; excludes the driver
     ref_count: usize,
     driver_lost: bool,
     runtime: Arc<dyn Runtime>,
     stats: EndpointStats,
+    socket_rotation_idx: usize,
 }
 
 #[derive(Debug)]
@@ -501,28 +784,33 @@ pub(crate) struct Shared {
 
 impl State {
     fn drive_recv(&mut self, cx: &mut Context, now: Instant) -> Result<bool, io::Error> {
+        let mut idx = self.socket_rotation_idx;
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
-        if let Some(socket) = &self.prev_socket {
-            // We don't care about the `PollProgress` from old sockets.
-            let poll_res =
-                self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, now);
-            if poll_res.is_err() {
-                self.prev_socket = None;
+
+        let mut keep_going = false;
+
+        for i in 0..self.sockets.len() {
+            idx = (idx + i) % self.sockets.len();
+            // safe: will always be Some as idx is in range
+            let socket = self.sockets.iter().nth(idx).unwrap();
+            let poll_res = self.recv_state.poll_socket(
+                cx,
+                &mut self.inner,
+                &***socket,
+                &*self.runtime,
+                now,
+            )?;
+            keep_going |= poll_res;
+            if poll_res {
+                break;
             }
-        };
-        let poll_res =
-            self.recv_state
-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
-        self.recv_state.recv_limiter.finish_cycle(get_time);
-        let poll_res = poll_res?;
-        if poll_res.received_connection_packet {
-            // Traffic has arrived on self.socket, therefore there is no need for the abandoned
-            // one anymore. TODO: Account for multiple outgoing connections.
-            self.prev_socket = None;
         }
-        Ok(poll_res.keep_going)
+        self.socket_rotation_idx = (idx + 1) % self.sockets.len();
+
+        self.recv_state.recv_limiter.finish_cycle(get_time);
+
+        Ok(keep_going)
     }
 
     fn handle_events(&mut self, cx: &mut Context, shared: &Shared) -> bool {
@@ -555,6 +843,44 @@ impl State {
         }
 
         true
+    }
+
+    fn handle_socket_events(&mut self, cx: &mut Context) {
+        loop {
+            let event = match self.socket_events.poll_recv(cx) {
+                Poll::Ready(Some(x)) => x,
+                Poll::Ready(None) => unreachable!("EndpointInner owns one sender"),
+                Poll::Pending => {
+                    break;
+                }
+            };
+
+            match event {
+                SocketEvent::Lease(socket) => {
+                    self.sockets.insert(socket);
+                }
+                SocketEvent::Release(addr) => {
+                    let socket = match self
+                        .sockets
+                        .iter()
+                        .find(|&s| s.local_addr().ok().as_ref() == Some(&addr))
+                    {
+                        Some(s) => s.clone(),
+                        None => {
+                            tracing::debug!("Ignoring release of unknown socket {:?}", addr);
+                            continue;
+                        }
+                    };
+                    // Only remove if this is the last reference to the socket.
+                    // We use a count of 2 because one reference is held
+                    // in the sockets set, and one is held by the caller `socket`.
+                    if socket.count() > 2 {
+                        continue;
+                    }
+                    self.sockets.remove(&socket);
+                }
+            }
+        }
     }
 }
 
@@ -605,6 +931,8 @@ struct ConnectionSet {
     senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
     /// Stored to give out clones to new ConnectionInners
     sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+    /// Stored to give out clones to new ConnectionInners
+    socket_sender: mpsc::UnboundedSender<SocketEvent>,
     /// Set if the endpoint has been manually closed
     close: Option<(VarInt, Bytes)>,
 }
@@ -614,7 +942,8 @@ impl ConnectionSet {
         &mut self,
         handle: ConnectionHandle,
         conn: proto::Connection,
-        socket: Arc<dyn AsyncUdpSocket>,
+        initial_socket: SocketWrapper,
+        sockets: FxHashSet<SocketWrapper>,
         runtime: Arc<dyn Runtime>,
     ) -> Connecting {
         let (send, recv) = mpsc::unbounded_channel();
@@ -626,7 +955,16 @@ impl ConnectionSet {
             .unwrap();
         }
         self.senders.insert(handle, send);
-        Connecting::new(handle, conn, self.sender.clone(), recv, socket, runtime)
+        Connecting::new(
+            handle,
+            conn,
+            self.sender.clone(),
+            self.socket_sender.clone(),
+            recv,
+            initial_socket,
+            sockets,
+            runtime,
+        )
     }
 
     fn is_empty(&self) -> bool {
@@ -685,30 +1023,34 @@ pub(crate) struct EndpointRef(Arc<EndpointInner>);
 
 impl EndpointRef {
     pub(crate) fn new(
-        socket: Arc<dyn AsyncUdpSocket>,
+        socket: SocketWrapper,
         inner: proto::Endpoint,
         ipv6: bool,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         let (sender, events) = mpsc::unbounded_channel();
-        let recv_state = RecvState::new(sender, socket.max_receive_segments(), &inner);
+        let (socket_sender, socket_events) = mpsc::unbounded_channel();
+        // TODO: Handle receive segments if paths have not same attributes
+        let recv_state =
+            RecvState::new(sender, socket_sender, socket.max_receive_segments(), &inner);
         Self(Arc::new(EndpointInner {
             shared: Shared {
                 incoming: Notify::new(),
                 idle: Notify::new(),
             },
             state: Mutex::new(State {
-                socket,
-                prev_socket: None,
+                sockets: FxHashSet::from_iter([socket]),
                 inner,
                 ipv6,
                 events,
+                socket_events,
                 driver: None,
                 ref_count: 0,
                 driver_lost: false,
                 recv_state,
                 runtime,
                 stats: EndpointStats::default(),
+                socket_rotation_idx: 0,
             }),
         }))
     }
@@ -755,6 +1097,7 @@ struct RecvState {
 impl RecvState {
     fn new(
         sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        socket_sender: mpsc::UnboundedSender<SocketEvent>,
         max_receive_segments: usize,
         endpoint: &proto::Endpoint,
     ) -> Self {
@@ -768,6 +1111,7 @@ impl RecvState {
             connections: ConnectionSet {
                 senders: FxHashMap::default(),
                 sender,
+                socket_sender,
                 close: None,
             },
             incoming: VecDeque::new(),
@@ -783,8 +1127,7 @@ impl RecvState {
         socket: &dyn AsyncUdpSocket,
         runtime: &dyn Runtime,
         now: Instant,
-    ) -> Result<PollProgress, io::Error> {
-        let mut received_connection_packet = false;
+    ) -> Result<bool, io::Error> {
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
         let mut iovs: [IoSliceMut; BATCH_SIZE] = {
             let mut bufs = self
@@ -806,10 +1149,17 @@ impl RecvState {
                         while !data.is_empty() {
                             let buf = data.split_to(meta.stride.min(data.len()));
                             let mut response_buffer = Vec::new();
+                            let dst = match meta.dst {
+                                Some(x) => x,
+                                None => {
+                                    tracing::warn!("Received packet without destination address");
+                                    continue;
+                                }
+                            };
                             match endpoint.handle(
                                 now,
                                 meta.addr,
-                                meta.dst_ip,
+                                dst,
                                 meta.ecn.map(proto_ecn),
                                 buf,
                                 &mut response_buffer,
@@ -825,7 +1175,6 @@ impl RecvState {
                                 }
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
-                                    received_connection_packet = true;
                                     let _ = self
                                         .connections
                                         .senders
@@ -842,10 +1191,7 @@ impl RecvState {
                     }
                 }
                 Poll::Pending => {
-                    return Ok(PollProgress {
-                        received_connection_packet,
-                        keep_going: false,
-                    });
+                    return Ok(false);
                 }
                 // Ignore ECONNRESET as it's undefined in QUIC and may be injected by an
                 // attacker
@@ -857,10 +1203,7 @@ impl RecvState {
                 }
             }
             if !self.recv_limiter.allow_work(|| runtime.now()) {
-                return Ok(PollProgress {
-                    received_connection_packet,
-                    keep_going: true,
-                });
+                return Ok(true);
             }
         }
     }
@@ -875,12 +1218,4 @@ impl fmt::Debug for RecvState {
             .field("recv_limiter", &self.recv_limiter)
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Default)]
-struct PollProgress {
-    /// Whether a datagram was routed to an existing connection
-    received_connection_packet: bool,
-    /// Whether datagram handling was interrupted early by the work limiter for fairness
-    keep_going: bool,
 }

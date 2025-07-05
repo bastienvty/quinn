@@ -16,7 +16,10 @@ use std::{
 use crate::runtime::TokioRuntime;
 use crate::{Duration, Instant};
 use bytes::Bytes;
-use proto::{RandomConnectionIdGenerator, crypto::rustls::QuicClientConfig};
+use proto::{
+    PathId, RandomConnectionIdGenerator, crypto::rustls::QuicClientConfig,
+    scheduler::RoundRobinSchedulerConfig,
+};
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use rustls::{
     RootCertStore,
@@ -532,23 +535,8 @@ fn run_echo(args: EchoArgs) {
         let handle = runtime.spawn(async move {
             let incoming = server.accept().await.unwrap();
 
-            // Note for anyone modifying the platform support in this test:
-            // If `local_ip` gets available on additional platforms - which
-            // requires modifying this test - please update the list of supported
-            // platforms in the doc comment of `quinn_udp::RecvMeta::dst_ip`.
-            if cfg!(target_os = "linux")
-                || cfg!(target_os = "android")
-                || cfg!(target_os = "freebsd")
-                || cfg!(target_os = "openbsd")
-                || cfg!(target_os = "netbsd")
-                || cfg!(target_os = "macos")
-                || cfg!(target_os = "windows")
-            {
-                let local_ip = incoming.local_ip().expect("Local IP must be available");
-                assert!(local_ip.is_loopback());
-            } else {
-                assert_eq!(None, incoming.local_ip());
-            }
+            let local_ip = incoming.local_ip();
+            assert!(local_ip.is_loopback());
 
             let new_conn = incoming.await.unwrap();
             tokio::spawn(async move {
@@ -731,8 +719,13 @@ async fn rebind_recv() {
     };
     info!("connected");
     connected_recv.notified().await;
+
+    use proto::PathId;
     client
-        .rebind(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap())
+        .rebind(
+            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+            connection.path_local_address(PathId::INITIAL).ok(),
+        )
         .unwrap();
     info!("rebound");
     write_send.notify_one();
@@ -944,4 +937,76 @@ async fn stream_stopped_2() {
     // make sure the stopped future still resolves
     let res = stopped.await;
     assert_eq!(res, Ok(Ok(None)));
+}
+
+async fn multipath_peer() -> Endpoint {
+    let mut transport_config = TransportConfig::default();
+    transport_config
+        .max_additional_paths(1)
+        .packet_scheduler(Arc::new(RoundRobinSchedulerConfig));
+    endpoint_with_config(transport_config)
+}
+
+#[allow(dead_code)]
+async fn multipath_peer_with_keylog() -> Endpoint {
+    let mut transport_config = TransportConfig::default();
+    transport_config
+        .max_additional_paths(1)
+        .packet_scheduler(Arc::new(RoundRobinSchedulerConfig));
+    let transport_config = Arc::new(transport_config);
+
+    // Generate certificate for both server and client
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+    let cert_der = CertificateDer::from(cert.cert);
+
+    // Setup server config
+    let mut server_config =
+        crate::ServerConfig::with_single_cert(vec![cert_der.clone()], key).unwrap();
+    server_config.transport_config(transport_config.clone());
+
+    // Setup client crypto config with keylog support
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let mut client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_crypto.key_log = Arc::new(rustls::KeyLogFile::new());
+
+    // Create endpoint
+    let mut endpoint = Endpoint::new(
+        Default::default(),
+        Some(server_config),
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+
+    let mut client_config =
+        ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto).unwrap()));
+    client_config.transport_config(transport_config);
+    endpoint.set_default_client_config(client_config);
+
+    endpoint
+}
+
+#[tokio::test]
+async fn open_path() {
+    let _guard = subscribe();
+    let endpoint = multipath_peer().await;
+
+    let (conn, server_conn) = tokio::try_join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    )
+    .unwrap();
+
+    let local = conn.path_local_address(PathId::INITIAL).unwrap();
+    let remote = server_conn.path_remote_address(PathId::INITIAL).unwrap();
+    let new_path = conn.open_path(local, remote).unwrap().await.unwrap();
+    assert_eq!(new_path.id, PathId(1));
 }

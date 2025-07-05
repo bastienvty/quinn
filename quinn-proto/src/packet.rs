@@ -6,6 +6,7 @@ use thiserror::Error;
 use crate::{
     ConnectionId,
     coding::{self, BufExt, BufMutExt},
+    connection::PathId,
     crypto,
 };
 
@@ -71,22 +72,22 @@ impl PartialDecode {
     }
 
     pub(crate) fn is_initial(&self) -> bool {
-        self.space() == Some(SpaceId::Initial)
+        self.epoch() == Some(Epoch::Initial)
     }
 
-    pub(crate) fn space(&self) -> Option<SpaceId> {
+    pub(crate) fn epoch(&self) -> Option<Epoch> {
         use ProtectedHeader::*;
         match self.plain_header {
-            Initial { .. } => Some(SpaceId::Initial),
+            Initial { .. } => Some(Epoch::Initial),
             Long {
                 ty: LongType::Handshake,
                 ..
-            } => Some(SpaceId::Handshake),
+            } => Some(Epoch::Handshake),
             Long {
                 ty: LongType::ZeroRtt,
                 ..
-            } => Some(SpaceId::Data),
-            Short { .. } => Some(SpaceId::Data),
+            } => Some(Epoch::Data),
+            Short { .. } => Some(Epoch::Data),
             _ => None,
         }
     }
@@ -395,19 +396,19 @@ impl Header {
         })
     }
 
-    pub(crate) fn space(&self) -> SpaceId {
+    pub(crate) fn epoch(&self) -> Epoch {
         use Header::*;
         match *self {
-            Short { .. } => SpaceId::Data,
+            Short { .. } => Epoch::Data,
             Long {
                 ty: LongType::ZeroRtt,
                 ..
-            } => SpaceId::Data,
+            } => Epoch::Data,
             Long {
                 ty: LongType::Handshake,
                 ..
-            } => SpaceId::Handshake,
-            _ => SpaceId::Initial,
+            } => Epoch::Handshake,
+            _ => Epoch::Initial,
         }
     }
 
@@ -470,6 +471,7 @@ pub(crate) struct PartialEncode {
 impl PartialEncode {
     pub(crate) fn finish(
         self,
+        path_id: Option<PathId>,
         buf: &mut [u8],
         header_crypto: &dyn crypto::HeaderKey,
         crypto: Option<(u64, &dyn crypto::PacketKey)>,
@@ -489,7 +491,7 @@ impl PartialEncode {
         }
 
         if let Some((number, crypto)) = crypto {
-            crypto.encrypt(number, buf, header_len);
+            crypto.encrypt(path_id.map(|id| id.into()), number, buf, header_len);
         }
 
         debug_assert!(
@@ -880,9 +882,9 @@ const SHORT_RESERVED_BITS: u8 = 0x18;
 const LONG_RESERVED_BITS: u8 = 0x0c;
 const KEY_PHASE_BIT: u8 = 0x04;
 
-/// Packet number space identifiers
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub enum SpaceId {
+/// Epochs of QUIC packets
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Epoch {
     /// Unprotected packets, used to bootstrap the handshake
     Initial = 0,
     Handshake = 1,
@@ -890,7 +892,7 @@ pub enum SpaceId {
     Data = 2,
 }
 
-impl SpaceId {
+impl Epoch {
     pub fn iter() -> impl Iterator<Item = Self> {
         [Self::Initial, Self::Handshake, Self::Data].iter().cloned()
     }
@@ -963,6 +965,7 @@ mod tests {
         let header_len = buf.len();
         buf.resize(header_len + 16 + client.packet.local.tag_len(), 0);
         encode.finish(
+            None,
             &mut buf,
             &*client.header.local,
             Some((0, &*client.packet.local)),
@@ -998,7 +1001,7 @@ mod tests {
         server
             .packet
             .remote
-            .decrypt(0, &packet.header_data, &mut packet.payload)
+            .decrypt(None, 0, &packet.header_data, &mut packet.payload)
             .unwrap();
         assert_eq!(packet.payload[..], [0; 16]);
         match packet.header {

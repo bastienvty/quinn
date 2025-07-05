@@ -1,6 +1,8 @@
 //! Connection statistics
 
-use crate::{Dir, Duration, frame::Frame};
+use rustc_hash::FxHashMap;
+
+use crate::{Dir, Duration, connection::PathId, frame::Frame};
 
 /// Statistics about UDP datagrams transmitted or received on a connection
 ///
@@ -32,6 +34,7 @@ impl UdpStats {
 #[allow(missing_docs)]
 pub struct FrameStats {
     pub acks: u64,
+    pub path_acks: u64,
     pub ack_frequency: u64,
     pub crypto: u64,
     pub connection_close: u64,
@@ -44,17 +47,25 @@ pub struct FrameStats {
     pub max_streams_bidi: u64,
     pub max_streams_uni: u64,
     pub new_connection_id: u64,
+    pub path_new_connection_id: u64,
     pub new_token: u64,
     pub path_challenge: u64,
     pub path_response: u64,
     pub ping: u64,
     pub reset_stream: u64,
     pub retire_connection_id: u64,
+    pub path_retire_connection_id: u64,
     pub stream_data_blocked: u64,
     pub streams_blocked_bidi: u64,
     pub streams_blocked_uni: u64,
     pub stop_sending: u64,
     pub stream: u64,
+    pub path_abandon: u64,
+    pub path_status_available: u64,
+    pub path_status_backup: u64,
+    pub max_path_id: u64,
+    pub paths_blocked: u64,
+    pub path_cids_blocked: u64,
 }
 
 impl FrameStats {
@@ -62,7 +73,10 @@ impl FrameStats {
         match frame {
             Frame::Padding => {}
             Frame::Ping => self.ping += 1,
-            Frame::Ack(_) => self.acks += 1,
+            Frame::Ack(ack) => match ack.path_id {
+                Some(_) => self.path_acks += 1,
+                None => self.acks += 1,
+            },
             Frame::ResetStream(_) => self.reset_stream += 1,
             Frame::StopSending(_) => self.stop_sending += 1,
             Frame::Crypto(_) => self.crypto += 1,
@@ -87,14 +101,28 @@ impl FrameStats {
                     self.streams_blocked_uni += 1;
                 }
             }
-            Frame::NewConnectionId(_) => self.new_connection_id += 1,
-            Frame::RetireConnectionId { .. } => self.retire_connection_id += 1,
+            Frame::NewConnectionId(new_cid) => match new_cid.path_id {
+                Some(_) => self.path_new_connection_id += 1,
+                None => self.new_connection_id += 1,
+            },
+            Frame::RetireConnectionId(ret_cid) => match ret_cid.path_id {
+                Some(_) => self.path_retire_connection_id += 1,
+                None => self.retire_connection_id += 1,
+            },
             Frame::PathChallenge(_) => self.path_challenge += 1,
             Frame::PathResponse(_) => self.path_response += 1,
             Frame::Close(_) => self.connection_close += 1,
             Frame::AckFrequency(_) => self.ack_frequency += 1,
             Frame::ImmediateAck => self.immediate_ack += 1,
             Frame::HandshakeDone => self.handshake_done = self.handshake_done.saturating_add(1),
+            Frame::PathAbandon(_) => self.path_abandon += 1,
+            Frame::PathStatus(status) => match status {
+                crate::frame::PathStatus::Available(_) => self.path_status_available += 1,
+                crate::frame::PathStatus::Backup(_) => self.path_status_backup += 1,
+            },
+            Frame::MaxPathId { .. } => self.max_path_id += 1,
+            Frame::PathsBlocked { .. } => self.paths_blocked += 1,
+            Frame::PathCidsBlocked { .. } => self.path_cids_blocked += 1,
         }
     }
 }
@@ -103,6 +131,7 @@ impl std::fmt::Debug for FrameStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FrameStats")
             .field("ACK", &self.acks)
+            .field("PATH_ACK", &self.path_acks)
             .field("ACK_FREQUENCY", &self.ack_frequency)
             .field("CONNECTION_CLOSE", &self.connection_close)
             .field("CRYPTO", &self.crypto)
@@ -115,23 +144,31 @@ impl std::fmt::Debug for FrameStats {
             .field("MAX_STREAMS_BIDI", &self.max_streams_bidi)
             .field("MAX_STREAMS_UNI", &self.max_streams_uni)
             .field("NEW_CONNECTION_ID", &self.new_connection_id)
+            .field("PATH_NEW_CONNECTION_ID", &self.path_new_connection_id)
             .field("NEW_TOKEN", &self.new_token)
             .field("PATH_CHALLENGE", &self.path_challenge)
             .field("PATH_RESPONSE", &self.path_response)
             .field("PING", &self.ping)
             .field("RESET_STREAM", &self.reset_stream)
             .field("RETIRE_CONNECTION_ID", &self.retire_connection_id)
+            .field("PATH_RETIRE_CONNECTION_ID", &self.path_retire_connection_id)
             .field("STREAM_DATA_BLOCKED", &self.stream_data_blocked)
             .field("STREAMS_BLOCKED_BIDI", &self.streams_blocked_bidi)
             .field("STREAMS_BLOCKED_UNI", &self.streams_blocked_uni)
             .field("STOP_SENDING", &self.stop_sending)
             .field("STREAM", &self.stream)
+            .field("PATH_ABANDON", &self.path_abandon)
+            .field("PATH_STATUS_AVAILABLE", &self.path_status_available)
+            .field("PATH_STATUS_BACKUP", &self.path_status_backup)
+            .field("MAX_PATH_ID", &self.max_path_id)
+            .field("PATHS_BLOCKED", &self.paths_blocked)
+            .field("PATH_CIDS_BLOCKED", &self.path_cids_blocked)
             .finish()
     }
 }
 
 /// Statistics related to a transmission path
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PathStats {
     /// Current best estimate of this connection's latency (round-trip-time)
@@ -146,6 +183,12 @@ pub struct PathStats {
     pub lost_bytes: u64,
     /// The amount of packets sent on this path
     pub sent_packets: u64,
+    /// The amount of bytes sent on this path
+    pub sent_bytes: u64,
+    /// The amount of packets received on this path
+    pub received_packets: u64,
+    /// The amount of bytes received on this path
+    pub received_bytes: u64,
     /// The amount of PLPMTUD probe packets sent on this path (also counted by `sent_packets`)
     pub sent_plpmtud_probes: u64,
     /// The amount of PLPMTUD probe packets lost on this path (ignored by `lost_packets` and
@@ -162,7 +205,7 @@ pub struct PathStats {
 }
 
 /// Connection statistics
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct ConnectionStats {
     /// Statistics about UDP datagrams transmitted on a connection
@@ -174,7 +217,7 @@ pub struct ConnectionStats {
     /// Statistics about frames received on a connection
     pub frame_rx: FrameStats,
     /// Statistics related to the current transmission path
-    pub path: PathStats,
+    pub paths: FxHashMap<PathId, PathStats>,
     /// Statistics about currently queued datagrams
     pub queued_datagrams: usize,
     /// Statistics about currently queued datagrams bytes

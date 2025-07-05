@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use proto::crypto::rustls::QuicClientConfig;
+use proto::{TransportConfig, crypto::rustls::QuicClientConfig, scheduler::MinRTTSchedulerConfig};
 use rustls::pki_types::CertificateDer;
 use tracing::{error, info};
 use url::Url;
@@ -43,8 +43,8 @@ struct Opt {
     rebind: bool,
 
     /// Address to bind on
-    #[clap(long = "bind", default_value = "[::]:0")]
-    bind: SocketAddr,
+    #[clap(long = "bind", default_value = "[::]:0", action = clap::ArgAction::Append)]
+    bind: Vec<SocketAddr>,
 }
 
 fn main() {
@@ -74,6 +74,10 @@ async fn run(options: Opt) -> Result<()> {
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow!("couldn't resolve to an address"))?;
+    let second_remote = (url_host, 4434)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow!("couldn't resolve to an address"))?;
 
     let mut roots = rustls::RootCertStore::empty();
     if let Some(ca_path) = options.ca {
@@ -96,15 +100,22 @@ async fn run(options: Opt) -> Result<()> {
         .with_root_certificates(roots)
         .with_no_client_auth();
 
+    let mut transport_config = TransportConfig::default();
+    transport_config
+        .max_additional_paths(1)
+        .packet_scheduler(Arc::new(MinRTTSchedulerConfig));
+
     client_crypto.alpn_protocols = common::ALPN_QUIC_HTTP.iter().map(|&x| x.into()).collect();
     if options.keylog {
         client_crypto.key_log = Arc::new(rustls::KeyLogFile::new());
     }
 
-    let client_config =
+    let mut client_config =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
-    let mut endpoint = quinn::Endpoint::client(options.bind)?;
-    endpoint.set_default_client_config(client_config);
+    let (first_bind, additional_paths) = options.bind.split_first().unwrap();
+    let mut endpoint = quinn::Endpoint::client(first_bind.clone())?;
+    client_config.transport_config(Arc::new(transport_config));
+    endpoint.set_default_client_config(client_config.clone());
 
     let request = format!("GET {}\r\n", url.path());
     let start = Instant::now();
@@ -113,19 +124,48 @@ async fn run(options: Opt) -> Result<()> {
 
     eprintln!("connecting to {host} at {remote}");
     let conn = endpoint
-        .connect(remote, host)?
+        .connect_from(*first_bind, remote, host)?
         .await
         .map_err(|e| anyhow!("failed to connect: {}", e))?;
     eprintln!("connected at {:?}", start.elapsed());
+    let path_events_task = {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                match conn.read_path_event().await {
+                    Ok(event) => eprintln!("path event: {:?}", event),
+                    Err(quinn::ConnectionError::LocallyClosed)
+                    | Err(quinn::ConnectionError::ApplicationClosed { .. }) => break,
+                    Err(error) => {
+                        eprintln!("path events stream ended: {error}");
+                        break;
+                    }
+                }
+            }
+        })
+    };
+    // wait 10 milliseconds for the CIDs to be exchanged
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut paths: Vec<quinn::Path> = Vec::new();
+    for path in additional_paths {
+        paths.push(conn.open_path(*path, second_remote)?.await?);
+    }
     let (mut send, mut recv) = conn
         .open_bi()
         .await
         .map_err(|e| anyhow!("failed to open stream: {}", e))?;
     if rebind {
-        let socket = std::net::UdpSocket::bind("[::]:0").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         eprintln!("rebinding to {addr}");
-        endpoint.rebind(socket).expect("rebind failed");
+        let initial_path_id = conn.initial_path().map(|p| p.id());
+        endpoint
+            .rebind(
+                socket,
+                conn.path_local_address(initial_path_id.unwrap()).ok(),
+            )
+            .expect("rebind failed");
     }
 
     send.write_all(request.as_bytes())
@@ -146,10 +186,18 @@ async fn run(options: Opt) -> Result<()> {
     );
     io::stdout().write_all(&resp).unwrap();
     io::stdout().flush().unwrap();
+    if !paths.is_empty() {
+        if let Some(initial_path) = conn.initial_path() {
+            initial_path.close().await?;
+        }
+    }
+    // wait for the path to be fully closed
+    tokio::time::sleep(Duration::from_secs(1)).await;
     conn.close(0u32.into(), b"done");
 
     // Give the server a fair chance to receive the close packet
     endpoint.wait_idle().await;
+    let _ = path_events_task.await;
 
     Ok(())
 }

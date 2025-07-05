@@ -5,14 +5,15 @@ use tracing::{debug, trace, trace_span};
 use super::{Connection, SentFrames, spaces::SentPacket};
 use crate::{
     ConnectionId, Instant, TransportError, TransportErrorCode,
-    connection::ConnectionSide,
+    connection::{ConnectionSide, PathId},
     frame::{self, Close},
-    packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+    packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
 };
 
 pub(super) struct PacketBuilder {
     pub(super) datagram_start: usize,
-    pub(super) space: SpaceId,
+    pub(super) epoch: Epoch,
+    pub(super) path_id: PathId,
     pub(super) partial_encode: PartialEncode,
     pub(super) ack_eliciting: bool,
     pub(super) exact_number: u64,
@@ -34,7 +35,8 @@ impl PacketBuilder {
     /// violated.
     pub(super) fn new(
         now: Instant,
-        space_id: SpaceId,
+        epoch: Epoch,
+        path_id: PathId,
         dst_cid: ConnectionId,
         buffer: &mut Vec<u8>,
         buffer_capacity: usize,
@@ -44,14 +46,18 @@ impl PacketBuilder {
     ) -> Option<Self> {
         let version = conn.version;
         // Initiate key update if we're approaching the confidentiality limit
-        let sent_with_keys = conn.spaces[space_id].sent_with_keys;
-        if space_id == SpaceId::Data {
+        // Do one time `ensure_pns` to make sure the PNS exists and so that all the next
+        // `pns` and `pns_mut` calls are automatically valid.
+        let sent_with_keys = conn.spaces[epoch]
+            .ensure_pns(epoch, path_id, &mut conn.rng)
+            .sent_with_keys;
+        if epoch == Epoch::Data {
             if sent_with_keys >= conn.key_phase_size {
                 debug!("routine key update due to phase exhaustion");
                 conn.force_key_update();
             }
         } else {
-            let confidentiality_limit = conn.spaces[space_id]
+            let confidentiality_limit = conn.spaces[epoch]
                 .crypto
                 .as_ref()
                 .map_or_else(
@@ -78,17 +84,24 @@ impl PacketBuilder {
             }
         }
 
-        let space = &mut conn.spaces[space_id];
-        let exact_number = match space_id {
-            SpaceId::Data => conn.packet_number_filter.allocate(&mut conn.rng, space),
-            _ => space.get_tx_number(),
+        let space = &mut conn.spaces[epoch];
+        let exact_number = match epoch {
+            Epoch::Data => space.pns_mut(path_id).unwrap().allocate(&mut conn.rng),
+            _ => space.pns_mut(path_id).unwrap().get_tx_number(),
         };
 
-        let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
+        let span = trace_span!("send", space = ?epoch, %path_id, pn = exact_number).entered();
 
-        let number = PacketNumber::new(exact_number, space.largest_acked_packet.unwrap_or(0));
-        let header = match space_id {
-            SpaceId::Data if space.crypto.is_some() => Header::Short {
+        let number = PacketNumber::new(
+            exact_number,
+            space
+                .pns(path_id)
+                .unwrap()
+                .largest_acked_packet
+                .unwrap_or(0),
+        );
+        let header = match epoch {
+            Epoch::Data if space.crypto.is_some() => Header::Short {
                 dst_cid,
                 number,
                 spin: if conn.spin_enabled {
@@ -98,21 +111,21 @@ impl PacketBuilder {
                 },
                 key_phase: conn.key_phase,
             },
-            SpaceId::Data => Header::Long {
+            Epoch::Data => Header::Long {
                 ty: LongType::ZeroRtt,
                 src_cid: conn.handshake_cid,
                 dst_cid,
                 number,
                 version,
             },
-            SpaceId::Handshake => Header::Long {
+            Epoch::Handshake => Header::Long {
                 ty: LongType::Handshake,
                 src_cid: conn.handshake_cid,
                 dst_cid,
                 number,
                 version,
             },
-            SpaceId::Initial => Header::Initial(InitialHeader {
+            Epoch::Initial => Header::Initial(InitialHeader {
                 src_cid: conn.handshake_cid,
                 dst_cid,
                 token: match &conn.side {
@@ -133,7 +146,7 @@ impl PacketBuilder {
                 crypto.header.local.sample_size(),
                 crypto.packet.local.tag_len(),
             )
-        } else if space_id == SpaceId::Data {
+        } else if epoch == Epoch::Data {
             let zero_rtt = conn.zero_rtt_crypto.as_ref().unwrap();
             (zero_rtt.header.sample_size(), zero_rtt.packet.tag_len())
         } else {
@@ -157,7 +170,8 @@ impl PacketBuilder {
 
         Some(Self {
             datagram_start,
-            space: space_id,
+            epoch,
+            path_id,
             partial_encode,
             exact_number,
             short_header: header.is_short(),
@@ -185,30 +199,34 @@ impl PacketBuilder {
         self,
         now: Instant,
         conn: &mut Connection,
-        sent: Option<SentFrames>,
+        sent: SentFrames,
         buffer: &mut Vec<u8>,
     ) {
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
-        let space_id = self.space;
+        let epoch = self.epoch;
+        let path_id = self.path_id;
         let (size, padded) = self.finish(conn, now, buffer);
-        let sent = match sent {
-            Some(sent) => sent,
-            None => return,
-        };
 
         let size = match padded || ack_eliciting {
             true => size as u16,
             false => 0,
         };
 
+        let in_flight = conn
+            .paths
+            .get(&path_id)
+            .expect("path_id must be valid to be processed in finish_and_track")
+            .data
+            .in_flight
+            .bytes;
         let rate_sampler_state =
-            conn.path
+            conn.path_data_mut(path_id)
                 .rate_sampler
-                .new_packet_state(now, conn.path.in_flight.bytes, size as u64);
+                .new_packet_state(now, in_flight, size as u64);
 
         let packet = SentPacket {
-            path_generation: conn.path.generation(),
+            path_generation: conn.path_data(path_id).generation(),
             largest_acked: sent.largest_acked,
             time_sent: now,
             size,
@@ -218,23 +236,32 @@ impl PacketBuilder {
             rate_sampler_state,
         };
 
-        conn.path
-            .sent(exact_number, packet, &mut conn.spaces[space_id]);
-        conn.stats.path.sent_packets += 1;
+        conn.paths
+            .get_mut(&path_id)
+            .expect("path_id must be valid to be processed in finish_and_track")
+            .data
+            .sent(exact_number, packet, &mut conn.spaces[epoch], path_id);
+        conn.stats.paths.entry(path_id).or_default().sent_packets += 1;
+        conn.stats.paths.entry(path_id).or_default().sent_bytes += size as u64;
         conn.reset_keep_alive(now);
 
         if size != 0 {
             if ack_eliciting {
-                conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
+                conn.spaces[epoch]
+                    .pns_mut(path_id)
+                    .unwrap()
+                    .time_of_last_ack_eliciting_packet = Some(now);
                 if conn.permit_idle_reset {
-                    conn.reset_idle_timeout(now, space_id);
+                    conn.reset_idle_timeout(now, epoch);
                 }
                 conn.permit_idle_reset = false;
             }
-            conn.set_loss_detection_timer(now);
-            conn.path
+            conn.set_loss_detection_timer(now, path_id);
+            let path_data = conn.path_data_mut(path_id);
+            let rate_sampler = &path_data.rate_sampler;
+            path_data
                 .congestion
-                .on_transmit(size, &conn.path.rate_sampler, exact_number);
+                .on_transmit(size, rate_sampler, exact_number);
         }
     }
 
@@ -251,14 +278,14 @@ impl PacketBuilder {
             buffer.resize(self.min_size, 0);
         }
 
-        let space = &conn.spaces[self.space];
+        let space = &conn.spaces[self.epoch];
         let (header_crypto, packet_crypto) = if let Some(ref crypto) = space.crypto {
             (&*crypto.header.local, &*crypto.packet.local)
-        } else if self.space == SpaceId::Data {
+        } else if self.epoch == Epoch::Data {
             let zero_rtt = conn.zero_rtt_crypto.as_ref().unwrap();
             (&*zero_rtt.header, &*zero_rtt.packet)
         } else {
-            unreachable!("tried to send {:?} packet without keys", self.space);
+            unreachable!("tried to send {:?} packet without keys", self.epoch);
         };
 
         debug_assert_eq!(
@@ -271,6 +298,7 @@ impl PacketBuilder {
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut buffer[encode_start..];
         self.partial_encode.finish(
+            conn.multipath_enabled().then_some(self.path_id),
             packet_buf,
             header_crypto,
             Some((self.exact_number, packet_crypto)),
@@ -280,8 +308,8 @@ impl PacketBuilder {
         conn.config.qlog_sink.emit_packet_sent(
             self.exact_number,
             len,
-            self.space,
-            self.space == SpaceId::Data && conn.spaces[SpaceId::Data].crypto.is_none(),
+            self.epoch,
+            self.epoch == Epoch::Data && conn.spaces[Epoch::Data].crypto.is_none(),
             now,
             conn.orig_rem_cid,
         );

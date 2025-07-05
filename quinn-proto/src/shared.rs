@@ -2,7 +2,10 @@ use std::{fmt, net::SocketAddr};
 
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode};
+use crate::{
+    Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, connection::PathId, endpoint::FourTuple,
+    packet::PartialDecode,
+};
 
 /// Events sent from an Endpoint to a Connection
 #[derive(Debug)]
@@ -20,7 +23,8 @@ pub(crate) enum ConnectionEventInner {
 #[derive(Debug)]
 pub(crate) struct DatagramConnectionEvent {
     pub(crate) now: Instant,
-    pub(crate) remote: SocketAddr,
+    pub(crate) path_id: PathId,
+    pub(crate) addresses: FourTuple,
     pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) first_decode: PartialDecode,
     pub(crate) remaining: Option<BytesMut>,
@@ -52,12 +56,14 @@ pub(crate) enum EndpointEventInner {
     /// The connection has been drained
     Drained,
     /// The reset token and/or address eligible for generating resets has been updated
-    ResetToken(SocketAddr, ResetToken),
+    ResetToken(PathId, SocketAddr, ResetToken),
     /// The connection needs connection identifiers
-    NeedIdentifiers(Instant, u64),
+    NeedIdentifiers(Instant, PathId, u64),
     /// Stop routing connection ID for this sequence number to the connection
     /// When `bool == true`, a new connection ID will be issued to peer
-    RetireConnectionId(Instant, u64, bool),
+    RetireConnectionId(Instant, PathId, u64, bool),
+    /// A path has been closed
+    ClosePath(PathId),
 }
 
 /// Protocol-level identifier for a connection.
@@ -174,6 +180,7 @@ impl EcnCodepoint {
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct IssuedCid {
+    pub(crate) path_id: PathId,
     pub(crate) sequence: u64,
     pub(crate) id: ConnectionId,
     pub(crate) reset_token: ResetToken,
