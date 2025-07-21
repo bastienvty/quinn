@@ -308,6 +308,11 @@ impl RttEstimator {
         self.smoothed.unwrap_or(self.latest)
     }
 
+    /// The lastest raw RTT.
+    pub fn latest(&self) -> Duration {
+        self.latest
+    }
+
     /// Conservative estimate of RTT
     ///
     /// Takes the maximum of smoothed and latest RTT, as recommended
