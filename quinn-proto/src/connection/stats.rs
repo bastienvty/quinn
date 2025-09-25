@@ -171,4 +171,8 @@ pub struct ConnectionStats {
     pub frame_rx: FrameStats,
     /// Statistics related to the current transmission path
     pub path: PathStats,
+    /// Statistics about currently queued datagrams
+    pub queued_datagrams: usize,
+    /// Statistics about currently queued datagrams bytes
+    pub queued_datagrams_bytes: usize,
 }
