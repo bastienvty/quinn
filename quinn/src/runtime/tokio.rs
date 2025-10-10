@@ -6,11 +6,10 @@ use std::{
     task::{Context, Poll, ready},
     time::Instant,
 };
+use tokio::io::Interest;
 
-use tokio::{
-    io::Interest,
-    time::{Sleep, sleep_until},
-};
+#[cfg(not(target_os = "linux"))]
+use ::tokio::time::{Sleep, sleep_until};
 
 use super::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPollHelper};
 
@@ -19,6 +18,12 @@ use super::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPollHelper};
 pub struct TokioRuntime;
 
 impl Runtime for TokioRuntime {
+    #[cfg(target_os = "linux")]
+    fn new_timer(&self, t: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        Box::pin(linux_timer::LinuxTimer::new(t))
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn new_timer(&self, t: Instant) -> Pin<Box<dyn AsyncTimer>> {
         Box::pin(sleep_until(t.into()))
     }
@@ -39,10 +44,55 @@ impl Runtime for TokioRuntime {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_timer {
+    use super::*;
+    use std::fmt::{Debug, Formatter};
+
+    use pin_project_lite::pin_project;
+    use tokio_timerfd::Delay;
+
+    pin_project! {
+        pub(super) struct LinuxTimer {
+            #[pin]
+            inner: Delay
+        }
+    }
+
+    impl LinuxTimer {
+        pub(super) fn new(delay: Instant) -> Self {
+            Self {
+                inner: Delay::new(delay).unwrap(),
+            }
+        }
+    }
+
+    impl Debug for LinuxTimer {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "LinuxTimer")
+        }
+    }
+
+    impl AsyncTimer for LinuxTimer {
+        fn reset(self: Pin<&mut Self>, t: Instant) {
+            let mut this = self.project();
+            this.inner.as_mut().reset(t);
+        }
+        fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+            match self.project().inner.poll(cx) {
+                Poll::Ready(_) => Poll::Ready(()),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl AsyncTimer for Sleep {
     fn reset(self: Pin<&mut Self>, t: Instant) {
         Self::reset(self, t.into())
     }
+
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
         Future::poll(self, cx)
     }
