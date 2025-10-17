@@ -4,6 +4,7 @@ use crate::Instant;
 use crate::connection::RttEstimator;
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod bbr;
 mod cubic;
@@ -82,6 +83,30 @@ pub trait Controller: Send + Sync {
 
     /// Returns Self for use in down-casting to extract implementation details
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
+
+    /// Returns true if the controller is handling pacing too
+    fn handle_pacing(&self) -> bool {
+        false
+    }
+
+    /// Return how long we need to wait before sending `bytes_to_send`
+    ///
+    /// If we can send a packet right away, this returns `None`. Otherwise, returns `Some(d)`,
+    /// where `d` is the time before this function should be called again.
+    #[allow(unused_variables)]
+    fn pacing_delay(
+        &mut self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        now: Instant,
+    ) -> Option<Instant> {
+        None
+    }
+
+    /// Record that a packet has been transmitted.
+    #[allow(unused_variables)]
+    fn pacing_on_transmit(&mut self, packet_length: u16) {}
 }
 
 /// Common congestion controller metrics
