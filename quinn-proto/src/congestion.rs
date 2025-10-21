@@ -107,6 +107,12 @@ pub trait Controller: Send + Sync {
     /// Record that a packet has been transmitted.
     #[allow(unused_variables)]
     fn pacing_on_transmit(&mut self, packet_length: u16) {}
+
+    /// Called after on_end_acks when an ACK frame is received if:
+    ///     - the ACK latest packet number is > last latest packet number
+    ///     - the ACKed frames contain at least one ACK eliciting frame
+    #[allow(unused_variables)]
+    fn on_end_acks_delays(&mut self, now: Instant, rtt: Duration, delay: Duration) {}
 }
 
 /// Common congestion controller metrics

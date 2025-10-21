@@ -1525,6 +1525,8 @@ impl Connection {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
             }
+
+            self.path.congestion.on_end_acks_delays(now, rtt, ack_delay);
         }
 
         // Must be called before crypto/pto_count are clobbered
