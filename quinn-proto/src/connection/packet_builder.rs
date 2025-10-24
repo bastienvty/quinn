@@ -202,6 +202,11 @@ impl PacketBuilder {
             false => 0,
         };
 
+        let rate_sampler_state =
+            conn.path
+                .rate_sampler
+                .new_packet_state(now, conn.path.in_flight.bytes, size as u64);
+
         let packet = SentPacket {
             path_generation: conn.path.generation(),
             largest_acked: sent.largest_acked,
@@ -210,6 +215,7 @@ impl PacketBuilder {
             ack_eliciting,
             retransmits: sent.retransmits,
             stream_frames: sent.stream_frames,
+            rate_sampler_state,
         };
 
         conn.path
@@ -225,7 +231,9 @@ impl PacketBuilder {
                 conn.permit_idle_reset = false;
             }
             conn.set_loss_detection_timer(now);
-            conn.path.congestion.on_transmit(size);
+            conn.path
+                .congestion
+                .on_transmit(size, &conn.path.rate_sampler);
         }
     }
 

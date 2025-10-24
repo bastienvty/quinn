@@ -1,0 +1,175 @@
+//! Implementation of the delivery rate samples from the BBR spec
+//! https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-04.html#name-delivery-rate-samples
+
+use crate::RttEstimator;
+use crate::connection::spaces::SentPacket;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub(super) struct PacketState {
+    /// The total number of bytes considered as delivered when the packet was sent.
+    delivered: u64,
+
+    /// The time when the delivered value was last updated when the packet was sent.
+    delivered_time: Instant,
+
+    /// If packets are in flight, then this holds the send time of the last packet that was most
+    /// recently marked as delivered. Else, if the connection was recently idle, then this holds
+    /// the sent time of most recently sent packet
+    first_sent_time: Instant,
+
+    /// true if the connection was app-limited when the packet was sent
+    is_app_limited: bool,
+    // /// The number of bytes in flight when this packet was sent (including this one).
+    // tx_in_flight: u64,
+
+    // RFC uses a field send_time which is redundant with spaces::SentPacket::time_sent
+}
+
+#[derive(Debug, Clone)]
+struct ConnectionState {
+    /// The total number of bytes considered as delivered
+    delivered: u64,
+
+    /// The time when the delivered value was last updated
+    delivered_time: Instant,
+
+    /// If packets are in flight, then this holds the send time of the packet that was
+    /// most recently marked as delivered. Else, if the connection was recently idle,
+    /// then this holds the send time of most recently sent packet.
+    first_sent_time: Instant,
+
+    /// The index of the last transmitted packet marked as application-limited, none otherwise.
+    app_limited: Option<u64>,
+}
+
+/// Delivery rate sampler
+#[derive(Debug, Clone)]
+pub struct RateSampler {
+    state: ConnectionState,
+
+    delivery_rate: u64,
+    last_packet_number: Option<u64>,
+    prior_delivered: u64,
+    prior_time: Instant,
+    is_app_limited: bool,
+    send_elapsed: Duration,
+    ack_elapsed: Duration,
+}
+
+impl RateSampler {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            state: ConnectionState {
+                delivered: 0,
+                delivered_time: now,
+                first_sent_time: now,
+                app_limited: None,
+            },
+            delivery_rate: 0,
+            last_packet_number: None,
+            prior_delivered: 0,
+            prior_time: now,
+            is_app_limited: false,
+            send_elapsed: Default::default(),
+            ack_elapsed: Default::default(),
+        }
+    }
+
+    pub(super) fn new_packet_state(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        _size: u64,
+    ) -> PacketState {
+        if in_flight == 0 {
+            self.state.first_sent_time = now;
+            self.state.delivered_time = now;
+        }
+
+        PacketState {
+            delivered: self.state.delivered,
+            delivered_time: self.state.delivered_time,
+            first_sent_time: self.state.first_sent_time,
+            is_app_limited: self.state.app_limited.is_some(),
+            // tx_in_flight: in_flight + size,
+        }
+    }
+
+    /// Set the bytes sent from last_packet_number as app limited
+    pub fn on_app_limited(&mut self, last_packet_number: u64) {
+        self.state.app_limited = Some(last_packet_number);
+    }
+
+    pub(super) fn update(&mut self, now: Instant, packet_number: u64, acked_packet: &SentPacket) {
+        self.state.delivered += acked_packet.size as u64;
+        self.state.delivered_time = now;
+        let packet_state = &acked_packet.rate_sampler_state;
+
+        if self
+            .last_packet_number
+            .map(|x| packet_number > x)
+            .unwrap_or(true)
+        {
+            self.last_packet_number = Some(packet_number);
+            self.prior_delivered = packet_state.delivered;
+            self.prior_time = packet_state.delivered_time;
+            self.is_app_limited = packet_state.is_app_limited;
+            self.send_elapsed = acked_packet
+                .time_sent
+                .duration_since(packet_state.first_sent_time);
+            self.ack_elapsed = self
+                .state
+                .delivered_time
+                .duration_since(packet_state.delivered_time);
+            self.state.first_sent_time = acked_packet.time_sent;
+        }
+    }
+
+    pub(super) fn generate(&mut self, rtt: &RttEstimator) {
+        match (self.state.app_limited, self.last_packet_number) {
+            (Some(last_app_limited_pkt), Some(pkt_number)) => {
+                if pkt_number > last_app_limited_pkt {
+                    self.is_app_limited = false;
+                }
+            }
+            (_, None) => {
+                // No dara available yet
+                return;
+            }
+            _ => {}
+        }
+
+        let interval = self.send_elapsed.max(self.ack_elapsed);
+        let delivered = self.state.delivered - self.prior_delivered;
+
+        // Not enough data to calculate delivery rate
+        if interval < rtt.min() {
+            return;
+        }
+
+        if interval != Duration::ZERO {
+            self.delivery_rate = (delivered as f64 / interval.as_secs_f64()) as u64;
+        }
+    }
+
+    /// The latest value of the estimated delivery rate
+    pub fn delivery_rate(&self) -> u64 {
+        self.delivery_rate
+    }
+
+    /// Check if the current delivery rate returned is impacted by application limitation
+    pub fn is_app_limited(&self) -> bool {
+        self.is_app_limited
+    }
+
+    /// Get the delivered value of the last packet acked
+    pub fn prior_delivered(&self) -> u64 {
+        self.prior_delivered
+    }
+
+    /// Get the total number of bytes delivered so far
+    pub fn delivered(&self) -> u64 {
+        self.state.delivered
+    }
+}

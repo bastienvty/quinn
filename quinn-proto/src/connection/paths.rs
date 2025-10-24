@@ -3,11 +3,14 @@ use std::{cmp, net::SocketAddr};
 use tracing::trace;
 
 use super::{
+    delivery_rate,
     mtud::MtuDiscovery,
     pacing::Pacer,
     spaces::{PacketSpace, SentPacket},
 };
-use crate::{Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion, packet::SpaceId};
+use crate::{
+    Duration, Instant, RateSampler, TIMER_GRANULARITY, TransportConfig, congestion, packet::SpaceId,
+};
 
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
@@ -62,11 +65,11 @@ impl CongestionType {
             }
         }
     }
-    pub(super) fn on_transmit(&mut self, packet_length: u16) {
+    pub(super) fn on_transmit(&mut self, packet_length: u16, rate_sampler: &RateSampler) {
         match self {
             Self::Basic { pacer, .. } => pacer.on_transmit(packet_length),
 
-            Self::Pacing(cca) => cca.pacing_on_transmit(packet_length),
+            Self::Pacing(cca) => cca.pacing_on_transmit(packet_length, rate_sampler),
         }
     }
 
@@ -137,6 +140,9 @@ pub(super) struct PathData {
 
     /// Tag uniquely identifying a path in a connection
     generation: u64,
+
+    /// Rate sampler for the path to help cca
+    pub(crate) rate_sampler: delivery_rate::RateSampler,
 }
 
 impl PathData {
@@ -179,6 +185,7 @@ impl PathData {
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
             generation,
+            rate_sampler: delivery_rate::RateSampler::new(now),
         }
     }
 
@@ -208,6 +215,7 @@ impl PathData {
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
+            rate_sampler: prev.rate_sampler.clone(),
         }
     }
 

@@ -1,7 +1,7 @@
 //! Logic for controlling the rate at which data is sent
 
-use crate::Instant;
 use crate::connection::RttEstimator;
+use crate::{Instant, RateSampler};
 use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,13 +106,23 @@ pub trait Controller: Send + Sync {
 
     /// Record that a packet has been transmitted.
     #[allow(unused_variables)]
-    fn pacing_on_transmit(&mut self, packet_length: u16) {}
+    fn pacing_on_transmit(&mut self, packet_length: u16, rate_sampler: &RateSampler) {}
 
     /// Called after on_end_acks when an ACK frame is received if:
     ///     - the ACK latest packet number is > last latest packet number
     ///     - the ACKed frames contain at least one ACK eliciting frame
     #[allow(unused_variables)]
-    fn on_end_acks_delays(&mut self, now: Instant, rtt: Duration, delay: Duration) {}
+    fn on_end_acks_delays(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+        delay: Duration,
+        app_limited: bool,
+        in_flight: u64,
+        largest_packet_num_acked: Option<u64>,
+        rate_sampler: &RateSampler,
+    ) {
+    }
 }
 
 /// Common congestion controller metrics

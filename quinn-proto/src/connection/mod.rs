@@ -91,6 +91,9 @@ mod timer;
 use crate::congestion::Controller;
 use timer::{Timer, TimerTable};
 
+mod delivery_rate;
+pub use delivery_rate::RateSampler;
+
 /// Protocol state and logic for a single QUIC connection
 ///
 /// Objects of this type receive [`ConnectionEvent`]s and emit [`EndpointEvent`]s and application
@@ -937,6 +940,11 @@ impl Connection {
         }
 
         self.app_limited = buf.is_empty() && !congestion_blocked;
+        if self.app_limited {
+            if let Some(number) = self.spaces[SpaceId::Data].largest_acked_packet {
+                self.path.rate_sampler.on_app_limited(number);
+            }
+        }
 
         // Send MTU probe if necessary
         if buf.is_empty() && self.state.is_established() {
@@ -1475,6 +1483,15 @@ impl Connection {
             return Ok(());
         }
 
+        let ack_delay = if space != SpaceId::Data {
+            Duration::from_micros(0)
+        } else {
+            cmp::min(
+                self.ack_frequency.peer_max_ack_delay,
+                Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
+            )
+        };
+
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
@@ -1499,9 +1516,20 @@ impl Connection {
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
+                // let rtt = now.duration_since(info.time_sent);
+                // let rate_instant = if rtt - ack_delay >= self.path.rtt.min() {
+                //     now - ack_delay
+                // } else {
+                //     now
+                // };
+
+                self.path.rate_sampler.update(now, packet, &info);
+
                 self.on_packet_acked(now, info);
             }
         }
+
+        self.path.rate_sampler.generate(&self.path.rtt);
 
         self.path.congestion.on_end_acks(
             now,
@@ -1510,23 +1538,33 @@ impl Connection {
             self.spaces[space].largest_acked_packet,
         );
 
-        if new_largest && ack_eliciting_acked {
-            let ack_delay = if space != SpaceId::Data {
-                Duration::from_micros(0)
-            } else {
-                cmp::min(
-                    self.ack_frequency.peer_max_ack_delay,
-                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
-                )
-            };
+        if new_largest {
+            // let ack_delay = if space != SpaceId::Data {
+            //     Duration::from_micros(0)
+            // } else {
+            //     cmp::min(
+            //         self.ack_frequency.peer_max_ack_delay,
+            //         Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
+            //     )
+            // };
             let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
-            if self.path.first_packet_after_rtt_sample.is_none() {
-                self.path.first_packet_after_rtt_sample =
-                    Some((space, self.spaces[space].next_packet_number));
+            if ack_eliciting_acked {
+                self.path.rtt.update(ack_delay, rtt);
+                if self.path.first_packet_after_rtt_sample.is_none() {
+                    self.path.first_packet_after_rtt_sample =
+                        Some((space, self.spaces[space].next_packet_number));
+                }
             }
 
-            self.path.congestion.on_end_acks_delays(now, rtt, ack_delay);
+            self.path.congestion.on_end_acks_delays(
+                now,
+                rtt,
+                ack_delay,
+                self.app_limited,
+                self.path.in_flight.bytes,
+                self.spaces[space].largest_acked_packet,
+                &self.path.rate_sampler,
+            );
         }
 
         // Must be called before crypto/pto_count are clobbered
