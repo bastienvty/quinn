@@ -233,7 +233,7 @@ impl PacketBuilder {
             conn.set_loss_detection_timer(now);
             conn.path
                 .congestion
-                .on_transmit(size, &conn.path.rate_sampler);
+                .on_transmit(size, &conn.path.rate_sampler, exact_number);
         }
     }
 

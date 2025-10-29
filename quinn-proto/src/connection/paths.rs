@@ -65,11 +65,16 @@ impl CongestionType {
             }
         }
     }
-    pub(super) fn on_transmit(&mut self, packet_length: u16, rate_sampler: &RateSampler) {
+    pub(super) fn on_transmit(
+        &mut self,
+        packet_length: u16,
+        rate_sampler: &RateSampler,
+        packet_number: u64,
+    ) {
         match self {
             Self::Basic { pacer, .. } => pacer.on_transmit(packet_length),
 
-            Self::Pacing(cca) => cca.pacing_on_transmit(packet_length, rate_sampler),
+            Self::Pacing(cca) => cca.pacing_on_transmit(packet_length, rate_sampler, packet_number),
         }
     }
 

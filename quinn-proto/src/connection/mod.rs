@@ -1531,11 +1531,22 @@ impl Connection {
 
         self.path.rate_sampler.generate(&self.path.rtt);
 
-        self.path.congestion.on_end_acks(
+        // self.path.congestion.on_end_acks(
+        //     now,
+        //     self.path.in_flight.bytes,
+        //     self.app_limited,
+        //     self.spaces[space].largest_acked_packet,
+        // );
+        let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
+
+        self.path.congestion.on_end_acks_v2(
             now,
-            self.path.in_flight.bytes,
+            rtt,
+            ack_delay,
             self.app_limited,
+            self.path.in_flight.bytes,
             self.spaces[space].largest_acked_packet,
+            &mut self.path.rate_sampler,
         );
 
         if new_largest {
@@ -1547,7 +1558,7 @@ impl Connection {
             //         Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
             //     )
             // };
-            let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
+            // let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
             if ack_eliciting_acked {
                 self.path.rtt.update(ack_delay, rtt);
                 if self.path.first_packet_after_rtt_sample.is_none() {
@@ -1555,16 +1566,6 @@ impl Connection {
                         Some((space, self.spaces[space].next_packet_number));
                 }
             }
-
-            self.path.congestion.on_end_acks_delays(
-                now,
-                rtt,
-                ack_delay,
-                self.app_limited,
-                self.path.in_flight.bytes,
-                self.spaces[space].largest_acked_packet,
-                &self.path.rate_sampler,
-            );
         }
 
         // Must be called before crypto/pto_count are clobbered
@@ -1797,6 +1798,7 @@ impl Connection {
                     now,
                     self.orig_rem_cid,
                 );
+                self.path.rate_sampler.on_packet_lost(packet, &info);
                 self.remove_in_flight(&info);
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);

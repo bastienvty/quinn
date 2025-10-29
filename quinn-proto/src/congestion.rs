@@ -52,13 +52,15 @@ pub trait Controller: Send + Sync {
     /// congestion threshold period ending when the most recent packet in this batch was sent were
     /// lost.
     /// `lost_bytes` indicates how many bytes were lost. This value will be 0 for ECN triggers.
+    #[allow(unused_variables)]
     fn on_congestion_event(
         &mut self,
         now: Instant,
         sent: Instant,
         is_persistent_congestion: bool,
         lost_bytes: u64,
-    );
+    ) {
+    }
 
     /// The known MTU for the current network path has been updated
     fn on_mtu_update(&mut self, new_mtu: u16);
@@ -106,13 +108,19 @@ pub trait Controller: Send + Sync {
 
     /// Record that a packet has been transmitted.
     #[allow(unused_variables)]
-    fn pacing_on_transmit(&mut self, packet_length: u16, rate_sampler: &RateSampler) {}
+    fn pacing_on_transmit(
+        &mut self,
+        packet_length: u16,
+        rate_sampler: &RateSampler,
+        packet_number: u64,
+    ) {
+    }
 
     /// Called after on_end_acks when an ACK frame is received if:
     ///     - the ACK latest packet number is > last latest packet number
     ///     - the ACKed frames contain at least one ACK eliciting frame
     #[allow(unused_variables)]
-    fn on_end_acks_delays(
+    fn on_end_acks_v2(
         &mut self,
         now: Instant,
         rtt: Duration,
@@ -120,8 +128,26 @@ pub trait Controller: Send + Sync {
         app_limited: bool,
         in_flight: u64,
         largest_packet_num_acked: Option<u64>,
-        rate_sampler: &RateSampler,
+        rate_sampler: &mut RateSampler,
     ) {
+        self.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    /// Packets were deemed lost or marked congested
+    ///
+    /// `in_persistent_congestion` indicates whether all packets sent within the persistent
+    /// congestion threshold period ending when the most recent packet in this batch was sent were
+    /// lost.
+    /// `lost_bytes` indicates how many bytes were lost. This value will be 0 for ECN triggers.
+    fn on_congestion_event_v2(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+        _rate_sampler: &mut RateSampler,
+    ) {
+        self.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
     }
 }
 

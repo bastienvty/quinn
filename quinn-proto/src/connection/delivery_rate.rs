@@ -20,9 +20,12 @@ pub(super) struct PacketState {
 
     /// true if the connection was app-limited when the packet was sent
     is_app_limited: bool,
-    // /// The number of bytes in flight when this packet was sent (including this one).
-    // tx_in_flight: u64,
 
+    /// The number of bytes in flight when this packet was sent (including this one).
+    tx_in_flight: u64,
+
+    /// Amount of lost bytes for the connection when this packet was sent
+    lost: u64,
     // RFC uses a field send_time which is redundant with spaces::SentPacket::time_sent
 }
 
@@ -41,6 +44,9 @@ struct ConnectionState {
 
     /// The index of the last transmitted packet marked as application-limited, none otherwise.
     app_limited: Option<u64>,
+
+    /// The total amount of data lost by this connection
+    lost: u64,
 }
 
 /// Delivery rate sampler
@@ -51,11 +57,15 @@ pub struct RateSampler {
     delivery_rate: u64,
     last_packet_number: Option<u64>,
     prior_delivered: u64,
+    tx_in_flight: u64,
     prior_time: Instant,
     is_app_limited: bool,
     send_elapsed: Duration,
     ack_elapsed: Duration,
+    lost: u64,
 }
+
+impl RateSampler {}
 
 impl RateSampler {
     pub(super) fn new(now: Instant) -> Self {
@@ -65,14 +75,17 @@ impl RateSampler {
                 delivered_time: now,
                 first_sent_time: now,
                 app_limited: None,
+                lost: 0,
             },
             delivery_rate: 0,
             last_packet_number: None,
             prior_delivered: 0,
+            tx_in_flight: 0,
             prior_time: now,
             is_app_limited: false,
             send_elapsed: Default::default(),
             ack_elapsed: Default::default(),
+            lost: 0,
         }
     }
 
@@ -80,7 +93,7 @@ impl RateSampler {
         &mut self,
         now: Instant,
         in_flight: u64,
-        _size: u64,
+        size: u64,
     ) -> PacketState {
         if in_flight == 0 {
             self.state.first_sent_time = now;
@@ -92,7 +105,8 @@ impl RateSampler {
             delivered_time: self.state.delivered_time,
             first_sent_time: self.state.first_sent_time,
             is_app_limited: self.state.app_limited.is_some(),
-            // tx_in_flight: in_flight + size,
+            tx_in_flight: in_flight + size,
+            lost: self.state.lost,
         }
     }
 
@@ -126,6 +140,17 @@ impl RateSampler {
         }
     }
 
+    pub(super) fn on_packet_lost(&mut self, _pkt_id: u64, info: &SentPacket) {
+        if info.size == 0 {
+            return;
+        }
+
+        self.tx_in_flight = info.rate_sampler_state.tx_in_flight;
+        self.lost = self.state.lost - info.rate_sampler_state.lost;
+        self.state.lost += info.size as u64;
+        self.is_app_limited = info.rate_sampler_state.is_app_limited;
+    }
+
     pub(super) fn generate(&mut self, rtt: &RttEstimator) {
         match (self.state.app_limited, self.last_packet_number) {
             (Some(last_app_limited_pkt), Some(pkt_number)) => {
@@ -141,7 +166,7 @@ impl RateSampler {
         }
 
         let interval = self.send_elapsed.max(self.ack_elapsed);
-        let delivered = self.state.delivered - self.prior_delivered;
+        let delivered = self.round_delivered();
 
         // Not enough data to calculate delivery rate
         if interval < rtt.min() {
@@ -168,8 +193,27 @@ impl RateSampler {
         self.prior_delivered
     }
 
-    /// Get the total number of bytes delivered so far
-    pub fn delivered(&self) -> u64 {
+    /// Get the total number of bytes delivered so far by the connection
+    pub fn total_delivered(&self) -> u64 {
         self.state.delivered
+    }
+
+    /// The amount of bytes delivered by this round of ack
+    pub fn round_delivered(&self) -> u64 {
+        self.state.delivered - self.prior_delivered
+    }
+
+    /// The volume of data that was declared lost between the transmission and acknowledgment
+    /// of the packet that has just been ACKed (the most recently sent packet among packets
+    /// ACKed by the ACK that was just received).
+    pub fn round_lost(&self) -> u64 {
+        todo!()
+    }
+
+    /// The amount of inflight data at the time of the transmission of the packet that has just
+    /// been ACKed (the most recently sent packet among packets ACKed by the ACK that was
+    /// just received).
+    pub fn tx_in_flight(&self) -> u64 {
+        todo!()
     }
 }
