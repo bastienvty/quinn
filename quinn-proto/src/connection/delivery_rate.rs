@@ -137,6 +137,8 @@ impl RateSampler {
                 .delivered_time
                 .duration_since(packet_state.delivered_time);
             self.state.first_sent_time = acked_packet.time_sent;
+            self.tx_in_flight = packet_state.tx_in_flight;
+            self.lost = self.state.lost - packet_state.lost;
         }
     }
 
@@ -207,13 +209,13 @@ impl RateSampler {
     /// of the packet that has just been ACKed (the most recently sent packet among packets
     /// ACKed by the ACK that was just received).
     pub fn round_lost(&self) -> u64 {
-        todo!()
+        self.lost
     }
 
     /// The amount of inflight data at the time of the transmission of the packet that has just
     /// been ACKed (the most recently sent packet among packets ACKed by the ACK that was
     /// just received).
     pub fn tx_in_flight(&self) -> u64 {
-        todo!()
+        self.tx_in_flight
     }
 }
