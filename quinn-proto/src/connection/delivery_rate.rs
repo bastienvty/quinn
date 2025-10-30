@@ -82,7 +82,7 @@ impl RateSampler {
             prior_delivered: 0,
             tx_in_flight: 0,
             prior_time: now,
-            is_app_limited: false,
+            is_app_limited: true,
             send_elapsed: Default::default(),
             ack_elapsed: Default::default(),
             lost: 0,
@@ -101,9 +101,9 @@ impl RateSampler {
         }
 
         PacketState {
-            delivered: self.state.delivered,
-            delivered_time: self.state.delivered_time,
             first_sent_time: self.state.first_sent_time,
+            delivered_time: self.state.delivered_time,
+            delivered: self.state.delivered,
             is_app_limited: self.state.app_limited.is_some(),
             tx_in_flight: in_flight + size,
             lost: self.state.lost,
@@ -157,11 +157,11 @@ impl RateSampler {
         match (self.state.app_limited, self.last_packet_number) {
             (Some(last_app_limited_pkt), Some(pkt_number)) => {
                 if pkt_number > last_app_limited_pkt {
-                    self.is_app_limited = false;
+                    self.state.app_limited = None;
                 }
             }
             (_, None) => {
-                // No dara available yet
+                // No data available yet
                 return;
             }
             _ => {}

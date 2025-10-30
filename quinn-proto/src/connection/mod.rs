@@ -520,6 +520,8 @@ impl Connection {
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
 
+        let mut only_sent_ack = true;
+
         // Iterate over all spaces and find data to send
         let mut space_idx = 0;
         let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
@@ -882,6 +884,7 @@ impl Connection {
             let sent =
                 self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
 
+            only_sent_ack = only_sent_ack && sent.is_ack_only(&self.streams);
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
             // readiness while not writing any data. This degrades performance. The condition is
@@ -939,7 +942,8 @@ impl Connection {
             );
         }
 
-        self.app_limited = buf.is_empty() && !congestion_blocked;
+        // TODO consider non ack_eliciting packet as app_limited
+        self.app_limited = (only_sent_ack || buf.is_empty()) && !congestion_blocked;
         if self.app_limited {
             if let Some(number) = self.spaces[SpaceId::Data].largest_acked_packet {
                 self.path.rate_sampler.on_app_limited(number);
