@@ -15,6 +15,9 @@ use crate::{
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
 
+#[cfg(feature = "recv-ts")]
+use crate::connection::ack_recv_timestamp::{AckReceiverTimestamp, AckTimestampBuilder};
+
 /// Abstraction layer for congestion control algorithms that optionally support pacing
 pub(super) enum CongestionType {
     Basic {
@@ -29,8 +32,8 @@ impl Deref for CongestionType {
 
     fn deref(&self) -> &Self::Target {
         match self {
-            CongestionType::Basic { cca, .. } => cca,
-            CongestionType::Pacing(cca) => cca,
+            Self::Basic { cca, .. } => cca,
+            Self::Pacing(cca) => cca,
         }
     }
 }
@@ -38,8 +41,8 @@ impl Deref for CongestionType {
 impl DerefMut for CongestionType {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            CongestionType::Basic { cca, .. } => cca,
-            CongestionType::Pacing(cca) => cca,
+            Self::Basic { cca, .. } => cca,
+            Self::Pacing(cca) => cca,
         }
     }
 }
@@ -146,6 +149,11 @@ pub(super) struct PathData {
 
     /// Rate sampler for the path to help cca
     pub(crate) rate_sampler: delivery_rate::RateSampler,
+
+    #[cfg(feature = "recv-ts")]
+    pub(crate) ack_recv_timestamps: Option<AckReceiverTimestamp>,
+    #[cfg(feature = "recv-ts")]
+    pub(crate) ack_timestamp_builder: Option<AckTimestampBuilder>,
 }
 
 impl PathData {
@@ -189,6 +197,10 @@ impl PathData {
             recovery_metrics: RecoveryMetrics::default(),
             generation,
             rate_sampler: delivery_rate::RateSampler::new(now),
+            #[cfg(feature = "recv-ts")]
+            ack_recv_timestamps: None,
+            #[cfg(feature = "recv-ts")]
+            ack_timestamp_builder: None,
         }
     }
 
@@ -219,6 +231,10 @@ impl PathData {
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
             rate_sampler: prev.rate_sampler.clone(),
+            #[cfg(feature = "recv-ts")]
+            ack_recv_timestamps: prev.ack_recv_timestamps.clone(),
+            #[cfg(feature = "recv-ts")]
+            ack_timestamp_builder: prev.ack_timestamp_builder.clone(),
         }
     }
 

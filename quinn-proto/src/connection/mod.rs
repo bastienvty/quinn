@@ -1,3 +1,5 @@
+use bytes::{Bytes, BytesMut};
+use frame::StreamMetaVec;
 use std::{
     cmp,
     collections::VecDeque,
@@ -6,9 +8,6 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
-
-use bytes::{Bytes, BytesMut};
-use frame::StreamMetaVec;
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use thiserror::Error;
@@ -93,6 +92,11 @@ use timer::{Timer, TimerTable};
 
 mod delivery_rate;
 pub use delivery_rate::RateSampler;
+
+#[cfg(feature = "recv-ts")]
+pub(crate) mod ack_recv_timestamp;
+#[cfg(feature = "recv-ts")]
+pub use ack_recv_timestamp::{AckReceiverTimestamp, AckTimestampInfo, AckTimestampValues};
 
 /// Protocol state and logic for a single QUIC connection
 ///
@@ -792,13 +796,13 @@ impl Connection {
                 // especially important with ack delay, since the peer might not
                 // have gotten any other ACK for the data earlier on.
                 if !self.spaces[space_id].pending_acks.ranges().is_empty() {
-                    Self::populate_acks(
+                    self.populate_acks(
                         now,
-                        self.receiving_ecn,
                         &mut SentFrames::default(),
-                        &mut self.spaces[space_id],
+                        space_id,
+                        #[cfg(feature = "recv-ts")]
+                        builder.short_header,
                         buf,
-                        &mut self.stats,
                     );
                 }
 
@@ -881,8 +885,15 @@ impl Connection {
                 }
             }
 
-            let sent =
-                self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
+            let sent = self.populate_packet(
+                now,
+                space_id,
+                buf,
+                builder.max_size,
+                builder.exact_number,
+                #[cfg(feature = "recv-ts")]
+                builder.short_header,
+            );
 
             only_sent_ack = only_sent_ack && sent.is_ack_only(&self.streams);
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
@@ -1496,6 +1507,20 @@ impl Connection {
             )
         };
 
+        #[cfg(feature = "recv-ts")]
+        if let Some(ack_recv_timestamp) = self.path.ack_recv_timestamps.as_mut() {
+            let timestamps = ack.timestamps();
+            for (pn, ts) in timestamps.collect::<Vec<_>>().into_iter().rev() {
+                if space != SpaceId::Data {
+                    return Err(TransportError::PROTOCOL_VIOLATION(
+                        "timestamps in ack are only allowed in data space",
+                    ));
+                }
+                let ts = ts << self.peer_params.receive_timestamps_exponent.into_inner();
+                ack_recv_timestamp.on_recv(pn, ts);
+            }
+        }
+
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
@@ -1531,6 +1556,17 @@ impl Connection {
 
         let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
 
+        #[cfg(feature = "recv-ts")]
+        if let Some(recv) = self.path.ack_recv_timestamps.as_mut() {
+            if space == SpaceId::Data {
+                recv.on_ack_end(
+                    now,
+                    rtt,
+                    self.spaces[space].largest_acked_packet.unwrap_or_default(),
+                );
+            }
+        }
+
         self.path.congestion.on_end_acks_v2(
             now,
             rtt,
@@ -1539,6 +1575,8 @@ impl Connection {
             self.path.in_flight.bytes,
             self.spaces[space].largest_acked_packet,
             &mut self.path.rate_sampler,
+            #[cfg(feature = "recv-ts")]
+            self.path.ack_recv_timestamps.as_mut(),
         );
 
         if new_largest {
@@ -1968,6 +2006,14 @@ impl Connection {
                 self.set_key_discard_timer(now, space_id)
             }
         }
+
+        #[cfg(feature = "recv-ts")]
+        if let Some(ack_timestamp_builder) = self.path.ack_timestamp_builder.as_mut() {
+            if space_id == SpaceId::Data {
+                ack_timestamp_builder.on_recv(packet, now);
+            }
+        }
+
         let space = &mut self.spaces[space_id];
         space.pending_acks.insert_one(packet, now);
         if packet >= space.rx_packet {
@@ -2214,6 +2260,11 @@ impl Connection {
     fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
         debug_assert!(space_id != SpaceId::Data);
         trace!("discarding {:?} keys", space_id);
+        // #[cfg(feature = "recv-ts")]
+        // if let Some(ack_recv_timestamp) = self.path.ack_timestamp_builder.as_mut() {
+        //     ack_recv_timestamp.clear();
+        //     self.path.ack_recv_timestamps.as_mut().unwrap().clear();
+        // }
         if space_id == SpaceId::Initial {
             // No longer needed
             if let ConnectionSide::Client { token, .. } = &mut self.side {
@@ -2448,7 +2499,13 @@ impl Connection {
                 return Ok(());
             }
             State::Closed(_) => {
-                for result in frame::Iter::new(packet.payload.freeze())? {
+                #[cfg(feature = "recv-ts")]
+                let ack_has_timestamps = packet.header.is_1rtt()
+                    && self.peer_params.max_receive_timestamps_per_ack.is_some();
+                #[cfg(not(feature = "recv-ts"))]
+                let ack_has_timestamps = false;
+
+                for result in frame::Iter::new(packet.payload.freeze(), ack_has_timestamps)? {
                     let frame = match result {
                         Ok(frame) => frame,
                         Err(err) => {
@@ -2700,7 +2757,7 @@ impl Connection {
         debug_assert_ne!(packet.header.space(), SpaceId::Data);
         let payload_len = packet.payload.len();
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(packet.payload.freeze())? {
+        for result in frame::Iter::new(packet.payload.freeze(), false)? {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -2758,7 +2815,13 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(payload)? {
+        #[cfg(feature = "recv-ts")]
+        let ack_has_timestamps =
+            self.peer_params.max_receive_timestamps_per_ack.is_some() && packet.header.is_1rtt();
+        #[cfg(not(feature = "recv-ts"))]
+        let ack_has_timestamps = false;
+
+        for result in frame::Iter::new(payload, ack_has_timestamps)? {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -3175,6 +3238,7 @@ impl Connection {
         buf: &mut Vec<u8>,
         max_size: usize,
         pn: u64,
+        #[cfg(feature = "recv-ts")] short_header: bool,
     ) -> SentFrames {
         let mut sent = SentFrames::default();
         let space = &mut self.spaces[space_id];
@@ -3208,15 +3272,16 @@ impl Connection {
 
         // ACK
         if space.pending_acks.can_send() {
-            Self::populate_acks(
+            self.populate_acks(
                 now,
-                self.receiving_ecn,
                 &mut sent,
-                space,
+                space_id,
+                #[cfg(feature = "recv-ts")]
+                short_header,
                 buf,
-                &mut self.stats,
             );
         }
+        let space = &mut self.spaces[space_id];
 
         // ACK_FREQUENCY
         if mem::replace(&mut space.pending.ack_frequency, false) {
@@ -3434,18 +3499,19 @@ impl Connection {
     /// This method assumes ACKs are pending, and should only be called if
     /// `!PendingAcks::ranges().is_empty()` returns `true`.
     fn populate_acks(
+        &mut self,
         now: Instant,
-        receiving_ecn: bool,
         sent: &mut SentFrames,
-        space: &mut PacketSpace,
+        space_id: SpaceId,
+        #[cfg(feature = "recv-ts")] is_short_header: bool,
         buf: &mut Vec<u8>,
-        stats: &mut ConnectionStats,
     ) {
+        let space = &mut self.spaces[space_id];
         debug_assert!(!space.pending_acks.ranges().is_empty());
 
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(space.crypto.is_some(), "tried to send ACK in 0-RTT");
-        let ecn = if receiving_ecn {
+        let ecn = if self.receiving_ecn {
             Some(&space.ecn_counters)
         } else {
             None
@@ -3464,8 +3530,25 @@ impl Connection {
             delay_micros
         );
 
-        frame::Ack::encode(delay as _, space.pending_acks.ranges(), ecn, buf);
-        stats.frame_tx.acks += 1;
+        frame::Ack::encode(
+            delay as _,
+            space.pending_acks.ranges(),
+            ecn,
+            #[cfg(feature = "recv-ts")]
+            self.path
+                .ack_timestamp_builder
+                .as_mut()
+                .and_then(|builder| {
+                    if is_short_header {
+                        Some(builder.prepare())
+                    } else {
+                        None
+                    }
+                }),
+            buf,
+        );
+
+        self.stats.frame_tx.acks += 1;
     }
 
     fn close_common(&mut self) {
@@ -3511,6 +3594,21 @@ impl Connection {
             }).expect("preferred address CID is the first received, and hence is guaranteed to be legal");
         }
         self.ack_frequency.peer_max_ack_delay = get_max_ack_delay(&params);
+
+        #[cfg(feature = "recv-ts")]
+        if params.max_receive_timestamps_per_ack.is_some() {
+            self.path
+                .ack_recv_timestamps
+                .get_or_insert_with(AckReceiverTimestamp::default);
+            self.path.ack_timestamp_builder.get_or_insert_with(|| {
+                // TODO: This should come from `TransportConfig` if that gets configurable.
+                let shift = TransportParameters::default()
+                    .receive_timestamps_exponent
+                    .into_inner();
+                let max_per_ack = params.max_receive_timestamps_per_ack.unwrap().into_inner();
+                ack_recv_timestamp::AckTimestampBuilder::new(shift, max_per_ack)
+            });
+        }
         self.peer_params = params;
         self.path.mtud.on_peer_max_udp_payload_size_received(
             u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX),

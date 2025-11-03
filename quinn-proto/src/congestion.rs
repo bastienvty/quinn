@@ -6,6 +6,9 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "recv-ts")]
+use crate::AckReceiverTimestamp;
+
 mod bbr;
 mod cubic;
 mod new_reno;
@@ -129,6 +132,7 @@ pub trait Controller: Send + Sync {
         in_flight: u64,
         largest_packet_num_acked: Option<u64>,
         rate_sampler: &mut RateSampler,
+        #[cfg(feature = "recv-ts")] receiver_timestamps: Option<&mut AckReceiverTimestamp>,
     ) {
         self.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }

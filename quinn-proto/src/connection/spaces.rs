@@ -1,12 +1,11 @@
+use rand::Rng;
+use rustc_hash::FxHashSet;
 use std::{
     cmp,
     collections::{BTreeMap, VecDeque},
     mem,
     ops::{Bound, Index, IndexMut},
 };
-
-use rand::Rng;
-use rustc_hash::FxHashSet;
 use tracing::trace;
 
 use super::assembler::Assembler;
