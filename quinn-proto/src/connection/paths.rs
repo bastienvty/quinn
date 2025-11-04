@@ -52,11 +52,12 @@ impl DerefMut for CongestionType {
 }
 
 impl CongestionType {
-    fn new(config: &TransportConfig, now: Instant) -> Self {
-        let congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+    fn new(config: &TransportConfig, now: Instant, path_id: PathId) -> Self {
+        let congestion = config.congestion_controller_factory.clone().build_for_path(
+            now,
+            config.get_initial_mtu(),
+            path_id,
+        );
 
         if congestion.handle_pacing() {
             Self::Pacing(congestion)
@@ -241,6 +242,8 @@ pub(super) struct PathData {
 
     #[cfg(feature = "recv-ts")]
     pub(crate) ack_timestamp_builder: Option<AckTimestampBuilder>,
+    /// Whether the path is currently congested
+    pub(super) congested: bool,
 }
 
 impl PathData {
@@ -251,13 +254,14 @@ impl PathData {
         generation: u64,
         now: Instant,
         config: &TransportConfig,
+        path_id: PathId,
     ) -> Self {
         Self {
             addresses,
             rtt: RttEstimator::new(config.initial_rtt),
-            // TODO(@bastienvty): make this configurable and false by default
-            sending_ecn: false,
-            congestion: CongestionType::new(config, now),
+            // TODO(@bastienvty): make this configurable and true by default
+            sending_ecn: true,
+            congestion: CongestionType::new(config, now, path_id),
             challenge: None,
             challenge_pending: false,
             validated: false,
@@ -288,9 +292,10 @@ impl PathData {
             recovery_metrics: RecoveryMetrics::default(),
             generation,
             rate_sampler: delivery_rate::RateSampler::new(now),
-            #[cfg(feature = "recv-ts")]
             // TODO(@bastienvty): will always be None for other than initial path
+            #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: None,
+            congested: false,
         }
     }
 
@@ -329,15 +334,16 @@ impl PathData {
             rate_sampler: prev.rate_sampler.clone(),
             #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: prev.ack_timestamp_builder.clone(),
+            congested: prev.congested,
         }
     }
 
     /// Resets RTT, congestion control and MTU states.
     ///
     /// This is useful when it is known the underlying path has changed.
-    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
+    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig, path_id: PathId) {
         self.rtt = RttEstimator::new(config.initial_rtt);
-        self.congestion = CongestionType::new(config, now);
+        self.congestion = CongestionType::new(config, now, path_id);
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
     }
 
@@ -751,6 +757,14 @@ impl PathStatusType {
 /// Application events about paths
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathEvent {
+    /// CIDs for a path have been received and the path can now be used
+    ///
+    /// This event is emitted when the first CID for a path is received from the peer,
+    /// indicating that the path is ready to be opened.
+    Issued {
+        /// Which path has been issued
+        id: PathId,
+    },
     /// Server received a path opening request from a client
     Opened {
         /// Which path has been opened

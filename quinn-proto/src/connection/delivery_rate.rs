@@ -1,5 +1,4 @@
 //! Implementation of the delivery rate samples from the BBR spec
-//! https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-04.html#name-delivery-rate-samples
 
 use crate::RttEstimator;
 use crate::connection::spaces::SentPacket;
@@ -18,7 +17,7 @@ pub(super) struct PacketState {
     /// the sent time of most recently sent packet
     first_sent_time: Instant,
 
-    /// true if the connection was app-limited when the packet was sent
+    /// Whether the connection was app-limited when the packet was sent
     is_app_limited: bool,
 
     /// The number of bytes in flight when this packet was sent (including this one).
@@ -30,7 +29,7 @@ pub(super) struct PacketState {
 }
 
 #[derive(Debug, Clone)]
-struct ConnectionState {
+struct DeliveryState {
     /// The total number of bytes considered as delivered
     delivered: u64,
 
@@ -38,37 +37,59 @@ struct ConnectionState {
     delivered_time: Instant,
 
     /// If packets are in flight, then this holds the send time of the packet that was
-    /// most recently marked as delivered. Else, if the connection was recently idle,
+    /// most recently marked as delivered. Else, if the path was recently idle,
     /// then this holds the send time of most recently sent packet.
     first_sent_time: Instant,
 
-    /// The index of the last transmitted packet marked as application-limited, none otherwise.
+    /// The index of the last transmitted packet marked as application-limited, `None` otherwise.
     app_limited: Option<u64>,
 
-    /// The total amount of data lost by this connection
+    /// The total amount of data lost on this path
     lost: u64,
 }
 
-/// Delivery rate sampler
+/// Delivery rate sampler for BBR congestion control
+///
+/// Tracks the delivery rate of data by monitoring packet acknowledgments and computing
+/// the rate at which data is being successfully delivered to the receiver.
+///
+/// This implementation follows the BBR specification for delivery rate sampling as described in
+/// [RFC draft-ietf-ccwg-bbr-04](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-04.html#name-delivery-rate-samples).
+///
+/// # Path-Specific Tracking
+///
+/// In multipath configurations, each path has its own `RateSampler` instance (stored in
+/// [`PathData`](crate::connection::PathData)). The sampler maintains path-specific state about delivered bytes, timing
+/// information, and application limitations to compute an accurate delivery rate that
+/// reflects the capacity of that specific path.
 #[derive(Debug, Clone)]
 pub struct RateSampler {
-    state: ConnectionState,
-
+    /// Path-specific state tracking delivered bytes and timing
+    state: DeliveryState,
+    /// The estimated delivery rate in bytes per second
     delivery_rate: u64,
+    /// The packet number of the last packet that was acknowledged
     last_packet_number: Option<u64>,
+    /// The total delivered bytes at the time the last acknowledged packet was sent
     prior_delivered: u64,
+    /// The number of bytes in flight when the last acknowledged packet was sent
     tx_in_flight: u64,
+    /// The time when delivered was last updated for the last acknowledged packet
     prior_time: Instant,
+    /// Whether the path was app-limited when the last acknowledged packet was sent
     is_app_limited: bool,
+    /// Time elapsed between first_sent_time and the send time of the last acknowledged packet
     send_elapsed: Duration,
+    /// Time elapsed between delivered_time and the acknowledgment of the last packet
     ack_elapsed: Duration,
+    /// The amount of data lost between transmission and acknowledgment of the last packet
     lost: u64,
 }
 
 impl RateSampler {
     pub(super) fn new(now: Instant) -> Self {
         Self {
-            state: ConnectionState {
+            state: DeliveryState {
                 delivered: 0,
                 delivered_time: now,
                 first_sent_time: now,
@@ -196,6 +217,11 @@ impl RateSampler {
     /// Get the total number of bytes delivered so far by the connection
     pub fn total_delivered(&self) -> u64 {
         self.state.delivered
+    }
+
+    /// Get the total number of bytes lost so far by the connection
+    pub fn total_lost(&self) -> u64 {
+        self.state.lost
     }
 
     /// The amount of bytes delivered by this round of ack

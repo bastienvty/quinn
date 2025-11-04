@@ -662,6 +662,7 @@ pub(super) struct Dedup {
 type Window = u128;
 
 /// Number of packets tracked by `Dedup`.
+// TODO(@bastienvty): Starlink seems to reorder packets a lot, we might want to increase this size.
 const WINDOW_SIZE: u64 = 1 + mem::size_of::<Window>() as u64 * 8;
 
 impl Dedup {

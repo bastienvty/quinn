@@ -382,6 +382,7 @@ impl RecvStream {
         match status {
             ReadStatus::Readable(read) => Poll::Ready(Ok(Some(read))),
             ReadStatus::Finished(read) => {
+                tracing::debug!("recv stream {:?} finished", self.stream);
                 self.all_data_read = true;
                 Poll::Ready(Ok(read))
             }
@@ -513,6 +514,7 @@ impl Drop for RecvStream {
         if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
             return;
         }
+        tracing::debug!("dropping RecvStream {:?}", self.stream);
         if !self.all_data_read {
             // Ignore ClosedStream errors
             let _ = conn.inner.recv_stream(self.stream).stop(0u32.into());

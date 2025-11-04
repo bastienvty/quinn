@@ -177,6 +177,8 @@ pub struct PathStats {
     pub cwnd: u64,
     /// Congestion events on the connection
     pub congestion_events: u64,
+    /// Whether the path is currently congested
+    pub congested: bool,
     /// The amount of packets lost on this path
     pub lost_packets: u64,
     /// The amount of bytes lost on this path
@@ -198,10 +200,27 @@ pub struct PathStats {
     pub black_holes_detected: u64,
     /// Largest UDP payload size the path currently supports
     pub current_mtu: u16,
-    /// Current pacing rate returned by the CCA in bytes/s
-    pub pacing_rate: u64,
-    /// Current delivery rate
-    pub delivery_rate: u64,
+    /// Delivery rate statistics for this path
+    pub delivery_stats: DeliveryRateStats,
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeliveryRateStats {
+    /// The current delivery rate of the connection
+    pub rate: u64,
+    /// Whether the connection is application limited
+    pub app_limited: bool,
+    /// Total number of bytes delivered on this path
+    pub total_delivered: u64,
+    /// Total number of bytes lost on this path
+    pub total_lost: u64,
+    /// The amount of bytes delivered in the current round of acknowledgments
+    pub round_delivered: u64,
+    /// The amount of bytes lost in the current round
+    pub round_lost: u64,
+    /// The number of bytes in flight at the time of the last acknowledged packet
+    pub tx_in_flight: u64,
 }
 
 /// Connection statistics
@@ -222,4 +241,9 @@ pub struct ConnectionStats {
     pub queued_datagrams: usize,
     /// Statistics about currently queued datagrams bytes
     pub queued_datagrams_bytes: usize,
+    /// Statistics about currently queued streams
+    // pub queued_streams: FxHashMap<StreamId, usize>,
+    pub queued_streams: usize,
+    /// Statistics about currently queued streams bytes
+    pub queued_streams_bytes: usize,
 }

@@ -58,6 +58,8 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
+        return None;
+
         if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
 

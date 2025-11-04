@@ -16,7 +16,7 @@ pub(crate) enum Timer {
     /// When to send a `PING` frame to keep the connection alive
     KeepAlive,
     /// When pacing will allow us to send a packet
-    Pacing,
+    Pacing, // TODO(@bastienvty): per-path?
     /// When to invalidate old CID and proactively push new one via NEW_CONNECTION_ID frame
     PushNewCid(PathId),
     /// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
@@ -55,7 +55,7 @@ impl TimerTable {
     }
 
     pub(super) fn next_timeout(&self) -> Option<Instant> {
-        self.timers.values().copied().min()
+        self.timers.values().min().copied()
     }
 
     /// Clear all timers

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BinaryHeap, hash_map},
+    collections::{BTreeMap, HashMap, VecDeque, hash_map},
     io,
 };
 
@@ -26,6 +26,9 @@ pub use send::{FinishError, WriteError, Written};
 mod state;
 #[allow(unreachable_pub)] // fuzzing only
 pub use state::StreamsState;
+
+const BASE_QUANTUM: usize = 1464;
+const MAX_DEFICIT: usize = 5 * BASE_QUANTUM;
 
 /// Access to streams
 pub struct Streams<'a> {
@@ -269,7 +272,9 @@ impl<'a> SendStream<'a> {
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state
+                .pending
+                .push_new_pending(self.id, stream.priority);
         }
         Ok(written)
     }
@@ -300,7 +305,9 @@ impl<'a> SendStream<'a> {
         let was_pending = stream.is_pending();
         stream.finish()?;
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state
+                .pending
+                .push_new_pending(self.id, stream.priority);
         }
 
         Ok(())
@@ -337,6 +344,11 @@ impl<'a> SendStream<'a> {
 
     /// Set the priority of a stream
     ///
+    /// Resets the scheduling order among streams with pending data.
+    /// Results in immediate re-evaluation of which stream to write next. This
+    /// may cause starvation of lower-priority streams if high-priority streams
+    /// continuously have data to send.
+    ///
     /// # Panics
     /// - when applied to a receive stream
     pub fn set_priority(&mut self, priority: i32) -> Result<(), ClosedStream> {
@@ -348,7 +360,18 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
 
+        let old_priority = stream.priority;
         stream.priority = priority;
+
+        // If the stream is currently in the pending queue, move it to the new priority queue
+        if old_priority != priority && stream.is_pending() {
+            self.state
+                .pending
+                .requeue_stream_priority(self.id, old_priority, priority);
+        }
+
+        self.state.pending.priority_round_robin_idx = 0;
+
         Ok(())
     }
 
@@ -367,57 +390,157 @@ impl<'a> SendStream<'a> {
     }
 }
 
-/// A queue of streams with pending outgoing data, sorted by priority
+/// A queue of streams with pending outgoing data, using Deficit Round Robin scheduling.
+/// Streams are organized by priority level, with round-robin scheduling across priorities.
+/// Within each priority level, streams are served in FIFO order.
 struct PendingStreamsQueue {
-    streams: BinaryHeap<PendingStream>,
+    /// Map of priority level to queue of stream IDs at that priority
+    streams: BTreeMap<i32, VecDeque<StreamId>>,
+    /// Index for round-robin cycling through priority levels
+    priority_round_robin_idx: usize,
+    /// Base quantum in bytes for DRR scheduling. The actual quantum for each stream is calculated
+    /// based on its priority relative to this base value.
+    quantum: usize,
+    /// Deficit counter per priority level for DRR scheduling
+    /// All streams at the same priority share the same deficit pool
+    priority_deficit: HashMap<i32, usize>,
     /// The next stream to write out. This is `Some` when `TransportConfig::send_fairness(false)` and writing a stream is
     /// interrupted while the stream still has some pending data. See `reinsert_pending()`.
-    next: Option<PendingStream>,
-    /// A monotonically decreasing counter, used to implement round-robin scheduling for streams of the same priority.
-    /// Underflowing is not a practical concern, as it is initialized to u64::MAX and only decremented by 1 in `push_pending`
-    recency: u64,
+    next: Option<(StreamId, i32)>,
 }
 
 impl PendingStreamsQueue {
     fn new() -> Self {
         Self {
-            streams: BinaryHeap::new(),
+            streams: BTreeMap::new(),
+            priority_round_robin_idx: 0,
+            quantum: BASE_QUANTUM,
+            priority_deficit: HashMap::new(),
             next: None,
-            recency: u64::MAX,
         }
+    }
+
+    /// Calculate the quantum (in bytes) for a stream based on its priority
+    ///
+    /// Uses a linear mapping: quantum = base_quantum × (1 + priority/200)
+    /// This ensures:
+    /// - Priority -100 (Bulk):    0.5× base (e.g., 750 bytes)
+    /// - Priority 0 (Default):    1.0× base (e.g., 1500 bytes)
+    /// - Priority 50 (Medium):    1.25× base (e.g., 1875 bytes)
+    /// - Priority 100 (High):     1.5× base (e.g., 2250 bytes)
+    ///
+    /// All streams get at least 0.5× base quantum to ensure progress.
+    fn calculate_quantum(&self, priority: i32) -> usize {
+        // Calculate multiplier: 1 + priority/200, clamped to [0.5, 3.0]
+        let multiplier = (1.0 + (priority as f64) / 200.0).clamp(0.5, 3.0);
+        ((self.quantum as f64) * multiplier) as usize
+    }
+
+    /// Get the current deficit for a priority level
+    /// On first access per round, initializes with the quantum for that priority
+    fn get_priority_deficit(&mut self, priority: i32) -> usize {
+        *self.priority_deficit.entry(priority).or_insert(0)
+    }
+
+    /// Update the deficit for a priority level after sending bytes
+    fn update_priority_deficit(&mut self, priority: i32, bytes_sent: usize) {
+        let deficit = self.priority_deficit.entry(priority).or_insert(0);
+        *deficit = deficit.saturating_sub(bytes_sent);
+    }
+
+    fn new_round(&mut self) {
+        for priority in self.priority_deficit.keys().cloned().collect::<Vec<_>>() {
+            let quantum = self.calculate_quantum(priority);
+            let deficit = self.priority_deficit.get_mut(&priority).unwrap();
+            *deficit = deficit.saturating_add(quantum).min(MAX_DEFICIT);
+        }
+    }
+
+    /// Push a pending stream ID with the given priority to the back of its priority queue
+    fn push_pending(&mut self, id: StreamId, priority: i32) {
+        self.streams
+            .entry(priority)
+            .or_insert_with(VecDeque::new)
+            .push_back(id);
+    }
+
+    fn push_new_pending(&mut self, id: StreamId, priority: i32) {
+        self.push_pending(id, priority);
+        self.priority_deficit.entry(priority).or_insert(0);
     }
 
     /// Reinsert a stream that was pending and still contains unsent data.
     fn reinsert_pending(&mut self, id: StreamId, priority: i32) {
         assert!(self.next.is_none());
 
-        self.next = Some(PendingStream {
-            priority,
-            recency: self.recency, // the value here doesn't really matter
-            id,
-        });
+        self.next = Some((id, priority));
     }
 
-    /// Push a pending stream ID with the given priority, queued after any already-queued streams for the priority
-    fn push_pending(&mut self, id: StreamId, priority: i32) {
-        // Note that in the case where fairness is disabled, if we have a reinserted stream we don't
-        // bump it even if priority > next.priority. In order to minimize fragmentation we
-        // always try to complete a stream once part of it has been written.
+    /// Pop the next stream in round-robin order across priorities
+    /// Returns the stream ID and its priority, or None if no streams are pending
+    fn pop(&mut self) -> Option<(StreamId, i32)> {
+        if self.next.is_some() {
+            return self.next.take();
+        }
 
-        // As the recency counter is monotonically decreasing, we know that using its value to sort this stream will queue it
-        // after all other queued streams of the same priority.
-        // This is enough to implement round-robin scheduling for streams that are still pending even after being handled,
-        // as in that case they are removed from the `BinaryHeap`, handled, and then immediately reinserted.
-        self.recency -= 1;
-        self.streams.push(PendingStream {
-            priority,
-            recency: self.recency,
-            id,
-        });
+        if self.streams.is_empty() {
+            return None;
+        }
+
+        let num_priorities = self.streams.len();
+        // Try to find a stream starting from current priority
+        for offset in 0..num_priorities {
+            let idx = (self.priority_round_robin_idx + offset) % num_priorities;
+
+            // Get the priority at this index by iterating in reverse (highest first)
+            if let Some((&priority, queue)) = self.streams.iter_mut().rev().nth(idx) {
+                if let Some(stream_id) = queue.pop_front() {
+                    // Clean up empty priority queues
+                    if queue.is_empty() {
+                        self.streams.remove(&priority);
+                    }
+
+                    return Some((stream_id, priority));
+                }
+            }
+        }
+
+        None
     }
 
-    fn pop(&mut self) -> Option<PendingStream> {
-        self.next.take().or_else(|| self.streams.pop())
+    fn advance_priority(&mut self) {
+        let num_priorities = self.streams.len();
+        if num_priorities > 0 {
+            // If the current index is beyond the valid range (can happen when a priority was removed),
+            // wrap it back to ensure we continue the round-robin from the correct position
+            if self.priority_round_robin_idx >= num_priorities {
+                // If we were at or beyond the last position and a priority was removed,
+                // wrap around to maintain round-robin semantics
+                self.priority_round_robin_idx = num_priorities - 1;
+            }
+
+            self.priority_round_robin_idx = (self.priority_round_robin_idx + 1) % num_priorities;
+        } else {
+            self.priority_round_robin_idx = 0;
+        }
+    }
+
+    /// Move a stream from one priority queue to another when its priority changes
+    fn requeue_stream_priority(&mut self, id: StreamId, old_priority: i32, new_priority: i32) {
+        // Remove the stream from the old priority queue
+        if let Some(queue) = self.streams.get_mut(&old_priority) {
+            if let Some(pos) = queue.iter().position(|&stream_id| stream_id == id) {
+                queue.remove(pos);
+
+                // Clean up empty priority queues
+                if queue.is_empty() {
+                    self.streams.remove(&old_priority);
+                }
+            }
+        }
+
+        // Add the stream to the new priority queue
+        self.push_new_pending(id, new_priority);
     }
 
     fn clear(&mut self) {
@@ -425,33 +548,22 @@ impl PendingStreamsQueue {
         self.streams.clear();
     }
 
-    fn iter(&self) -> impl Iterator<Item = &PendingStream> {
-        self.next.iter().chain(self.streams.iter())
+    fn iter(&self) -> impl Iterator<Item = (StreamId, i32)> + '_ {
+        self.next.iter().copied().chain(
+            self.streams
+                .iter()
+                .flat_map(|(&priority, queue)| queue.iter().map(move |&id| (id, priority))),
+        )
+    }
+
+    fn len(&self) -> usize {
+        self.streams.values().map(|q| q.len()).sum::<usize>() + self.next.is_some() as usize
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
-        self.streams.len() + self.next.is_some() as usize
+    fn set_base_quantum(&mut self, base_quantum: usize) {
+        self.quantum = base_quantum;
     }
-}
-
-/// The [`StreamId`] of a stream with pending data queued, ordered by its priority and recency
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct PendingStream {
-    /// The priority of the stream
-    // Note that this field should be kept above the `recency` field, in order for the `Ord` derive to be correct
-    // (See https://doc.rust-lang.org/stable/std/cmp/trait.Ord.html#derivable)
-    priority: i32,
-    /// A tie-breaker for streams of the same priority, used to improve fairness by implementing round-robin scheduling:
-    /// Larger values are prioritized, so it is initialised to `u64::MAX`, and when a stream writes data, we know
-    /// that it currently has the highest recency value, so it is deprioritized by setting its recency to 1 less than the
-    /// previous lowest recency value, such that all other streams of this priority will get processed once before we get back
-    /// round to this one
-    recency: u64,
-    /// The ID of the stream
-    // The way this type is used ensures that every instance has a unique `recency` value, so this field should be kept below
-    // the `priority` and `recency` fields, so that it does not interfere with the behaviour of the `Ord` derive
-    id: StreamId,
 }
 
 /// Application events about streams

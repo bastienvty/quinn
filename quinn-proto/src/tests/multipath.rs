@@ -36,6 +36,27 @@ fn multipath_pair(
     let (client_ch, server_ch) = pair.connect_with(client_cfg);
     pair.drive();
     info!("connected");
+
+    let client_conn = pair.client_conn_mut(client_ch);
+    let neg = client_conn.negotiated_max_path_id().unwrap();
+    for _ in 1..=neg.0 {
+        assert_matches!(
+            client_conn.poll().unwrap(),
+            Event::Path(PathEvent::Issued { id: _ })
+        );
+    }
+    assert!(client_conn.poll().is_none());
+
+    let server_conn = pair.server_conn_mut(server_ch);
+    let neg = server_conn.negotiated_max_path_id().unwrap();
+    for _ in 1..=neg.0 {
+        assert_matches!(
+            server_conn.poll().unwrap(),
+            Event::Path(PathEvent::Issued { id: _ })
+        );
+    }
+    assert!(server_conn.poll().is_none());
+
     (pair, client_ch, server_ch)
 }
 
@@ -864,4 +885,124 @@ fn paths_available_backup() {
     let _ = chunks.finalize();
 
     // Client SHOULD have sent stream data on path ID 1 but could have received on either path
+}
+
+#[test]
+fn key_update() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+    let client_conn = pair.client_conn_mut(client_ch);
+    let add_path = client_conn
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let s = pair
+        .client_conn_mut(client_ch)
+        .streams()
+        .open(Dir::Bi)
+        .expect("couldn't open first stream");
+
+    const MSG1: &[u8] = b"hello1";
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG1
+    );
+    let _ = chunks.finalize();
+
+    info!("initiating key update");
+    pair.client_conn_mut(client_ch).force_key_update();
+
+    const MSG2: &[u8] = b"hello2";
+    pair.client_send(client_ch, s).write(MSG2).unwrap();
+    pair.drive();
+
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 6 && chunk.bytes == MSG2
+    );
+    let _ = chunks.finalize();
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .paths
+            .get(&PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .close_path(Instant::now(), PathId::INITIAL)
+            .is_ok()
+    );
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    const MSG3: &[u8] = b"hello3";
+    pair.client_send(client_ch, s).write(MSG3).unwrap();
+    pair.drive();
+
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 12 && chunk.bytes == MSG3
+    );
+    let _ = chunks.finalize();
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .paths
+            .get(&add_path)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .paths
+            .get(&add_path)
+            .unwrap()
+            .lost_packets,
+        0
+    );
 }
