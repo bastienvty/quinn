@@ -1520,12 +1520,6 @@ impl Connection {
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
-                // let rtt = now.duration_since(info.time_sent);
-                // let rate_instant = if rtt - ack_delay >= self.path.rtt.min() {
-                //     now - ack_delay
-                // } else {
-                //     now
-                // };
 
                 self.path.rate_sampler.update(now, packet, &info);
 
@@ -1535,12 +1529,6 @@ impl Connection {
 
         self.path.rate_sampler.generate(&self.path.rtt);
 
-        // self.path.congestion.on_end_acks(
-        //     now,
-        //     self.path.in_flight.bytes,
-        //     self.app_limited,
-        //     self.spaces[space].largest_acked_packet,
-        // );
         let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
 
         self.path.congestion.on_end_acks_v2(
@@ -1554,15 +1542,6 @@ impl Connection {
         );
 
         if new_largest {
-            // let ack_delay = if space != SpaceId::Data {
-            //     Duration::from_micros(0)
-            // } else {
-            //     cmp::min(
-            //         self.ack_frequency.peer_max_ack_delay,
-            //         Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
-            //     )
-            // };
-            // let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
             if ack_eliciting_acked {
                 self.path.rtt.update(ack_delay, rtt);
                 if self.path.first_packet_after_rtt_sample.is_none() {

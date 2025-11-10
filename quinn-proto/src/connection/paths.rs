@@ -113,8 +113,6 @@ pub(super) struct PathData {
     pub(super) sending_ecn: bool,
     /// Congestion controller state
     pub(super) congestion: CongestionType,
-    // /// Pacing state
-    // pub(super) pacing: Pacer,
     pub(super) challenge: Option<u64>,
     pub(super) challenge_pending: bool,
     /// Whether we're certain the peer can both send and receive on this address
