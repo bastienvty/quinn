@@ -149,6 +149,12 @@ pub trait Controller: Send + Sync {
     ) {
         self.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
     }
+
+
+    /// Get the pacing rate for stats
+    fn pacing_rate(&self, rtt: Duration) -> u64 {
+        (self.window() as f64 / rtt.as_secs_f64()) as u64
+    }
 }
 
 /// Common congestion controller metrics
