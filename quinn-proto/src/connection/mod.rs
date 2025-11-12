@@ -1600,9 +1600,13 @@ impl Connection {
             Ok(false) => {}
             Ok(true) => {
                 self.stats.path.congestion_events += 1;
-                self.path
-                    .congestion
-                    .on_congestion_event(now, largest_sent_time, false, 0);
+                self.path.congestion.on_congestion_event_v2(
+                    now,
+                    largest_sent_time,
+                    false,
+                    0,
+                    &mut self.path.rate_sampler,
+                );
             }
         }
     }
@@ -1805,11 +1809,12 @@ impl Connection {
 
             if lost_ack_eliciting {
                 self.stats.path.congestion_events += 1;
-                self.path.congestion.on_congestion_event(
+                self.path.congestion.on_congestion_event_v2(
                     now,
                     largest_lost_sent,
                     in_persistent_congestion,
                     size_of_lost_packets,
+                    &mut self.path.rate_sampler,
                 );
             }
         }

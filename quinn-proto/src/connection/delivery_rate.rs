@@ -65,8 +65,6 @@ pub struct RateSampler {
     lost: u64,
 }
 
-impl RateSampler {}
-
 impl RateSampler {
     pub(super) fn new(now: Instant) -> Self {
         Self {
