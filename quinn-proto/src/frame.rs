@@ -344,6 +344,7 @@ pub struct Ack {
     pub delay: u64,
     pub additional: Bytes,
     pub ecn: Option<EcnCounts>,
+    pub timestamps: Bytes,
 }
 
 impl fmt::Debug for Ack {
@@ -382,6 +383,9 @@ impl Ack {
         delay: u64,
         ranges: &ArrayRangeSet,
         ecn: Option<&EcnCounts>,
+        #[cfg(feature = "recv-ts")] timestamps: Option<
+            crate::connection::ack_recv_timestamp::AckTimestampValues,
+        >,
         buf: &mut W,
     ) {
         let mut rest = ranges.iter().rev();
@@ -407,10 +411,31 @@ impl Ack {
         if let Some(x) = ecn {
             x.encode(buf)
         }
+
+        #[cfg(feature = "recv-ts")]
+        if let Some(timestamps_ranges) = timestamps {
+            buf.write_var(timestamps_ranges.len() as u64);
+
+            for (packet_number, timestamps) in timestamps_ranges {
+                assert!(
+                    largest >= packet_number,
+                    "largest {largest} >= packet_number {packet_number}"
+                );
+                buf.write_var(largest - packet_number);
+                buf.write_var(timestamps.len() as u64);
+                for ts in timestamps {
+                    buf.write_var(ts);
+                }
+            }
+        }
     }
 
     pub fn iter(&self) -> AckIter<'_> {
         self.into_iter()
+    }
+
+    pub fn timestamps(&self) -> AckTimestampIter<'_> {
+        AckTimestampIter::new(self.largest, &self.timestamps[..])
     }
 }
 
@@ -545,10 +570,11 @@ impl NewToken {
 pub(crate) struct Iter {
     bytes: Bytes,
     last_ty: Option<FrameType>,
+    ack_has_timestamps: bool,
 }
 
 impl Iter {
-    pub(crate) fn new(payload: Bytes) -> Result<Self, TransportError> {
+    pub(crate) fn new(payload: Bytes, ack_has_timestamps: bool) -> Result<Self, TransportError> {
         if payload.is_empty() {
             // "An endpoint MUST treat receipt of a packet containing no frames as a
             // connection error of type PROTOCOL_VIOLATION."
@@ -561,6 +587,7 @@ impl Iter {
         Ok(Self {
             bytes: payload,
             last_ty: None,
+            ack_has_timestamps,
         })
     }
 
@@ -635,19 +662,33 @@ impl Iter {
                 let delay = self.bytes.get_var()?;
                 let extra_blocks = self.bytes.get_var()? as usize;
                 let n = scan_ack_blocks(&self.bytes, largest, extra_blocks)?;
+                let additional = self.bytes.split_to(n);
+
+                let ecn = if ty != FrameType::ACK_ECN {
+                    None
+                } else {
+                    Some(EcnCounts {
+                        ect0: self.bytes.get_var()?,
+                        ect1: self.bytes.get_var()?,
+                        ce: self.bytes.get_var()?,
+                    })
+                };
+
+                let timestamps = if self.ack_has_timestamps {
+                    let range_count = self.bytes.get_var()? as usize;
+                    let n = scan_ack_timestamps_blocks(&self.bytes, largest, range_count);
+
+                    self.bytes.split_to(n?)
+                } else {
+                    Bytes::new()
+                };
+
                 Frame::Ack(Ack {
                     delay,
                     largest,
-                    additional: self.bytes.split_to(n),
-                    ecn: if ty != FrameType::ACK_ECN {
-                        None
-                    } else {
-                        Some(EcnCounts {
-                            ect0: self.bytes.get_var()?,
-                            ect1: self.bytes.get_var()?,
-                            ce: self.bytes.get_var()?,
-                        })
-                    },
+                    additional,
+                    ecn,
+                    timestamps,
                 })
             }
             FrameType::PATH_CHALLENGE => Frame::PathChallenge(self.bytes.get()?),
@@ -775,6 +816,23 @@ fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: usize) -> Result<usize, Iter
     Ok(total_len - buf.remaining())
 }
 
+fn scan_ack_timestamps_blocks(mut buf: &[u8], largest: u64, n: usize) -> Result<usize, IterErr> {
+    let total_len = buf.remaining();
+    // let first_block = buf.get_var()?;
+    // let mut smallest = largest.checked_sub(first_block).ok_or(IterErr::Malformed)?;
+    for _ in 0..n {
+        let delta_largest = buf.get_var()?;
+        largest
+            .checked_sub(delta_largest)
+            .ok_or(IterErr::Malformed)?;
+        let count = buf.get_var()?;
+        for _ in 0..count {
+            buf.get_var()?;
+        }
+    }
+    Ok(total_len - buf.remaining())
+}
+
 enum IterErr {
     UnexpectedEnd,
     InvalidFrameId,
@@ -822,6 +880,67 @@ impl Iterator for AckIter<'_> {
             self.largest -= block + gap + 2;
         }
         Some(largest - block..=largest)
+    }
+}
+
+pub struct AckTimestampIter<'a> {
+    data: &'a [u8],
+    remaining_in_range: usize,
+    largest: u64,
+    packet_number: u64,
+    last_timestamp: Option<u64>,
+}
+
+impl<'a> AckTimestampIter<'a> {
+    fn new(largest: u64, data: &'a [u8]) -> Self {
+        Self {
+            largest,
+            packet_number: 0,
+            data,
+            remaining_in_range: 0,
+            last_timestamp: None,
+        }
+    }
+}
+
+impl Iterator for AckTimestampIter<'_> {
+    type Item = (u64, u64);
+
+    // Format already checked when parsing Ack
+    // Maybe replace let OK(..) data.get_var by unwrap
+    fn next(&mut self) -> Option<Self::Item> {
+        if !self.data.has_remaining() {
+            return None;
+        }
+
+        if self.remaining_in_range == 0 {
+            let Ok(delta) = self.data.get_var() else {
+                unreachable!("packet structure is checked before (read delta)");
+            };
+
+            let Ok(count) = self.data.get_var() else {
+                unreachable!("packet structure is checked before (read count)");
+            };
+
+            self.remaining_in_range = count as usize;
+            self.packet_number = self.largest - delta;
+        } else {
+            self.packet_number -= 1;
+        }
+
+        let Ok(mut timestamp) = self.data.get_var() else {
+            unreachable!("packet structure is checked before (read timestamp)");
+        };
+
+        if let Some(prev_ts) = self.last_timestamp {
+            timestamp = prev_ts - timestamp;
+        }
+
+        let result = (self.packet_number, timestamp);
+        self.last_timestamp = Some(timestamp);
+        self.remaining_in_range -= 1;
+
+        Some(result)
     }
 }
 
@@ -946,7 +1065,7 @@ mod test {
     use assert_matches::assert_matches;
 
     fn frames(buf: Vec<u8>) -> Vec<Frame> {
-        Iter::new(Bytes::from(buf))
+        Iter::new(Bytes::from(buf), false)
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
@@ -965,7 +1084,7 @@ mod test {
             ect1: 24,
             ce: 12,
         };
-        Ack::encode(42, &ranges, Some(&ECN), &mut buf);
+        Ack::encode(42, &ranges, Some(&ECN), None, &mut buf);
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         match frames[0] {

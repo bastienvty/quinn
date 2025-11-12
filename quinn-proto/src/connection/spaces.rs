@@ -1,15 +1,15 @@
+use rand::Rng;
+use rustc_hash::FxHashSet;
 use std::{
     cmp,
     collections::{BTreeMap, VecDeque},
     mem,
     ops::{Bound, Index, IndexMut},
 };
-
-use rand::Rng;
-use rustc_hash::FxHashSet;
 use tracing::trace;
 
 use super::assembler::Assembler;
+use crate::connection::delivery_rate;
 use crate::{
     Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, connection::StreamsState,
     crypto::Keys, frame, packet::SpaceId, range_set::ArrayRangeSet, shared::IssuedCid,
@@ -300,6 +300,9 @@ pub(super) struct SentPacket {
     ///
     /// The actual application data is stored with the stream state.
     pub(super) stream_frames: frame::StreamMetaVec,
+
+    /// BBR Rate sampler packet state
+    pub(super) rate_sampler_state: delivery_rate::PacketState,
 }
 
 /// Retransmittable data queue

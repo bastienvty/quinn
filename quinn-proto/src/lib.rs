@@ -45,12 +45,15 @@ pub use bloom_token_log::BloomTokenLog;
 mod connection;
 pub use crate::connection::{
     Chunk, Chunks, ClosedStream, Connection, ConnectionError, ConnectionStats, Datagrams, Event,
-    FinishError, FrameStats, PathStats, ReadError, ReadableError, RecvStream, RttEstimator,
-    SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError,
-    Written,
+    FinishError, FrameStats, PathStats, RateSampler, ReadError, ReadableError, RecvStream,
+    RttEstimator, SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, UdpStats,
+    WriteError, Written,
 };
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;
+
+#[cfg(feature = "recv-ts")]
+pub use connection::{AckReceiverTimestamp, AckTimestampInfo, AckTimestampValues};
 
 #[cfg(feature = "rustls")]
 pub use rustls;

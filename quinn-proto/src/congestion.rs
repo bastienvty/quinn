@@ -1,9 +1,13 @@
 //! Logic for controlling the rate at which data is sent
 
-use crate::Instant;
 use crate::connection::RttEstimator;
+use crate::{Instant, RateSampler};
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(feature = "recv-ts")]
+use crate::AckReceiverTimestamp;
 
 mod bbr;
 mod cubic;
@@ -51,13 +55,15 @@ pub trait Controller: Send + Sync {
     /// congestion threshold period ending when the most recent packet in this batch was sent were
     /// lost.
     /// `lost_bytes` indicates how many bytes were lost. This value will be 0 for ECN triggers.
+    #[allow(unused_variables)]
     fn on_congestion_event(
         &mut self,
         now: Instant,
         sent: Instant,
         is_persistent_congestion: bool,
         lost_bytes: u64,
-    );
+    ) {
+    }
 
     /// The known MTU for the current network path has been updated
     fn on_mtu_update(&mut self, new_mtu: u16);
@@ -82,6 +88,77 @@ pub trait Controller: Send + Sync {
 
     /// Returns Self for use in down-casting to extract implementation details
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
+
+    /// Returns true if the controller is handling pacing too
+    fn handle_pacing(&self) -> bool {
+        false
+    }
+
+    /// Return how long we need to wait before sending `bytes_to_send`
+    ///
+    /// If we can send a packet right away, this returns `None`. Otherwise, returns `Some(d)`,
+    /// where `d` is the time before this function should be called again.
+    #[allow(unused_variables)]
+    fn pacing_delay(
+        &mut self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        now: Instant,
+    ) -> Option<Instant> {
+        None
+    }
+
+    /// Record that a packet has been transmitted.
+    #[allow(unused_variables)]
+    fn pacing_on_transmit(
+        &mut self,
+        packet_length: u16,
+        rate_sampler: &RateSampler,
+        packet_number: u64,
+    ) {
+    }
+
+    /// Called after on_end_acks when an ACK frame is received if:
+    ///     - the ACK latest packet number is > last latest packet number
+    ///     - the ACKed frames contain at least one ACK eliciting frame
+    #[allow(unused_variables)]
+    fn on_end_acks_v2(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+        delay: Duration,
+        app_limited: bool,
+        in_flight: u64,
+        largest_packet_num_acked: Option<u64>,
+        rate_sampler: &mut RateSampler,
+        #[cfg(feature = "recv-ts")] receiver_timestamps: Option<&mut AckReceiverTimestamp>,
+    ) {
+        self.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    /// Packets were deemed lost or marked congested
+    ///
+    /// `in_persistent_congestion` indicates whether all packets sent within the persistent
+    /// congestion threshold period ending when the most recent packet in this batch was sent were
+    /// lost.
+    /// `lost_bytes` indicates how many bytes were lost. This value will be 0 for ECN triggers.
+    fn on_congestion_event_v2(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+        _rate_sampler: &mut RateSampler,
+    ) {
+        self.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+
+    /// Get the pacing rate for stats
+    fn pacing_rate(&self, rtt: Duration) -> u64 {
+        (self.window() as f64 / rtt.as_secs_f64()) as u64
+    }
 }
 
 /// Common congestion controller metrics

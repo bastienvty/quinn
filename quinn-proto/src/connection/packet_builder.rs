@@ -202,6 +202,11 @@ impl PacketBuilder {
             false => 0,
         };
 
+        let rate_sampler_state =
+            conn.path
+                .rate_sampler
+                .new_packet_state(now, conn.path.in_flight.bytes, size as u64);
+
         let packet = SentPacket {
             path_generation: conn.path.generation(),
             largest_acked: sent.largest_acked,
@@ -210,12 +215,21 @@ impl PacketBuilder {
             ack_eliciting,
             retransmits: sent.retransmits,
             stream_frames: sent.stream_frames,
+            rate_sampler_state,
         };
 
         conn.path
             .sent(exact_number, packet, &mut conn.spaces[space_id]);
         conn.stats.path.sent_packets += 1;
         conn.reset_keep_alive(now);
+
+        #[cfg(feature = "recv-ts")]
+        if let Some(v) = conn.path.ack_recv_timestamps.as_mut() {
+            if space_id == SpaceId::Data {
+                v.on_sent(exact_number, now);
+            }
+        }
+
         if size != 0 {
             if ack_eliciting {
                 conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
@@ -225,7 +239,9 @@ impl PacketBuilder {
                 conn.permit_idle_reset = false;
             }
             conn.set_loss_detection_timer(now);
-            conn.path.pacing.on_transmit(size);
+            conn.path
+                .congestion
+                .on_transmit(size, &conn.path.rate_sampler, exact_number);
         }
     }
 

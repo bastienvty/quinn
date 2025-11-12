@@ -1,16 +1,112 @@
+use std::ops::{Deref, DerefMut};
 use std::{cmp, net::SocketAddr};
-
 use tracing::trace;
 
 use super::{
+    delivery_rate,
     mtud::MtuDiscovery,
     pacing::Pacer,
     spaces::{PacketSpace, SentPacket},
 };
-use crate::{Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion, packet::SpaceId};
+use crate::{
+    Duration, Instant, RateSampler, TIMER_GRANULARITY, TransportConfig, congestion, packet::SpaceId,
+};
 
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
+
+#[cfg(feature = "recv-ts")]
+use crate::connection::ack_recv_timestamp::{AckReceiverTimestamp, AckTimestampBuilder};
+
+/// Abstraction layer for congestion control algorithms that optionally support pacing
+pub(super) enum CongestionType {
+    Basic {
+        cca: Box<dyn congestion::Controller>,
+        pacer: Pacer,
+    },
+    Pacing(Box<dyn congestion::Controller>),
+}
+
+impl Deref for CongestionType {
+    type Target = Box<dyn congestion::Controller>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Basic { cca, .. } => cca,
+            Self::Pacing(cca) => cca,
+        }
+    }
+}
+
+impl DerefMut for CongestionType {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Basic { cca, .. } => cca,
+            Self::Pacing(cca) => cca,
+        }
+    }
+}
+
+impl CongestionType {
+    fn new(config: &TransportConfig, now: Instant) -> Self {
+        let congestion = config
+            .congestion_controller_factory
+            .clone()
+            .build(now, config.get_initial_mtu());
+
+        if congestion.handle_pacing() {
+            Self::Pacing(congestion)
+        } else {
+            Self::Basic {
+                pacer: Pacer::new(
+                    config.initial_rtt,
+                    congestion.initial_window(),
+                    config.get_initial_mtu(),
+                    now,
+                ),
+                cca: congestion,
+            }
+        }
+    }
+    pub(super) fn on_transmit(
+        &mut self,
+        packet_length: u16,
+        rate_sampler: &RateSampler,
+        packet_number: u64,
+    ) {
+        match self {
+            Self::Basic { pacer, .. } => pacer.on_transmit(packet_length),
+
+            Self::Pacing(cca) => cca.pacing_on_transmit(packet_length, rate_sampler, packet_number),
+        }
+    }
+
+    pub(super) fn delay(
+        &mut self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        now: Instant,
+    ) -> Option<Instant> {
+        match self {
+            Self::Basic { pacer, cca } => {
+                pacer.delay(smoothed_rtt, bytes_to_send, mtu, cca.window(), now)
+            }
+
+            Self::Pacing(cca) => cca.pacing_delay(smoothed_rtt, bytes_to_send, mtu, now),
+        }
+    }
+
+    fn duplicate(&self, smoothed_rtt: Duration, mtu: u16, now: Instant) -> Self {
+        match self {
+            Self::Basic { cca, .. } => Self::Basic {
+                pacer: Pacer::new(smoothed_rtt, cca.window(), mtu, now),
+                cca: cca.clone_box(),
+            },
+            Self::Pacing(cca) => Self::Pacing(cca.clone_box()),
+        }
+    }
+}
 
 /// Description of a particular network path
 pub(super) struct PathData {
@@ -19,9 +115,7 @@ pub(super) struct PathData {
     /// Whether we're enabling ECN on outgoing packets
     pub(super) sending_ecn: bool,
     /// Congestion controller state
-    pub(super) congestion: Box<dyn congestion::Controller>,
-    /// Pacing state
-    pub(super) pacing: Pacer,
+    pub(super) congestion: CongestionType,
     pub(super) challenge: Option<u64>,
     pub(super) challenge_pending: bool,
     /// Whether we're certain the peer can both send and receive on this address
@@ -52,6 +146,14 @@ pub(super) struct PathData {
 
     /// Tag uniquely identifying a path in a connection
     generation: u64,
+
+    /// Rate sampler for the path to help cca
+    pub(crate) rate_sampler: delivery_rate::RateSampler,
+
+    #[cfg(feature = "recv-ts")]
+    pub(crate) ack_recv_timestamps: Option<AckReceiverTimestamp>,
+    #[cfg(feature = "recv-ts")]
+    pub(crate) ack_timestamp_builder: Option<AckTimestampBuilder>,
 }
 
 impl PathData {
@@ -63,21 +165,11 @@ impl PathData {
         now: Instant,
         config: &TransportConfig,
     ) -> Self {
-        let congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
             sending_ecn: true,
-            pacing: Pacer::new(
-                config.initial_rtt,
-                congestion.initial_window(),
-                config.get_initial_mtu(),
-                now,
-            ),
-            congestion,
+            congestion: CongestionType::new(config, now),
             challenge: None,
             challenge_pending: false,
             validated: false,
@@ -104,6 +196,11 @@ impl PathData {
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
             generation,
+            rate_sampler: delivery_rate::RateSampler::new(now),
+            #[cfg(feature = "recv-ts")]
+            ack_recv_timestamps: None,
+            #[cfg(feature = "recv-ts")]
+            ack_timestamp_builder: None,
         }
     }
 
@@ -113,14 +210,14 @@ impl PathData {
         generation: u64,
         now: Instant,
     ) -> Self {
-        let congestion = prev.congestion.clone_box();
         let smoothed_rtt = prev.rtt.get();
         Self {
             remote,
             rtt: prev.rtt,
-            pacing: Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now),
             sending_ecn: true,
-            congestion,
+            congestion: prev
+                .congestion
+                .duplicate(smoothed_rtt, prev.current_mtu(), now),
             challenge: None,
             challenge_pending: false,
             validated: false,
@@ -133,6 +230,11 @@ impl PathData {
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
+            rate_sampler: prev.rate_sampler.clone(),
+            #[cfg(feature = "recv-ts")]
+            ack_recv_timestamps: prev.ack_recv_timestamps.clone(),
+            #[cfg(feature = "recv-ts")]
+            ack_timestamp_builder: prev.ack_timestamp_builder.clone(),
         }
     }
 
@@ -141,10 +243,7 @@ impl PathData {
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
         self.rtt = RttEstimator::new(config.initial_rtt);
-        self.congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+        self.congestion = CongestionType::new(config, now);
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
     }
 

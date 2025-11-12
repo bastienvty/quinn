@@ -60,6 +60,12 @@ macro_rules! apply_params {
             max_ack_delay(MaxAckDelay) = 25,
             /// Maximum number of connection IDs from the peer that an endpoint is willing to store
             active_connection_id_limit(ActiveConnectionIdLimit) = 2,
+
+            /// A variable-length integer indicating the exponent to be used when encoding and
+            /// decoding timestamp delta fields in ACK frames sent by the peer. If this value
+            /// is absent, a default value of 0 is assumed (indicating microsecond precision).
+            /// Values above 20 are invalid.
+            receive_timestamps_exponent(ReceiveTimestampsExponent) = 2,
         }
     };
 }
@@ -110,6 +116,11 @@ macro_rules! make_struct {
             /// This field is initialized only for outgoing `TransportParameters` instances and
             /// is set to `None` for `TransportParameters` received from a peer.
             pub(crate) write_order: Option<[u8; TransportParameterId::SUPPORTED.len()]>,
+
+            /// A variable-length integer indicating that the maximum number of receive timestamps
+            /// the sending endpoint would like to receive in an ACK frame.
+            #[cfg(feature = "recv-ts")]
+            pub(crate) max_receive_timestamps_per_ack: Option<VarInt>,
         }
 
         // We deliberately don't implement the `Default` trait, since that would be public, and
@@ -133,6 +144,8 @@ macro_rules! make_struct {
                     preferred_address: None,
                     grease_transport_parameter: None,
                     write_order: None,
+                    #[cfg(feature = "recv-ts")]
+                    max_receive_timestamps_per_ack: None,
                 }
             }
         }
@@ -180,6 +193,10 @@ impl TransportParameters {
                 order.shuffle(rng);
                 order
             }),
+            #[cfg(feature = "recv-ts")]
+            max_receive_timestamps_per_ack: Some(VarInt(32)),
+            #[cfg(feature = "recv-ts")]
+            receive_timestamps_exponent: VarInt(2),
             ..Self::default()
         }
     }
@@ -380,6 +397,14 @@ impl TransportParameters {
                         w.write(x);
                     }
                 }
+                #[cfg(feature = "recv-ts")]
+                TransportParameterId::MaxReceiveTimestampsPerAck => {
+                    if let Some(x) = self.max_receive_timestamps_per_ack {
+                        w.write_var(id as u64);
+                        w.write_var(x.size() as u64);
+                        w.write(x);
+                    }
+                }
                 id => {
                     macro_rules! write_params {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -477,6 +502,10 @@ impl TransportParameters {
                 },
                 TransportParameterId::MinAckDelayDraft07 => {
                     params.min_ack_delay = Some(r.get().unwrap())
+                }
+                #[cfg(feature = "recv-ts")]
+                TransportParameterId::MaxReceiveTimestampsPerAck => {
+                    params.max_receive_timestamps_per_ack = Some(r.get().unwrap())
                 }
                 _ => {
                     macro_rules! parse {
@@ -640,11 +669,15 @@ pub(crate) enum TransportParameterId {
 
     // https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency#section-10.1
     MinAckDelayDraft07 = 0xFF04DE1B,
+
+    // https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html
+    MaxReceiveTimestampsPerAck = 0xff0a002,
+    ReceiveTimestampsExponent = 0xff0a003,
 }
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 21] = [
+    const SUPPORTED: [Self; 23] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -666,6 +699,8 @@ impl TransportParameterId {
         Self::RetrySourceConnectionId,
         Self::GreaseQuicBit,
         Self::MinAckDelayDraft07,
+        Self::MaxReceiveTimestampsPerAck,
+        Self::ReceiveTimestampsExponent,
     ];
 }
 
@@ -705,6 +740,8 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::RetrySourceConnectionId == id => Self::RetrySourceConnectionId,
             id if Self::GreaseQuicBit == id => Self::GreaseQuicBit,
             id if Self::MinAckDelayDraft07 == id => Self::MinAckDelayDraft07,
+            id if Self::MaxReceiveTimestampsPerAck == id => Self::MaxReceiveTimestampsPerAck,
+            id if Self::ReceiveTimestampsExponent == id => Self::ReceiveTimestampsExponent,
             _ => return Err(()),
         };
         Ok(param)
