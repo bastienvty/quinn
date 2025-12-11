@@ -95,8 +95,6 @@ pub use delivery_rate::RateSampler;
 
 #[cfg(feature = "recv-ts")]
 pub(crate) mod ack_recv_timestamp;
-#[cfg(feature = "recv-ts")]
-pub use ack_recv_timestamp::{AckReceiverTimestamp, AckTimestampInfo, AckTimestampValues};
 
 /// Protocol state and logic for a single QUIC connection
 ///
@@ -1507,21 +1505,12 @@ impl Connection {
             )
         };
 
-        #[cfg(feature = "recv-ts")]
-        if let Some(ack_recv_timestamp) = self.path.ack_recv_timestamps.as_mut() {
-            let timestamps = ack.timestamps();
-            for (pn, ts) in timestamps.collect::<Vec<_>>().into_iter().rev() {
-                if space != SpaceId::Data {
-                    return Err(TransportError::PROTOCOL_VIOLATION(
-                        "timestamps in ack are only allowed in data space",
-                    ));
-                }
-                let ts = ts << self.peer_params.receive_timestamps_exponent.into_inner();
-                ack_recv_timestamp.on_recv(pn, ts);
-            }
-        }
-
         let mut ack_eliciting_acked = false;
+        #[cfg(feature = "recv-ts")]
+        let mut timestamps = ack.timestamps().collect::<Vec<_>>().into_iter().rev();
+        #[cfg(feature = "recv-ts")]
+        let mut next_ts = timestamps.next();
+
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1545,27 +1534,42 @@ impl Connection {
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
-
                 self.path.rate_sampler.update(now, packet, &info);
 
-                self.on_packet_acked(now, info);
+                #[cfg(feature = "recv-ts")]
+                // skip timestamps that are not for newly acked packet
+                let recv_ts = loop {
+                    let Some((pn, ts)) = &next_ts else {
+                        break None;
+                    };
+                    if space != SpaceId::Data {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "timestamps in ack are only allowed in data space",
+                        ));
+                    }
+                    if *pn == packet {
+                        break Some(
+                            *ts << self.peer_params.receive_timestamps_exponent.into_inner(),
+                        );
+                    } else if *pn < packet {
+                        next_ts = timestamps.next();
+                    } else {
+                        break None;
+                    }
+                };
+
+                self.on_packet_acked(
+                    now,
+                    info,
+                    #[cfg(feature = "recv-ts")]
+                    recv_ts,
+                );
             }
         }
 
         self.path.rate_sampler.generate(&self.path.rtt);
 
         let rtt = instant_saturating_sub(now, self.spaces[space].largest_acked_packet_sent);
-
-        #[cfg(feature = "recv-ts")]
-        if let Some(recv) = self.path.ack_recv_timestamps.as_mut() {
-            if space == SpaceId::Data {
-                recv.on_ack_end(
-                    now,
-                    rtt,
-                    self.spaces[space].largest_acked_packet.unwrap_or_default(),
-                );
-            }
-        }
 
         self.path.congestion.on_end_acks_v2(
             now,
@@ -1575,8 +1579,6 @@ impl Connection {
             self.path.in_flight.bytes,
             self.spaces[space].largest_acked_packet,
             &mut self.path.rate_sampler,
-            #[cfg(feature = "recv-ts")]
-            self.path.ack_recv_timestamps.as_mut(),
         );
 
         if new_largest {
@@ -1651,17 +1653,24 @@ impl Connection {
 
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
-    fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
+    fn on_packet_acked(
+        &mut self,
+        now: Instant,
+        info: SentPacket,
+        #[cfg(feature = "recv-ts")] recv_ts: Option<u64>,
+    ) {
         self.remove_in_flight(&info);
         if info.ack_eliciting && self.path.challenge.is_none() {
             // Only pass ACKs to the congestion controller if we are not validating the current
             // path, so as to ignore any ACKs from older paths still coming in.
-            self.path.congestion.on_ack(
+            self.path.congestion.on_ack_v2(
                 now,
                 info.time_sent,
                 info.size.into(),
                 self.app_limited,
                 &self.path.rtt,
+                #[cfg(feature = "recv-ts")]
+                recv_ts,
             );
         }
 
@@ -2567,7 +2576,12 @@ impl Connection {
 
                 let space = &mut self.spaces[SpaceId::Initial];
                 if let Some(info) = space.take(0) {
-                    self.on_packet_acked(now, info);
+                    self.on_packet_acked(
+                        now,
+                        info,
+                        #[cfg(feature = "recv-ts")]
+                        None,
+                    );
                 };
 
                 self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
@@ -3597,9 +3611,6 @@ impl Connection {
 
         #[cfg(feature = "recv-ts")]
         if params.max_receive_timestamps_per_ack.is_some() {
-            self.path
-                .ack_recv_timestamps
-                .get_or_insert_with(AckReceiverTimestamp::default);
             self.path.ack_timestamp_builder.get_or_insert_with(|| {
                 // TODO: This should come from `TransportConfig` if that gets configurable.
                 let shift = TransportParameters::default()

@@ -52,9 +52,6 @@ pub use crate::connection::{
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;
 
-#[cfg(feature = "recv-ts")]
-pub use connection::{AckReceiverTimestamp, AckTimestampInfo, AckTimestampValues};
-
 #[cfg(feature = "rustls")]
 pub use rustls;
 

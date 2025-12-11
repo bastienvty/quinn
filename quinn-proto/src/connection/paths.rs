@@ -16,7 +16,7 @@ use crate::{
 use qlog::events::quic::MetricsUpdated;
 
 #[cfg(feature = "recv-ts")]
-use crate::connection::ack_recv_timestamp::{AckReceiverTimestamp, AckTimestampBuilder};
+use crate::connection::ack_recv_timestamp::AckTimestampBuilder;
 
 /// Abstraction layer for congestion control algorithms that optionally support pacing
 pub(super) enum CongestionType {
@@ -151,8 +151,6 @@ pub(super) struct PathData {
     pub(crate) rate_sampler: delivery_rate::RateSampler,
 
     #[cfg(feature = "recv-ts")]
-    pub(crate) ack_recv_timestamps: Option<AckReceiverTimestamp>,
-    #[cfg(feature = "recv-ts")]
     pub(crate) ack_timestamp_builder: Option<AckTimestampBuilder>,
 }
 
@@ -198,8 +196,6 @@ impl PathData {
             generation,
             rate_sampler: delivery_rate::RateSampler::new(now),
             #[cfg(feature = "recv-ts")]
-            ack_recv_timestamps: None,
-            #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: None,
         }
     }
@@ -231,8 +227,6 @@ impl PathData {
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
             rate_sampler: prev.rate_sampler.clone(),
-            #[cfg(feature = "recv-ts")]
-            ack_recv_timestamps: prev.ack_recv_timestamps.clone(),
             #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: prev.ack_timestamp_builder.clone(),
         }

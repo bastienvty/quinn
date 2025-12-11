@@ -6,9 +6,6 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(feature = "recv-ts")]
-use crate::AckReceiverTimestamp;
-
 mod bbr;
 mod cubic;
 mod new_reno;
@@ -119,6 +116,27 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
+    /// Packet deliveries were confirmed
+    ///
+    /// `app_limited` indicates whether the connection was blocked on outgoing
+    /// application data prior to receiving these acknowledgements.
+    ///
+    /// `recv` is a time reference from the opposite peer (usually a delay from app start) in
+    /// micros sec when the packet was received, None if no information for this packet was
+    /// present in the ack frame
+    #[allow(unused_variables)]
+    fn on_ack_v2(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+        #[cfg(feature = "recv-ts")] recv: Option<u64>,
+    ) {
+        self.on_ack(now, sent, bytes, false, rtt);
+    }
+
     /// Called after on_end_acks when an ACK frame is received if:
     ///     - the ACK latest packet number is > last latest packet number
     ///     - the ACKed frames contain at least one ACK eliciting frame
@@ -132,7 +150,6 @@ pub trait Controller: Send + Sync {
         in_flight: u64,
         largest_packet_num_acked: Option<u64>,
         rate_sampler: &mut RateSampler,
-        #[cfg(feature = "recv-ts")] receiver_timestamps: Option<&mut AckReceiverTimestamp>,
     ) {
         self.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }
@@ -153,7 +170,6 @@ pub trait Controller: Send + Sync {
     ) {
         self.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
     }
-
 
     /// Get the pacing rate for stats
     fn pacing_rate(&self, rtt: Duration) -> u64 {
