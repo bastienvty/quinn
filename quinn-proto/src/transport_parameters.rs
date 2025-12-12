@@ -126,6 +126,8 @@ macro_rules! make_struct {
             ///
             /// If a value is provided, it implies that the endpoint supports Multipath QUIC
             pub(crate) initial_max_path_id: Option<PathId>,
+
+            pub(crate) initial_max_path_skew: Option<VarInt>,
         }
 
         // We deliberately don't implement the `Default` trait, since that would be public, and
@@ -152,6 +154,7 @@ macro_rules! make_struct {
                     #[cfg(feature = "recv-ts")]
                     max_receive_timestamps_per_ack: None,
                     initial_max_path_id: None,
+                    initial_max_path_skew: None,
                 }
             }
         }
@@ -204,6 +207,7 @@ impl TransportParameters {
             #[cfg(feature = "recv-ts")]
             receive_timestamps_exponent: VarInt(2),
             initial_max_path_id: config.max_additional_paths.map(PathId::from),
+            initial_max_path_skew: config.max_skew,
             ..Self::default()
         }
     }
@@ -429,6 +433,13 @@ impl TransportParameters {
                         w.write(x);
                     }
                 }
+                TransportParameterId::InitialMaxPathSkew => {
+                    if let Some(x) = self.initial_max_path_skew {
+                        w.write_var(id as u64);
+                        w.write_var(x.size() as u64);
+                        w.write(x);
+                    }
+                }
                 id => {
                     macro_rules! write_params {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -534,6 +545,9 @@ impl TransportParameters {
                 TransportParameterId::InitialMaxPathId => {
                     params.initial_max_path_id = Some(r.get().unwrap());
                 }
+                TransportParameterId::InitialMaxPathSkew => {
+                    params.initial_max_path_skew = Some(r.get().unwrap());
+                }
                 _ => {
                     macro_rules! parse {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -571,10 +585,6 @@ impl TransportParameters {
                 // min_ack_delay uses microseconds, whereas max_ack_delay uses milliseconds
                 min_ack_delay.0 > params.max_ack_delay.0 * 1_000
             })
-            // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#section-2.1-5
-            || params.initial_max_path_id.is_some_and(|path_id| {
-                path_id > PathId::MAX
-            })
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-8
             || (side.is_server()
                 && (params.original_dst_cid.is_some()
@@ -584,6 +594,11 @@ impl TransportParameters {
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-4.38.1
             || params
                 .preferred_address.is_some_and(|x| x.connection_id.is_empty())
+            // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#section-2.1-5
+            || params.initial_max_path_id.is_some_and(|path_id| {
+                path_id > PathId::MAX
+            })
+            || params.initial_max_path_skew.is_some() && params.initial_max_path_id.is_none()
         {
             return Err(Error::IllegalValue);
         }
@@ -707,11 +722,13 @@ pub(crate) enum TransportParameterId {
 
     // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#transport-parameters
     InitialMaxPathId = 0x0F739BBC1B666D0D,
+
+    InitialMaxPathSkew = 0xFF01D2C3E4,
 }
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 24] = [
+    const SUPPORTED: [Self; 25] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -736,6 +753,7 @@ impl TransportParameterId {
         Self::MaxReceiveTimestampsPerAck,
         Self::ReceiveTimestampsExponent,
         Self::InitialMaxPathId,
+        Self::InitialMaxPathSkew,
     ];
 }
 
@@ -778,6 +796,7 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::MaxReceiveTimestampsPerAck == id => Self::MaxReceiveTimestampsPerAck,
             id if Self::ReceiveTimestampsExponent == id => Self::ReceiveTimestampsExponent,
             id if Self::InitialMaxPathId == id => Self::InitialMaxPathId,
+            id if Self::InitialMaxPathSkew == id => Self::InitialMaxPathSkew,
             _ => return Err(()),
         };
         Ok(param)
@@ -815,9 +834,30 @@ mod test {
             }),
             grease_quic_bit: true,
             min_ack_delay: Some(2_000u32.into()),
-            initial_max_path_id: Some(PathId::MAX),
             ..TransportParameters::default()
         };
+        params.write(&mut buf);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()).unwrap(),
+            params
+        );
+    }
+
+    #[test]
+    fn multipath_coding() {
+        let mut buf = Vec::new();
+        let mut params = TransportParameters {
+            initial_max_path_id: None,
+            initial_max_path_skew: Some(100u32.into()),
+            ..TransportParameters::default()
+        };
+        params.write(&mut buf);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()),
+            Err(Error::IllegalValue)
+        );
+        params.initial_max_path_id = Some(PathId::MAX);
+        buf.clear();
         params.write(&mut buf);
         assert_eq!(
             TransportParameters::read(Side::Client, &mut buf.as_slice()).unwrap(),
