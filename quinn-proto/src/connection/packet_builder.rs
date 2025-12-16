@@ -223,13 +223,6 @@ impl PacketBuilder {
         conn.stats.path.sent_packets += 1;
         conn.reset_keep_alive(now);
 
-        #[cfg(feature = "recv-ts")]
-        if let Some(v) = conn.path.ack_recv_timestamps.as_mut() {
-            if space_id == SpaceId::Data {
-                v.on_sent(exact_number, now);
-            }
-        }
-
         if size != 0 {
             if ack_eliciting {
                 conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
