@@ -4,6 +4,7 @@ use std::{
     io::{self, IoSliceMut},
     mem::{self, MaybeUninit},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    num::NonZeroUsize,
     os::unix::io::AsRawFd,
     sync::{
         Mutex,
@@ -239,8 +240,11 @@ impl UdpSocketState {
     /// This is 1 if the platform doesn't support GSO. Subject to change if errors are detected
     /// while using GSO.
     #[inline]
-    pub fn max_gso_segments(&self) -> usize {
-        self.max_gso_segments.load(Ordering::Relaxed)
+    pub fn max_gso_segments(&self) -> NonZeroUsize {
+        self.max_gso_segments
+            .load(Ordering::Relaxed)
+            .try_into()
+            .expect("must have non zero GSO segments")
     }
 
     /// The number of segments to read when GRO is enabled. Used as a factor to
@@ -349,7 +353,7 @@ fn send(
                 if let Some(libc::EIO) | Some(libc::EINVAL) = e.raw_os_error() {
                     // Prevent new transmits from being scheduled using GSO. Existing GSO transmits
                     // may already be in the pipeline, so we need to tolerate additional failures.
-                    if state.max_gso_segments() > 1 {
+                    if state.max_gso_segments().get() > 1 {
                         crate::log::info!(
                             "`libc::sendmsg` failed with {e}; halting segmentation offload"
                         );

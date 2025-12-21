@@ -415,6 +415,18 @@ impl StreamsState {
         })
     }
 
+    /// What is the next stream that can send data
+    pub(crate) fn next_stream(&self) -> Option<StreamId> {
+        let (stream_id, _priority) = self.pending.peek()?;
+
+        // Validate the stream actually has pending data
+        self.send
+            .get(&stream_id)
+            .and_then(|s| s.as_ref())
+            .filter(|s| !s.is_reset())
+            .map(|_| stream_id)
+    }
+
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
     pub(crate) fn can_send_flow_control(&self, id: StreamId) -> bool {
         self.recv
@@ -424,16 +436,23 @@ impl StreamsState {
             .is_some_and(|s| s.can_send_flow_control())
     }
 
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.queued_streams_stats().1
+    }
+
+    pub(crate) fn stream_pending_bytes(&self, id: StreamId) -> Option<usize> {
+        self.send.get(&id)?.as_ref().map(|s| s.pending.len())
+    }
+
     pub(in crate::connection) fn write_control_frames(
         &mut self,
-        buf: &mut Vec<u8>,
+        buf: &mut impl BufMut,
         pending: &mut Retransmits,
         retransmits: &mut ThinRetransmits,
         stats: &mut FrameStats,
-        max_size: usize,
     ) {
         // RESET_STREAM
-        while buf.len() + frame::ResetStream::SIZE_BOUND < max_size {
+        while buf.remaining_mut() > frame::ResetStream::SIZE_BOUND {
             let (id, error_code) = match pending.reset_stream.pop() {
                 Some(x) => x,
                 None => break,
@@ -457,7 +476,7 @@ impl StreamsState {
         }
 
         // STOP_SENDING
-        while buf.len() + frame::StopSending::SIZE_BOUND < max_size {
+        while buf.remaining_mut() > frame::StopSending::SIZE_BOUND {
             let frame = match pending.stop_sending.pop() {
                 Some(x) => x,
                 None => break,
@@ -476,7 +495,7 @@ impl StreamsState {
         }
 
         // MAX_DATA
-        if pending.max_data && buf.len() + 9 < max_size {
+        if pending.max_data && buf.remaining_mut() > 9 {
             pending.max_data = false;
 
             // `local_max_data` can grow bigger than `VarInt`.
@@ -499,7 +518,7 @@ impl StreamsState {
         }
 
         // MAX_STREAM_DATA
-        while buf.len() + 17 < max_size {
+        while buf.remaining_mut() > 17 {
             let id = match pending.max_stream_data.iter().next() {
                 Some(x) => *x,
                 None => break,
@@ -522,7 +541,7 @@ impl StreamsState {
             let (max, _) = rs.max_stream_data(self.stream_receive_window);
             rs.record_sent_max_stream_data(max);
 
-            trace!(stream = %id, max = max, "MAX_STREAM_DATA");
+            trace!(stream = ?id, max = max, "MAX_STREAM_DATA");
             buf.write(frame::FrameType::MAX_STREAM_DATA);
             buf.write(id);
             buf.write_var(max);
@@ -531,7 +550,7 @@ impl StreamsState {
 
         // MAX_STREAMS
         for dir in Dir::iter() {
-            if !pending.max_stream_id[dir as usize] || buf.len() + 9 >= max_size {
+            if !pending.max_stream_id[dir as usize] || buf.remaining_mut() <= 9 {
                 continue;
             }
 
@@ -556,8 +575,7 @@ impl StreamsState {
 
     pub(crate) fn write_stream_frames(
         &mut self,
-        buf: &mut Vec<u8>,
-        max_buf_size: usize,
+        buf: &mut impl BufMut,
         fair: bool,
     ) -> StreamMetaVec {
         let mut stream_frames = StreamMetaVec::new();
@@ -567,16 +585,10 @@ impl StreamsState {
 
         self.pending.new_round();
 
-        while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
-            if max_buf_size
-                .checked_sub(buf.len() + frame::Stream::SIZE_BOUND)
-                .is_none()
-            {
-                tracing::warn!("Not enough space for STREAM frame header");
-                break;
-            }
-
-            // Peek at the next stream without removing it
+        while buf.remaining_mut() > frame::Stream::SIZE_BOUND {
+            // Pop the stream of the highest priority that currently has pending data. If
+            // the stream still has some pending data left after writing, it will be
+            // reinserted, otherwise not
             let Some((id, priority)) = self.pending.pop() else {
                 break;
             };
@@ -630,7 +642,7 @@ impl StreamsState {
 
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
-            let frame_budget = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
+            let frame_budget = buf.remaining_mut() - 1 - VarInt::size(id.into());
 
             // In DRR mode with fairness, limit transmission to the priority's remaining deficit
             // In non-fair mode, use the full frame budget
@@ -782,6 +794,13 @@ impl StreamsState {
         }
     }
 
+    pub(crate) fn has_retransmit(&self) -> bool {
+        self.send.values().any(|s| {
+            s.as_ref()
+                .is_some_and(|stream| stream.pending.has_retransmit())
+        })
+    }
+
     pub(crate) fn received_max_streams(
         &mut self,
         dir: Dir,
@@ -828,6 +847,7 @@ impl StreamsState {
         {
             if ss.increase_max_data(offset) {
                 if write_limit > 0 {
+                    // debug!(stream = ?id, "stream unblocked by MAX_STREAM_DATA");
                     self.events.push_back(StreamEvent::Writable { id });
                 } else if !ss.connection_blocked {
                     // The stream is still blocked on the connection flow control
@@ -875,6 +895,7 @@ impl StreamsState {
                 // If it's no longer sensible to write to a stream (even to detect an error) then don't
                 // report it.
                 if stream.is_writable() && stream.max_data > stream.offset() {
+                    // debug!(stream = ?id, "stream unblocked by connection flow control");
                     return Some(StreamEvent::Writable { id });
                 }
             }
@@ -1521,7 +1542,7 @@ mod tests {
         high.write(b"high").unwrap();
 
         let mut buf = Vec::with_capacity(40);
-        let meta = server.write_stream_frames(&mut buf, 40, true);
+        let meta = server.write_stream_frames(&mut buf, true);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
         assert_eq!(meta[2].id, id_low);
@@ -1578,8 +1599,8 @@ mod tests {
         };
         high.set_priority(-1).unwrap();
 
-        let mut buf = Vec::with_capacity(1000);
-        let meta = server.write_stream_frames(&mut buf, 40, true);
+        let mut buf = Vec::with_capacity(1000).limit(40);
+        let meta = server.write_stream_frames(&mut buf, true);
 
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
@@ -1587,9 +1608,10 @@ mod tests {
 
         // After requeuing we should end up with 1 priority left
         assert_eq!(server.pending.len(), 1);
+        let mut buf = buf.into_inner();
 
         // Send the remaining data. The initial high priority (now low) is the only one left.
-        let meta = server.write_stream_frames(&mut buf, 1000, true);
+        let meta = server.write_stream_frames(&mut buf, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_high);
         assert!(!server.can_send_stream_data());
@@ -1613,7 +1635,7 @@ mod tests {
         assert_eq!(server.pending.len(), 2);
 
         // Write again, high priority should go first
-        let meta = server.write_stream_frames(&mut buf, 1000, true);
+        let meta = server.write_stream_frames(&mut buf, true);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
@@ -1672,12 +1694,13 @@ mod tests {
 
             // loop until all the streams are written
             loop {
-                let buf_len = buf.len();
-                let meta = server.write_stream_frames(&mut buf, buf_len + 40, fair);
+                let mut buf_chunk = buf.limit(40);
+                let meta = server.write_stream_frames(&mut buf_chunk, fair);
                 if meta.is_empty() {
                     break;
                 }
                 metas.extend(meta);
+                buf = buf_chunk.into_inner();
             }
 
             assert!(!server.can_send_stream_data());
@@ -1704,7 +1727,6 @@ mod tests {
 
     #[test]
     fn diff_stream_priority() {
-        setup_tracing();
         for fair in [true, false] {
             let mut server = make(Side::Server);
             server.set_params(&TransportParameters {
@@ -1755,12 +1777,13 @@ mod tests {
 
             // loop until all the streams are written
             loop {
-                let buf_len = buf.len();
-                let meta = server.write_stream_frames(&mut buf, buf_len + 40, fair);
+                let mut buf_chunk = buf.limit(40);
+                let meta = server.write_stream_frames(&mut buf_chunk, fair);
                 if meta.is_empty() {
                     break;
                 }
                 metas.extend(meta);
+                buf = buf_chunk.into_inner();
             }
 
             assert!(!server.can_send_stream_data());
@@ -1827,10 +1850,11 @@ mod tests {
         let mut buf = Vec::with_capacity(1024);
 
         // Write the first chunk of stream_a
-        let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + 40, false);
+        let mut buf_chunk = buf.limit(40);
+        let meta = server.write_stream_frames(&mut buf_chunk, false);
         assert!(!meta.is_empty());
         metas.extend(meta);
+        buf = buf_chunk.into_inner();
 
         // Queue stream_c which has higher priority
         let mut stream_c = SendStream {
@@ -1844,12 +1868,13 @@ mod tests {
 
         // loop until all the streams are written
         loop {
-            let buf_len = buf.len();
-            let meta = server.write_stream_frames(&mut buf, buf_len + 40, false);
+            buf_chunk = buf.limit(40);
+            let meta = server.write_stream_frames(&mut buf_chunk, false);
             if meta.is_empty() {
                 break;
             }
             metas.extend(meta);
+            buf = buf_chunk.into_inner();
         }
 
         assert!(!server.can_send_stream_data());
@@ -2464,12 +2489,13 @@ mod tests {
 
         // We add 200 bytes of buffer space per round
         let max_size = 200;
-        let buf_len = buf.len();
+        let mut buf_chunk = buf.limit(max_size);
 
         // 1st round, we expect: high1, medium1, default1 to send => 75 + 62 + 50 => 187 >= 200 - 25
         // 25 is the STREAM_BOUND overhead we reserve to avoid going over the limit
         // There is not engough space for bulk, it will carry its deficit forward (x2)
-        let meta = server.write_stream_frames(&mut buf, buf_len + max_size, true);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         assert_eq!(meta.len(), 3);
         assert_eq!(meta[0].id, id_high1);
@@ -2477,8 +2503,9 @@ mod tests {
         assert_eq!(meta[2].id, id_default1);
 
         // 2nd round: bulk, high2, medium2 => (25*2) + 75 + 62 => 187 >= 200 - 25
-        let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + max_size, true);
+        buf_chunk = buf.limit(max_size);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         assert_eq!(meta.len(), 3);
         assert_eq!(meta[0].id, id_bulk);
@@ -2497,8 +2524,9 @@ mod tests {
 
         // Third round: default2, high1 (done), high2 => (50*2) + 75 = 175 >= 200 - 25
         // No medium => deficit x2
-        let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + max_size, true);
+        buf_chunk = buf.limit(max_size);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         assert_eq!(meta.len(), 3);
         assert_eq!(meta[0].id, id_default2);
@@ -2515,8 +2543,9 @@ mod tests {
 
         // 4th round: medium1 (done), medium2, default1 => (62*2) + 50 = ~175 >= 200 - 25 (some header overhead)
         // no high => deficit x2
-        let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + max_size, true);
+        buf_chunk = buf.limit(max_size);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         assert_eq!(meta.len(), 3);
         assert_eq!(meta[0].id, id_medium1);
@@ -2534,8 +2563,9 @@ mod tests {
         // 5th round: high2 (done), medium2, default2, medium2 => 25 + 62 + 50 + 45 >= 200 - 25
         // medium2 should be called twice (and fill the buffer) as there is a rotation since all
         // priorities left have no more deficit available
-        let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + max_size, true);
+        buf_chunk = buf.limit(max_size);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         assert_eq!(meta.len(), 4);
         assert_eq!(meta[0].id, id_high2);
@@ -2552,8 +2582,9 @@ mod tests {
         assert_eq!(server.pending.len(), 3);
 
         // 6th round: default1, medium2 (done), default2 (done), default1 => 50 + 45 + 50 + 35 >= 200 - 25
-        let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + max_size, true);
+        buf_chunk = buf.limit(max_size);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         assert_eq!(meta.len(), 4);
         assert_eq!(meta[0].id, id_default1);
@@ -2578,8 +2609,9 @@ mod tests {
 
         // 7th round: default1 => 200 >= 200 - 25
         // last stream left, can use more than its deficit available
-        let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + max_size, true);
+        buf_chunk = buf.limit(max_size);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_default1);
@@ -2592,8 +2624,8 @@ mod tests {
         );
 
         // 8th round: default1 (done)
-        let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + max_size, true);
+        buf_chunk = buf.limit(max_size);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
 
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_default1);
@@ -2651,15 +2683,17 @@ mod tests {
 
         let mut buf = Vec::with_capacity(1000);
         // As the stream a does not require all its quantum, stream c gets to send the remaining data
-        let meta = server.write_stream_frames(&mut buf, 90, true);
+        let mut buf_chunk = buf.limit(90);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_a); // 50 bytes
         assert_eq!(meta[1].id, id_c); // 25 bytes
         assert_eq!(server.pending.len(), 2);
 
-        let buf_len = buf.len();
-        let meta2 = server.write_stream_frames(&mut buf, buf_len + 500, true);
+        buf_chunk = buf.limit(500);
+        let meta2 = server.write_stream_frames(&mut buf_chunk, true);
 
         assert_eq!(meta2.len(), 4);
         assert_eq!(meta2[0].id, id_b); // 50 bytes
@@ -2716,7 +2750,9 @@ mod tests {
 
         // First call: streams write in one round but with not enough buffer for both
         // the deficit of stream B should be carried forward and served first in the next round
-        let meta = server.write_stream_frames(&mut buf, 60, true);
+        let mut buf_chunk = buf.limit(60);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         // Verify that only stream a got served
         let a_wrote = meta.iter().any(|m| m.id == id_a);
@@ -2725,9 +2761,10 @@ mod tests {
         assert!(a_wrote, "Stream A should write");
         assert!(!b_wrote, "Stream B should have not written yet");
 
-        let buf_len = buf.len();
         // Second call, stream B can write up to twice its quantum (25*2 = 50) and do it first due to RR
-        let meta = server.write_stream_frames(&mut buf, buf_len + 100, true);
+        buf_chunk = buf.limit(100);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
 
         let a_wrote = meta.iter().any(|m| m.id == id_a);
         let b_wrote = meta.iter().any(|m| m.id == id_b);
@@ -2739,9 +2776,9 @@ mod tests {
         assert_eq!(meta[0].offsets.end, 50);
         assert_eq!(server.pending.len(), 1);
 
-        let buf_len = buf.len();
         // Third call, stream B is done, stream A should write remaining data
-        let meta = server.write_stream_frames(&mut buf, buf_len + 500, true);
+        buf_chunk = buf.limit(500);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
         tracing::debug!("Sent metas: {:?}", meta);
 
         // No more pending data, stream A should have sent remaining data
@@ -2779,8 +2816,7 @@ mod tests {
         .unwrap();
 
         let mut buf = Vec::with_capacity(1000);
-        let buf_cap = buf.capacity();
-        let meta = server.write_stream_frames(&mut buf, buf_cap, true);
+        let meta = server.write_stream_frames(&mut buf, true);
 
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_a);
@@ -2830,8 +2866,7 @@ mod tests {
         let mut metas = vec![];
         let mut buf = Vec::with_capacity(2000);
         loop {
-            let buf_cap = buf.capacity();
-            let meta = server.write_stream_frames(&mut buf, buf_cap, true);
+            let meta = server.write_stream_frames(&mut buf, true);
             if meta.is_empty() {
                 break;
             }

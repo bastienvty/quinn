@@ -5,6 +5,7 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Waker, ready},
@@ -542,6 +543,22 @@ impl Connection {
             path_id,
             conn: self.0.clone(),
             validation_rx: rx,
+        })
+    }
+
+    /// Access an existing path by its [`PathId`]
+    pub fn path(&self, path_id: PathId) -> Result<Path, PathError> {
+        let state = self.0.state.lock("path");
+        if let Some(ref e) = state.error {
+            return Err(PathError::ConnectionLost(e.clone()));
+        }
+        if !state.inner.paths().contains(&path_id) {
+            return Err(PathError::NotFound);
+        }
+        drop(state);
+        Ok(Path {
+            id: path_id,
+            conn: self.0.clone(),
         })
     }
 
@@ -1471,21 +1488,17 @@ impl State {
             .iter()
             .next()
             .map(|(_, socket)| socket.max_transmit_segments())
-            .unwrap_or(1)
+            .unwrap_or(NonZeroUsize::MIN)
             .min(MAX_TRANSMIT_SEGMENTS);
 
+        let mut transmit_iter = self.inner.poll_transmit_iter(now, max_datagrams);
+
         loop {
-            // Retry the last transmit, or get a new one.
             let t = match self.buffered_transmit.take() {
                 Some(t) => t,
                 None => {
                     self.send_buffer.clear();
-                    self.send_buffer
-                        .reserve(self.inner.current_max_mtu() as usize);
-                    match self
-                        .inner
-                        .poll_transmit(now, max_datagrams, &mut self.send_buffer)
-                    {
+                    match transmit_iter.poll_transmit(&mut self.send_buffer) {
                         Some(t) => {
                             transmits += match t.segment_size {
                                 None => 1,
@@ -1539,7 +1552,7 @@ impl State {
             }
 
             if transmits >= MAX_TRANSMIT_DATAGRAMS {
-                tracing::debug!("transmit limit reached: {} datagrams sent", transmits);
+                // tracing::debug!("transmit limit reached: {} datagrams sent", transmits);
                 // TODO: What isn't ideal here yet is that if we don't poll all
                 // datagrams that could be sent we don't go into the `app_limited`
                 // state and CWND continues to grow until we get here the next time.
@@ -1623,7 +1636,11 @@ impl State {
                 ConnectionLost { reason } => {
                     self.terminate(reason, shared);
                 }
-                Stream(StreamEvent::Writable { id }) => wake_stream(id, &mut self.blocked_writers),
+                Stream(StreamEvent::Writable { id }) => {
+                    tracing::debug!("waking writable stream {}", id);
+
+                    wake_stream(id, &mut self.blocked_writers)
+                }
                 Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
                     shared.stream_incoming[Dir::Uni as usize].notify_waiters();
                 }
@@ -1895,14 +1912,14 @@ pub enum SendDatagramError {
 /// This limits the amount of CPU resources consumed by datagram generation,
 /// and allows other tasks (like receiving ACKs) to run in between.
 // TODO(@bastienvty): Would need adaptation with MPQUIC I think
-const MAX_TRANSMIT_DATAGRAMS: usize = 1000;
+const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 
 /// The maximum amount of datagrams that are sent in a single transmit
 ///
 /// This can be lower than the maximum platform capabilities, to avoid excessive
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: usize = 10;
+const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(10).expect("known");
 
 /// Maximum number of path events that can be buffered
 ///

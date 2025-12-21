@@ -151,7 +151,7 @@ impl SendStream {
         let result = match write_fn(&mut conn.inner.send_stream(self.stream)) {
             Ok(result) => result,
             Err(Blocked) => {
-                // tracing::debug!("SendStream {} blocked on write", self.stream);
+                tracing::debug!("SendStream {:?} blocked on write", self.stream);
                 conn.blocked_writers.insert(self.stream, cx.waker().clone());
                 return Poll::Pending;
             }

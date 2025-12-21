@@ -1,19 +1,27 @@
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use rand::Rng;
 use tracing::{debug, trace, trace_span};
 
 use super::{Connection, SentFrames, spaces::SentPacket};
 use crate::{
-    ConnectionId, Instant, TransportError, TransportErrorCode,
-    connection::{ConnectionSide, PathId},
+    ConnectionId, Instant, MIN_INITIAL_SIZE, TransportError, TransportErrorCode,
+    connection::{ConnectionSide, PathId, TransmitBuf},
     frame::{self, Close},
     packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
 };
 
-pub(super) struct PacketBuilder {
-    pub(super) datagram_start: usize,
+/// QUIC packet builder
+///
+/// This allows building QUIC packets: it takes care of writing the header, allows writing
+/// frames and on [`PacketBuilder::finish`] (or [`PacketBuilder::finish_and_track`]) it
+/// encrypts the packet so it is ready to be sent on the wire.
+///
+/// The builder manages the write buffer into which the packet is written, and directly
+/// implements [`BufMut`] to write frames into the packet.
+pub(super) struct PacketBuilder<'a, 'b> {
+    pub(super) buf: &'a mut TransmitBuf<'b>,
     pub(super) epoch: Epoch,
-    pub(super) path_id: PathId,
+    path_id: PathId,
     pub(super) partial_encode: PartialEncode,
     pub(super) ack_eliciting: bool,
     pub(super) exact_number: u64,
@@ -21,14 +29,11 @@ pub(super) struct PacketBuilder {
     /// Smallest absolute position in the associated buffer that must be occupied by this packet's
     /// frames
     pub(super) min_size: usize,
-    /// Largest absolute position in the associated buffer that may be occupied by this packet's
-    /// frames
-    pub(super) max_size: usize,
     pub(super) tag_len: usize,
     pub(super) _span: tracing::span::EnteredSpan,
 }
 
-impl PacketBuilder {
+impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// Write a new packet header to `buffer` and determine the packet's properties
     ///
     /// Marks the connection drained and returns `None` if the confidentiality limit would be
@@ -38,12 +43,13 @@ impl PacketBuilder {
         epoch: Epoch,
         path_id: PathId,
         dst_cid: ConnectionId,
-        buffer: &mut Vec<u8>,
-        buffer_capacity: usize,
-        datagram_start: usize,
+        buffer: &'a mut TransmitBuf<'b>,
         ack_eliciting: bool,
         conn: &mut Connection,
-    ) -> Option<Self> {
+    ) -> Option<Self>
+    where
+        'b: 'a,
+    {
         let version = conn.version;
         // Initiate key update if we're approaching the confidentiality limit
         // Do one time `ensure_pns` to make sure the PNS exists and so that all the next
@@ -138,7 +144,7 @@ impl PacketBuilder {
         };
         let partial_encode = header.encode(buffer);
         if conn.peer_params.grease_quic_bit && conn.rng.random() {
-            buffer[partial_encode.start] ^= FIXED_BIT;
+            buffer.as_mut_slice()[partial_encode.start] ^= FIXED_BIT;
         }
 
         let (sample_size, tag_len) = if let Some(ref crypto) = space.crypto {
@@ -165,18 +171,17 @@ impl PacketBuilder {
             buffer.len() + (sample_size + 4).saturating_sub(number.len() + tag_len),
             partial_encode.start + dst_cid.len() + 6,
         );
-        let max_size = buffer_capacity - tag_len;
+        let max_size = buffer.datagram_max_offset() - tag_len;
         debug_assert!(max_size >= min_size);
 
         Some(Self {
-            datagram_start,
+            buf: buffer,
             epoch,
             path_id,
             partial_encode,
             exact_number,
             short_header: header.is_short(),
             min_size,
-            max_size,
             tag_len,
             ack_eliciting,
             _span: span,
@@ -191,22 +196,38 @@ impl PacketBuilder {
         // already.
         self.min_size = Ord::max(
             self.min_size,
-            self.datagram_start + (min_size as usize) - self.tag_len,
+            self.buf.datagram_start_offset() + (min_size as usize) - self.tag_len,
         );
     }
 
+    /// Returns a writable buffer limited to the remaining frame space
+    ///
+    /// The [`BufMut::remaining_mut`] call on the returned buffer indicates the amount of
+    /// space available to write QUIC frames into.
+    // In rust 1.82 we can use `-> impl BufMut + use<'_, 'a, 'b>`
+    pub(super) fn frame_space_mut(&mut self) -> bytes::buf::Limit<&mut TransmitBuf<'b>> {
+        self.buf.limit(self.frame_space_remaining())
+    }
+
     pub(super) fn finish_and_track(
-        self,
+        mut self,
         now: Instant,
         conn: &mut Connection,
         sent: SentFrames,
-        buffer: &mut Vec<u8>,
+        pad_datagram: PadDatagram,
     ) {
+        match pad_datagram {
+            PadDatagram::No => (),
+            PadDatagram::ToSize(size) => self.pad_to(size),
+            PadDatagram::ToSegmentSize => self.pad_to(self.buf.segment_size() as u16),
+            PadDatagram::ToMinMtu => self.pad_to(MIN_INITIAL_SIZE),
+        }
+
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
         let epoch = self.epoch;
         let path_id = self.path_id;
-        let (size, padded) = self.finish(conn, now, buffer);
+        let (size, padded) = self.finish(conn, now);
 
         let size = match padded || ack_eliciting {
             true => size as u16,
@@ -266,16 +287,16 @@ impl PacketBuilder {
     }
 
     /// Encrypt packet, returning the length of the packet and whether padding was added
-    pub(super) fn finish(
-        self,
-        conn: &mut Connection,
-        now: Instant,
-        buffer: &mut Vec<u8>,
-    ) -> (usize, bool) {
-        let pad = buffer.len() < self.min_size;
+    pub(super) fn finish(self, conn: &mut Connection, now: Instant) -> (usize, bool) {
+        debug_assert!(
+            self.buf.len() <= self.buf.datagram_max_offset() - self.tag_len,
+            "packet exceeds maximum size"
+        );
+        let pad = self.buf.len() < self.min_size;
         if pad {
-            trace!("PADDING * {}", self.min_size - buffer.len());
-            buffer.resize(self.min_size, 0);
+            let padding = self.min_size - self.buf.len();
+            trace!("PADDING * {}", padding);
+            self.buf.put_bytes(0, padding);
         }
 
         let space = &conn.spaces[self.epoch];
@@ -294,9 +315,9 @@ impl PacketBuilder {
             "Mismatching crypto tag len"
         );
 
-        buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
+        self.buf.put_bytes(0, packet_crypto.tag_len());
         let encode_start = self.partial_encode.start;
-        let packet_buf = &mut buffer[encode_start..];
+        let packet_buf = &mut self.buf.as_mut_slice()[encode_start..];
         self.partial_encode.finish(
             conn.multipath_enabled().then_some(self.path_id),
             packet_buf,
@@ -304,16 +325,74 @@ impl PacketBuilder {
             Some((self.exact_number, packet_crypto)),
         );
 
-        let len = buffer.len() - encode_start;
+        let packet_len = self.buf.len() - encode_start;
+        trace!(size = %packet_len, short_header = %self.short_header, "wrote packet");
         conn.config.qlog_sink.emit_packet_sent(
             self.exact_number,
-            len,
+            packet_len,
             self.epoch,
             self.epoch == Epoch::Data && conn.spaces[Epoch::Data].crypto.is_none(),
             now,
             conn.orig_rem_cid,
         );
 
-        (len, pad)
+        (packet_len, pad)
+    }
+
+    /// The number of additional bytes the current packet would take up if it was finished now
+    ///
+    /// This will include any padding which is required to make the size large enough to be
+    /// encrypted correctly.
+    pub(super) fn predict_packet_end(&self) -> usize {
+        self.buf.len().max(self.min_size) + self.tag_len - self.buf.len()
+    }
+
+    /// Returns the remaining space in the packet that can be taken up by QUIC frames
+    ///
+    /// This leaves space in the datagram for the cryptographic tag that needs to be written
+    /// when the packet is finished.
+    pub(super) fn frame_space_remaining(&self) -> usize {
+        let max_offset = self.buf.datagram_max_offset() - self.tag_len;
+        max_offset.saturating_sub(self.buf.len())
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+pub(super) enum PadDatagram {
+    /// Do not pad the datagram
+    No,
+    /// To a specific size
+    ToSize(u16),
+    /// Pad to the current MTU/segment size
+    ///
+    /// For the first datagram in a transmit the MTU is the same as the
+    /// [`TransmitBuf::segment_size`].
+    ToSegmentSize,
+    /// Pad to [`MIN_INITIAL_SIZE`], the minimal QUIC MTU of 1200 bytes
+    ToMinMtu,
+}
+
+impl std::ops::BitOrAssign for PadDatagram {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = *self | rhs;
+    }
+}
+
+impl std::ops::BitOr for PadDatagram {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        match (self, rhs) {
+            (Self::No, rhs) => rhs,
+            (Self::ToSize(size), Self::No) => Self::ToSize(size),
+            (Self::ToSize(a), Self::ToSize(b)) => Self::ToSize(a.max(b)),
+            (Self::ToSize(_), Self::ToSegmentSize) => Self::ToSegmentSize,
+            (Self::ToSize(_), Self::ToMinMtu) => Self::ToMinMtu,
+            (Self::ToSegmentSize, Self::No) => Self::ToSegmentSize,
+            (Self::ToSegmentSize, Self::ToSize(_)) => Self::ToSegmentSize,
+            (Self::ToSegmentSize, Self::ToSegmentSize) => Self::ToSegmentSize,
+            (Self::ToSegmentSize, Self::ToMinMtu) => Self::ToMinMtu,
+            (Self::ToMinMtu, _) => Self::ToMinMtu,
+        }
     }
 }

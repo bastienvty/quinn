@@ -66,12 +66,12 @@ impl Send {
         }
         let budget = self.max_data - self.pending.offset();
         if budget == 0 {
-            // tracing::debug!(
-            //     connection_blocked = self.connection_blocked,
-            //     max_data = self.max_data,
-            //     data_sent = self.pending.offset(),
-            //     "write blocked by stream-level flow control"
-            // );
+            tracing::debug!(
+                connection_blocked = self.connection_blocked,
+                max_data = self.max_data,
+                data_sent = self.pending.offset(),
+                "write blocked by stream-level flow control"
+            );
             return Err(WriteError::Blocked);
         }
         let mut limit = limit.min(budget) as usize;

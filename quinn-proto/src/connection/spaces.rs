@@ -152,6 +152,11 @@ impl PacketSpace {
         }
     }
 
+    /// Whether there is anything to send in this space
+    ///
+    /// For the data space [`Connection::can_send_1rtt`] also needs to be consulted.
+    ///
+    /// [`Connection::can_send_1rtt`]: super::Connection::can_send_1rtt
     pub(super) fn can_send(
         &self,
         path_id: PathId,
@@ -161,11 +166,14 @@ impl PacketSpace {
         let Some(pns) = self.pns(path_id) else {
             return SendableFrames::empty();
         };
+        let acks = self.pns.values().any(|pns| pns.pending_acks.can_send());
+
+        let path_exclusive = pns.ping_pending.contains(&path_id) || pns.immediate_ack_pending;
 
         SendableFrames {
-            acks: pns.pending_acks.can_send(),
-            other: !is_backup && !self.pending.is_empty(streams),
-            path_exclusive: pns.ping_pending.contains(&path_id) || pns.immediate_ack_pending,
+            acks,
+            other: !is_backup && !self.pending.is_empty(streams) || path_exclusive,
+            path_exclusive,
         }
     }
 }
@@ -222,7 +230,19 @@ pub(super) struct PacketNumberSpace {
     pub(super) loss_time: Option<Instant>,
     /// Number of tail loss probes to send
     pub(super) loss_probes: u32,
+    /// Paths for which a PING frame should be sent
     pub(super) ping_pending: FxHashSet<PathId>,
+    /// Whether an IMMEDIATE_ACK frame should be sent in the next packet
+    ///
+    /// When set, the next packet on this path will include an IMMEDIATE_ACK frame,
+    /// requesting the peer to acknowledge without delay. This is used for:
+    /// - Tail loss probes: to quickly detect if probed data was lost
+    /// - MTU probes: to get fast feedback on path MTU discovery
+    /// - Explicit requests via [`Connection::immediate_ack`]
+    ///
+    /// Requires the peer to support the ACK Frequency extension.
+    ///
+    /// [`Connection::immediate_ack`]: super::Connection::immediate_ack
     pub(super) immediate_ack_pending: bool,
     /// Number of packets sent in the current key phase
     pub(super) sent_with_keys: u64,
@@ -333,16 +353,13 @@ impl PacketNumberSpace {
     }
 
     pub(super) fn peek(&self) -> u64 {
-        match &self.pn_filter {
-            Some(filter) => {
-                let n = self.next_packet_number;
-                if n != filter.next_skipped_packet_number {
-                    return n;
-                }
-                n + 1
+        let pn = self.next_packet_number;
+        if let Some(ref filter) = self.pn_filter {
+            if pn == filter.next_skipped_packet_number {
+                return pn + 1;
             }
-            None => self.next_packet_number,
         }
+        pn
     }
 
     pub(super) fn check_ack(
@@ -468,7 +485,7 @@ pub(super) struct SentPacket {
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
     /// The largest packet number acknowledged by this packet
-    pub(super) largest_acked: Option<u64>,
+    pub(super) largest_acked: FxHashMap<PathId, u64>,
     /// Data which needs to be retransmitted in case the packet is lost.
     /// The data is boxed to minimize `SentPacket` size for the typical case of
     /// packets only containing ACKs and STREAM frames.
@@ -770,8 +787,15 @@ impl Dedup {
 /// Indicates which data is available for sending
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct SendableFrames {
+    /// Whether there ACK frames to send, these are not ack-eliciting
     pub(super) acks: bool,
+    /// Whether there are any other frames to send, these are ack-eliciting
     pub(super) other: bool,
+    /// Whether there are frames to send, which can only be sent on the path queried
+    ///
+    /// These are ack-eliciting, and a subset of [`SendableFrames::other`].  This is useful
+    /// for QUIC-MULTIPATH, which may desire not to send any frames on a backup path, which
+    /// can also be sent on an active path.
     pub(super) path_exclusive: bool,
 }
 
@@ -858,6 +882,10 @@ impl PendingAcks {
 
     pub(super) fn set_immediate_ack_required(&mut self) {
         self.immediate_ack_required = true;
+    }
+
+    pub(super) fn immediate_ack_required(&self) -> bool {
+        self.immediate_ack_required
     }
 
     pub(super) fn on_max_ack_delay_timeout(&mut self) {

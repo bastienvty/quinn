@@ -1,7 +1,5 @@
-use crate::{
-    PathId, RttEstimator,
-    scheduler::{PacketScheduler, PacketSchedulerFactory},
-};
+use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
+use crate::{PathId, connection::StreamsState};
 use std::sync::Arc;
 
 /// A packet scheduler that cycles through available paths in round-robin fashion.
@@ -21,13 +19,13 @@ impl RoundRobinScheduler {
 }
 
 impl PacketScheduler for RoundRobinScheduler {
-    fn schedule(&mut self, paths: Vec<(PathId, &RttEstimator)>) -> Result<PathId, ()> {
+    fn schedule(&mut self, paths: &[SchedulerPathInfo], _streams: &StreamsState) -> Option<PathId> {
         if paths.is_empty() {
-            return Err(());
+            return None;
         }
 
         self.last_path_index = (self.last_path_index + 1) % paths.len();
-        Ok(paths[self.last_path_index].0)
+        Some(paths[self.last_path_index].path_id)
     }
 }
 

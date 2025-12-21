@@ -87,6 +87,15 @@ impl Path {
             .remote_path_status(self.id)
     }
 
+    /// Send a ping on this path.
+    pub fn ping(&self) {
+        self.conn
+            .state
+            .lock("ping_path")
+            .inner
+            .ping_on_path(self.id);
+    }
+
     /// Close this path.
     pub async fn close(&self) -> Result<TransportErrorCode, ClosePathError> {
         let path_id = self.id;

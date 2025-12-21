@@ -517,6 +517,31 @@ impl PendingStreamsQueue {
         self.next = Some((id, priority));
     }
 
+    /// Peek at the next stream without removing it from the queue
+    fn peek(&self) -> Option<(StreamId, i32)> {
+        // Check pre-selected next stream first
+        if let Some((id, priority)) = self.next {
+            return Some((id, priority));
+        }
+
+        if self.streams.is_empty() {
+            return None;
+        }
+
+        let num_priorities = self.streams.len();
+        for offset in 0..num_priorities {
+            let idx = (self.priority_round_robin_idx + offset) % num_priorities;
+
+            if let Some((&priority, queue)) = self.streams.iter().rev().nth(idx) {
+                if let Some(&stream_id) = queue.front() {
+                    return Some((stream_id, priority));
+                }
+            }
+        }
+
+        None
+    }
+
     /// Pop the next stream in round-robin order across priorities
     /// Returns the stream ID and its priority, or None if no streams are pending
     fn pop(&mut self) -> Option<(StreamId, i32)> {

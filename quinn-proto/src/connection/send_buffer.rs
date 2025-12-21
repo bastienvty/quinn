@@ -163,6 +163,10 @@ impl SendBuffer {
         self.retransmits.insert(range);
     }
 
+    pub(super) fn has_retransmit(&self) -> bool {
+        !self.retransmits.is_empty()
+    }
+
     pub(super) fn retransmit_all_for_0rtt(&mut self) {
         debug_assert_eq!(self.offset, self.unacked_len as u64);
         self.unsent = 0;

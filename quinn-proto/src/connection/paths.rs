@@ -488,7 +488,7 @@ impl RecoveryMetrics {
 }
 
 /// RTT estimation for a particular network path
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub struct RttEstimator {
     /// The most recent RTT measurement made when receiving an ack for a previously unacked packet
     latest: Duration,
@@ -518,6 +518,11 @@ impl RttEstimator {
     /// The lastest raw RTT.
     pub fn latest(&self) -> Duration {
         self.latest
+    }
+
+    /// The RTT variance.
+    pub fn var(&self) -> Duration {
+        self.var
     }
 
     /// Conservative estimate of RTT
