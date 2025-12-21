@@ -141,7 +141,9 @@ impl RecvStream<'_> {
             hash_map::Entry::Occupied(s) => s,
             hash_map::Entry::Vacant(_) => return Err(ClosedStream { _private: () }),
         };
-        let stream = get_or_insert_recv(self.state.stream_receive_window)(entry.get_mut());
+        let stream = get_or_insert_recv(self.state.stream_receive_window, self.state.max_path_skew)(
+            entry.get_mut(),
+        );
 
         let (read_credits, stop_sending) = stream.stop()?;
         if stop_sending.should_transmit() {
@@ -255,7 +257,7 @@ impl<'a> SendStream<'a> {
             .ok_or(WriteError::ClosedStream)?;
 
         if limit == 0 {
-            trace!(
+            tracing::debug!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"
             );
@@ -387,6 +389,45 @@ impl<'a> SendStream<'a> {
             .ok_or(ClosedStream { _private: () })?;
 
         Ok(stream.as_ref().map(|s| s.priority).unwrap_or_default())
+    }
+
+    /// Set the anchor path for this stream.
+    ////
+    /// If set, the path scheduler will preferentially schedule this stream's data
+    /// on the specified path.
+    //// If not set, the stream has no path preference and may use any available path.
+    pub fn set_anchor(&mut self, path_id: crate::PathId) -> Result<(), ClosedStream> {
+        let max_send_data = self.state.max_send_data(self.id);
+        if self.state.max_path_skew(self.id).is_none() {
+            return Err(ClosedStream { _private: () });
+        }
+        let stream = self
+            .state
+            .send
+            .get_mut(&self.id)
+            .map(get_or_insert_send(max_send_data))
+            .ok_or(ClosedStream { _private: () })?;
+
+        stream.anchor_path = Some(path_id);
+        Ok(())
+    }
+
+    /// Get the current anchor path for this stream.
+    ///
+    /// Returns `None` if no anchor has been set.
+    pub fn anchor(&mut self) -> Result<Option<crate::PathId>, ClosedStream> {
+        let max_send_data = self.state.max_send_data(self.id);
+        if self.state.max_path_skew(self.id).is_none() {
+            return Err(ClosedStream { _private: () });
+        }
+        let stream = self
+            .state
+            .send
+            .get_mut(&self.id)
+            .map(get_or_insert_send(max_send_data))
+            .ok_or(ClosedStream { _private: () })?;
+
+        Ok(stream.anchor_path)
     }
 }
 

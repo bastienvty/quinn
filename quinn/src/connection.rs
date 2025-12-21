@@ -1539,6 +1539,7 @@ impl State {
             }
 
             if transmits >= MAX_TRANSMIT_DATAGRAMS {
+                tracing::debug!("transmit limit reached: {} datagrams sent", transmits);
                 // TODO: What isn't ideal here yet is that if we don't poll all
                 // datagrams that could be sent we don't go into the `app_limited`
                 // state and CWND continues to grow until we get here the next time.
@@ -1893,7 +1894,8 @@ pub enum SendDatagramError {
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
 /// and allows other tasks (like receiving ACKs) to run in between.
-const MAX_TRANSMIT_DATAGRAMS: usize = 20;
+// TODO(@bastienvty): Would need adaptation with MPQUIC I think
+const MAX_TRANSMIT_DATAGRAMS: usize = 1000;
 
 /// The maximum amount of datagrams that are sent in a single transmit
 ///

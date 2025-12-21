@@ -2,6 +2,7 @@ use std::{
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
+    time::{Duration, Instant},
 };
 
 use bytes::BufMut;
@@ -137,6 +138,8 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
+
+    pub(super) max_path_skew: Option<u64>,
 }
 
 impl StreamsState {
@@ -181,6 +184,7 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
+            max_path_skew: None,
         };
 
         for dir in Dir::iter() {
@@ -205,6 +209,7 @@ impl StreamsState {
                 s.max_data = params.initial_max_stream_data_bidi_local.into();
             }
         }
+        self.max_path_skew = params.initial_max_path_skew.map(|v| v.into());
     }
 
     /// Ensure we have space for at least a full flow control window of remotely-initiated streams
@@ -254,6 +259,9 @@ impl StreamsState {
         &mut self,
         frame: frame::Stream,
         payload_len: usize,
+        path_id: crate::PathId,
+        rtt: Duration,
+        now: Instant,
     ) -> Result<ShouldTransmit, TransportError> {
         let id = frame.id;
         self.validate_receive_id(id).map_err(|e| {
@@ -261,11 +269,10 @@ impl StreamsState {
             e
         })?;
 
-        let rs = match self
-            .recv
-            .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
-        {
+        let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(
+            self.stream_receive_window,
+            self.max_path_skew,
+        )) {
             Some(rs) => rs,
             None => {
                 trace!("dropping frame for closed stream");
@@ -278,8 +285,15 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
-        let (new_bytes, closed) =
-            rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
+        let (new_bytes, closed) = rs.ingest(
+            frame,
+            payload_len,
+            self.data_recvd,
+            self.local_max_data,
+            path_id,
+            rtt,
+            now,
+        )?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
@@ -315,11 +329,10 @@ impl StreamsState {
             e
         })?;
 
-        let rs = match self
-            .recv
-            .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
-        {
+        let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(
+            self.stream_receive_window,
+            self.max_path_skew,
+        )) {
             Some(stream) => stream,
             None => {
                 trace!("received RESET_STREAM on closed stream");
@@ -1026,6 +1039,19 @@ impl StreamsState {
         }
     }
 
+    pub(super) fn max_path_skew(&self, id: StreamId) -> Option<std::time::Duration> {
+        if let Some(skew) = self
+            .recv
+            .get(&id)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.as_open_recv())
+            .and_then(|s| s.max_path_skew)
+        {
+            return Some(skew);
+        }
+        self.max_path_skew.map(std::time::Duration::from_micros)
+    }
+
     pub(crate) fn queued_streams_stats(&self) -> (usize, usize) {
         let mut count = 0;
         let mut bytes = 0;
@@ -1049,15 +1075,18 @@ pub(super) fn get_or_insert_send(
 #[inline]
 pub(super) fn get_or_insert_recv(
     initial_max_data: u64,
+    initial_max_path_skew: Option<u64>,
 ) -> impl FnMut(&mut Option<StreamRecv>) -> &mut Recv {
     move |opt| {
         *opt = opt.take().map(|s| match s {
             StreamRecv::Free(recv) => StreamRecv::Open(recv),
             s => s,
         });
-        opt.get_or_insert_with(|| StreamRecv::Open(Recv::new(initial_max_data)))
-            .as_open_recv_mut()
-            .unwrap()
+        opt.get_or_insert_with(|| {
+            StreamRecv::Open(Recv::new(initial_max_data, initial_max_path_skew))
+        })
+        .as_open_recv_mut()
+        .unwrap()
     }
 }
 
@@ -1065,8 +1094,8 @@ pub(super) fn get_or_insert_recv(
 mod tests {
     use super::*;
     use crate::{
-        ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
-        connection::State as ConnState, connection::Streams,
+        PathId, ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
+        connection::{State as ConnState, Streams},
     };
     use bytes::Bytes;
     use tracing_subscriber;
@@ -1111,7 +1140,10 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[0; MESSAGE_SIZE]),
                     },
-                    2048
+                    2048,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1152,7 +1184,10 @@ mod tests {
                         fin: false,
                         data: Bytes::from_static(&[0; 2048]),
                     },
-                    2048
+                    2048,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1215,7 +1250,10 @@ mod tests {
                         fin: false,
                         data: Bytes::from_static(&[0; 0]),
                     },
-                    0
+                    0,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1278,7 +1316,10 @@ mod tests {
                         fin: false,
                         data: Bytes::from_static(&[0; 32]),
                     },
-                    32
+                    32,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1310,7 +1351,10 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[0; 16]),
                     },
-                    16
+                    16,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1333,7 +1377,10 @@ mod tests {
                         fin: false,
                         data: Bytes::from_static(&[0; 32])
                     },
-                    32
+                    32,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1831,6 +1878,9 @@ mod tests {
                     data: Bytes::from_static(&[0; 32]),
                 },
                 32,
+                PathId::INITIAL,
+                Duration::from_millis(100),
+                Instant::now(),
             )
             .unwrap();
         let mut pending = Retransmits::default();
@@ -1885,7 +1935,10 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0
+                0,
+                PathId::INITIAL,
+                Duration::from_millis(100),
+                Instant::now(),
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1899,7 +1952,10 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[]),
                     },
-                    0
+                    0,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap_err()
                 .code,
@@ -1924,7 +1980,10 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0
+                0,
+                PathId::INITIAL,
+                Duration::from_millis(100),
+                Instant::now(),
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1942,7 +2001,10 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0
+                0,
+                PathId::INITIAL,
+                Duration::from_millis(100),
+                Instant::now(),
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1956,7 +2018,10 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[]),
                     },
-                    0
+                    0,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap_err()
                 .code,
@@ -1975,7 +2040,10 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0
+                0,
+                PathId::INITIAL,
+                Duration::from_millis(100),
+                Instant::now(),
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1993,7 +2061,10 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0
+                0,
+                PathId::INITIAL,
+                Duration::from_millis(100),
+                Instant::now(),
             ),
             Ok(ShouldTransmit(false))
         );
@@ -2020,7 +2091,10 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[]),
                     },
-                    0
+                    0,
+                    PathId::INITIAL,
+                    Duration::from_millis(100),
+                    Instant::now(),
                 )
                 .unwrap_err()
                 .code,
@@ -2053,7 +2127,10 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0
+                0,
+                PathId::INITIAL,
+                Duration::from_millis(100),
+                Instant::now(),
             ),
             Ok(ShouldTransmit(false))
         );
