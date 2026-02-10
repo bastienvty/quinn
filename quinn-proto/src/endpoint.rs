@@ -53,6 +53,7 @@ pub struct Endpoint {
     /// Buffered Initial and 0-RTT messages for pending incoming connections
     incoming_buffers: Slab<IncomingBuffer>,
     all_incoming_buffers_total_bytes: u64,
+    default_dscp: Option<u8>,
 }
 
 impl Endpoint {
@@ -84,6 +85,7 @@ impl Endpoint {
             last_stateless_reset: None,
             incoming_buffers: Slab::new(),
             all_incoming_buffers_total_bytes: 0,
+            default_dscp: None,
         }
     }
 
@@ -188,6 +190,7 @@ impl Endpoint {
                 }
                 return Some(DatagramEvent::Response(Transmit {
                     destination: remote,
+                    dscp: self.default_dscp,
                     ecn: None,
                     size: buf.len(),
                     segment_size: None,
@@ -312,6 +315,7 @@ impl Endpoint {
 
         Some(Transmit {
             destination: addresses.remote,
+            dscp: self.default_dscp,
             ecn: None,
             size: buf.len(),
             segment_size: None,
@@ -760,6 +764,7 @@ impl Endpoint {
 
         Ok(Transmit {
             destination: incoming.addresses.remote,
+            dscp: self.default_dscp,
             ecn: None,
             size: buf.len(),
             segment_size: None,
@@ -815,6 +820,7 @@ impl Endpoint {
             self.allow_mtud,
             rng_seed,
             side_args,
+            self.default_dscp,
         );
 
         let mut cids_issued = 0;
@@ -874,6 +880,7 @@ impl Endpoint {
         partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
         Transmit {
             destination: addresses.remote,
+            dscp: self.default_dscp,
             ecn: None,
             size: buf.len(),
             segment_size: None,
@@ -924,6 +931,11 @@ impl Endpoint {
             && (2usize.pow(self.local_cid_generator.cid_len() as u32 * 8)
                 - self.index.connection_ids.len())
                 < 2usize.pow(self.local_cid_generator.cid_len() as u32 * 8 - 2)
+    }
+
+    /// Set the default DSCP for new connections and packet not yet linked to a connection
+    pub fn set_default_dscp(&mut self, dscp: Option<u8>) {
+        self.default_dscp = dscp;
     }
 }
 

@@ -243,6 +243,8 @@ pub struct Connection {
     stats: ConnectionStats,
     /// QUIC version used for the connection.
     version: u32,
+    /// DSCP value used by the connection
+    dscp: Option<u8>,
 }
 
 impl Connection {
@@ -261,6 +263,7 @@ impl Connection {
         allow_mtud: bool,
         rng_seed: [u8; 32],
         side_args: SideArgs,
+        dscp: Option<u8>,
     ) -> Self {
         let pref_addr_cid = side_args.pref_addr_cid();
         let path_validated = side_args.path_validated();
@@ -360,6 +363,7 @@ impl Connection {
             rng,
             stats: ConnectionStats::default(),
             version,
+            dscp,
         };
         if path_validated {
             this.on_path_validated();
@@ -876,6 +880,7 @@ impl Connection {
                     return Some(Transmit {
                         destination: remote,
                         size: buf.len(),
+                        dscp: self.dscp,
                         ecn: None,
                         segment_size: None,
                         src_ip: self.local_ip,
@@ -1016,6 +1021,7 @@ impl Connection {
         Some(Transmit {
             destination: self.path.remote,
             size: buf.len(),
+            dscp: self.dscp,
             ecn: if self.path.sending_ecn {
                 Some(EcnCodepoint::Ect0)
             } else {
@@ -1081,6 +1087,7 @@ impl Connection {
         Some(Transmit {
             destination,
             size: buf.len(),
+            dscp: self.dscp,
             ecn: None,
             segment_size: None,
             src_ip: self.local_ip,
@@ -3898,6 +3905,11 @@ impl Connection {
         for _ in 0..server_config.validation_token.sent {
             new_tokens.push(self.path.remote);
         }
+    }
+
+    /// Set the dscp to use for packets sent by this connection
+    pub fn set_dscp(&mut self, dscp: Option<u8>) {
+        self.dscp = dscp;
     }
 }
 

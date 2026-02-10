@@ -106,6 +106,7 @@ enum ConnectionEvent {
 fn udp_transmit<'a>(t: &proto::Transmit, buffer: &'a [u8]) -> udp::Transmit<'a> {
     udp::Transmit {
         destination: t.destination,
+        dscp: t.dscp,
         ecn: t.ecn.map(udp_ecn),
         contents: buffer,
         segment_size: t.segment_size,

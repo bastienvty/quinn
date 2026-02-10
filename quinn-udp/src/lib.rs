@@ -135,6 +135,8 @@ impl Default for RecvMeta {
 pub struct Transmit<'a> {
     /// The socket this datagram should be sent to
     pub destination: SocketAddr,
+    /// DSCP for this packet
+    pub dscp: Option<u8>,
     /// Explicit congestion notification bits to set on the packet
     pub ecn: Option<EcnCodepoint>,
     /// Contents of the datagram

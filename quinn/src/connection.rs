@@ -651,6 +651,11 @@ impl Connection {
         // May need to send MAX_STREAMS to make progress
         conn.wake();
     }
+
+    /// Set the dscp field for outgoing packets from this connection
+    pub fn set_dscp(&self, dscp: Option<u8>) {
+        self.0.state.lock("set_dscp").inner.set_dscp(dscp);
+    }
 }
 
 pin_project! {
