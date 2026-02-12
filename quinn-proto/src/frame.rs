@@ -1065,7 +1065,7 @@ mod test {
     use assert_matches::assert_matches;
 
     fn frames(buf: Vec<u8>) -> Vec<Frame> {
-        Iter::new(Bytes::from(buf), false)
+        Iter::new(Bytes::from(buf), cfg!(feature = "recv-ts"))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
@@ -1084,7 +1084,26 @@ mod test {
             ect1: 24,
             ce: 12,
         };
-        Ack::encode(42, &ranges, Some(&ECN), None, &mut buf);
+
+        #[cfg(feature = "recv-ts")]
+        let timestamps = {
+            use tinyvec::TinyVec;
+            let mut ts = TinyVec::new();
+            let mut inner = TinyVec::new();
+            inner.push(1000); // absolute timestamp for packet 14
+            inner.push(50); // delta for packet 13 (not in range, but valid for encoding)
+            ts.push((14u64, inner));
+            Some(ts)
+        };
+
+        Ack::encode(
+            42,
+            &ranges,
+            Some(&ECN),
+            #[cfg(feature = "recv-ts")]
+            timestamps,
+            &mut buf,
+        );
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         match frames[0] {
@@ -1093,6 +1112,14 @@ mod test {
                 packets.sort_unstable();
                 assert_eq!(&packets[..], PACKETS);
                 assert_eq!(ack.ecn, Some(ECN));
+
+                #[cfg(feature = "recv-ts")]
+                {
+                    let ts: Vec<_> = ack.timestamps().collect();
+                    assert_eq!(ts.len(), 2);
+                    assert_eq!(ts[0], (14, 1000));
+                    assert_eq!(ts[1], (13, 950));
+                }
             }
             ref x => panic!("incorrect frame {x:?}"),
         }

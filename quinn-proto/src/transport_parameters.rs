@@ -405,6 +405,8 @@ impl TransportParameters {
                         w.write(x);
                     }
                 }
+                #[cfg(not(feature = "recv-ts"))]
+                TransportParameterId::MaxReceiveTimestampsPerAck => {}
                 id => {
                     macro_rules! write_params {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {

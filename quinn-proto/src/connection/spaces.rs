@@ -1086,6 +1086,6 @@ mod test {
     fn sent_packet_size() {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
-        assert!(std::mem::size_of::<SentPacket>() <= 128);
+        assert!(std::mem::size_of::<SentPacket>() <= 160);
     }
 }

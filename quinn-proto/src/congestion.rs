@@ -134,7 +134,7 @@ pub trait Controller: Send + Sync {
         rtt: &RttEstimator,
         #[cfg(feature = "recv-ts")] recv: Option<u64>,
     ) {
-        self.on_ack(now, sent, bytes, false, rtt);
+        self.on_ack(now, sent, bytes, app_limited, rtt);
     }
 
     /// Called after on_end_acks when an ACK frame is received if:

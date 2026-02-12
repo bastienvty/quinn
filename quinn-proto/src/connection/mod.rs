@@ -3177,6 +3177,10 @@ impl Connection {
                 &self.config,
             )
         };
+        #[cfg(feature = "recv-ts")]
+        if new_path.ack_timestamp_builder.is_none() {
+            new_path.ack_timestamp_builder = self.path.ack_timestamp_builder.clone();
+        }
         new_path.challenge = Some(self.rng.random());
         new_path.challenge_pending = true;
         let prev_pto = self.pto(SpaceId::Data);
