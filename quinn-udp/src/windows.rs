@@ -226,6 +226,7 @@ impl UdpSocketState {
         // Decode control messages (PKTINFO and ECN)
         let mut ecn_bits = 0;
         let mut stride = len;
+        let mut dst_ip = None;
 
         let cmsg_iter = unsafe { cmsg::Iter::new(&wsa_msg) };
         for cmsg in cmsg_iter {
@@ -240,6 +241,18 @@ impl UdpSocketState {
                     // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
                     ecn_bits = unsafe { cmsg::decode::<c_int, WinSock::CMSGHDR>(cmsg) };
                 }
+                (WinSock::IPPROTO_IP, WinSock::IP_PKTINFO) => {
+                    let pktinfo =
+                        unsafe { cmsg::decode::<WinSock::IN_PKTINFO, WinSock::CMSGHDR>(cmsg) };
+                    dst_ip = Some(IpAddr::V4(Ipv4Addr::from(
+                        pktinfo.ipi_addr.S_un.S_addr.to_ne_bytes(),
+                    )));
+                }
+                (WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO) => {
+                    let pktinfo =
+                        unsafe { cmsg::decode::<WinSock::IN6_PKTINFO, WinSock::CMSGHDR>(cmsg) };
+                    dst_ip = Some(IpAddr::V6(pktinfo.ipi6_addr.u.Byte.into()));
+                }
                 (WinSock::IPPROTO_UDP, UDP_COALESCED_INFO) => {
                     // Has type u32 (aka DWORD) per
                     // https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options
@@ -249,12 +262,13 @@ impl UdpSocketState {
             }
         }
 
+        let local_port = io.local_addr()?.as_socket().map(|a| a.port()).unwrap_or(0);
         meta[0] = RecvMeta {
             len: len as usize,
             stride: stride as usize,
             addr: addr.unwrap(),
             ecn: EcnCodepoint::from_bits(ecn_bits as u8),
-            dst: io.local_addr()?.as_socket(),
+            dst: dst_ip.map(|ip| std::net::SocketAddr::new(ip, local_port)),
         };
         Ok(1)
     }

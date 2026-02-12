@@ -329,15 +329,15 @@ impl<'a> Transmitter<'a> {
         path_data.total_sent = path_data.total_sent.saturating_add(transmit.len() as u64);
 
         Some(Transmit {
+            source: path_data.addresses.local,
             destination,
-            size: transmit.len(),
             dscp,
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
+            size: transmit.len(),
             segment_size: match transmit.num_datagrams() {
                 1 => None,
                 _ => Some(transmit.segment_size()),
             },
-            source: path_data.addresses.local,
             path_id,
         })
     }
@@ -509,12 +509,12 @@ impl<'a> Transmitter<'a> {
                     );
                     self.conn.stats.udp_tx.on_sent(1, transmit.len());
                     return Some(Transmit {
+                        source: local,
                         destination: remote,
-                        size: buf.len(),
                         dscp: self.conn.dscp,
                         ecn: None,
+                        size: buf.len(),
                         segment_size: None,
-                        source: local,
                         path_id,
                     });
                 }
@@ -623,15 +623,15 @@ impl<'a> Transmitter<'a> {
         path_data.total_sent = path_data.total_sent.saturating_add(transmit.len() as u64);
 
         Some(Transmit {
+            source: path_data.addresses.local,
             destination,
-            size: transmit.len(),
             dscp,
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
+            size: transmit.len(),
             segment_size: match transmit.num_datagrams() {
                 1 => None,
                 _ => Some(transmit.segment_size()),
             },
-            source: path_data.addresses.local,
             path_id,
         })
     }
@@ -797,12 +797,12 @@ impl<'a> Transmitter<'a> {
                     );
                     self.conn.stats.udp_tx.on_sent(1, transmit.len());
                     return Some(Transmit {
+                        source: local,
                         destination: remote,
-                        size: buf.len(),
                         dscp: self.conn.dscp,
                         ecn: None,
+                        size: buf.len(),
                         segment_size: None,
-                        source: local,
                         path_id,
                     });
                 }
@@ -911,15 +911,15 @@ impl<'a> Transmitter<'a> {
         path_data.total_sent = path_data.total_sent.saturating_add(transmit.len() as u64);
 
         Some(Transmit {
+            source: path_data.addresses.local,
             destination,
-            size: transmit.len(),
             dscp,
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
+            size: transmit.len(),
             segment_size: match transmit.num_datagrams() {
                 1 => None,
                 _ => Some(transmit.segment_size()),
             },
-            source: path_data.addresses.local,
             path_id,
         })
     }
@@ -1081,12 +1081,12 @@ impl<'a> Transmitter<'a> {
         path_data.total_sent = path_data.total_sent.saturating_add(transmit.len() as u64);
 
         Some(Transmit {
+            source: path_data.addresses.local,
             destination: path_data.addresses.remote,
-            size: transmit.len(),
             dscp,
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
+            size: transmit.len(),
             segment_size: None,
-            source: path_data.addresses.local,
             path_id,
         })
     }

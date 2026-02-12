@@ -46,9 +46,15 @@ impl SocketWrapper {
     }
 
     pub(crate) fn same_address(&self, other_addr: SocketAddr) -> bool {
-        match (self.0.local_addr(), other_addr) {
-            (Ok(addr1), addr2) => addr1 == addr2,
-            _ => false, // If either fails to get address, they're not the same
+        match self.0.local_addr() {
+            Ok(addr) => {
+                if addr.ip().is_unspecified() || other_addr.ip().is_unspecified() {
+                    addr.port() == other_addr.port()
+                } else {
+                    addr == other_addr
+                }
+            }
+            _ => false,
         }
     }
 }
@@ -860,11 +866,7 @@ impl State {
                     self.sockets.insert(socket);
                 }
                 SocketEvent::Release(addr) => {
-                    let socket = match self
-                        .sockets
-                        .iter()
-                        .find(|&s| s.local_addr().ok().as_ref() == Some(&addr))
-                    {
+                    let socket = match self.sockets.iter().find(|&s| s.same_address(addr)) {
                         Some(s) => s.clone(),
                         None => {
                             tracing::debug!("Ignoring release of unknown socket {:?}", addr);

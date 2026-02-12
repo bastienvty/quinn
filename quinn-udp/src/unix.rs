@@ -501,9 +501,19 @@ fn recv(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> 
             _ => return Err(e),
         }
     };
+
+    let local_port = io
+        .local_addr()?
+        .as_socket()
+        .map(|addr| addr.port())
+        .unwrap_or(0);
     for i in 0..(msg_count as usize) {
-        meta[i] = decode_recv(&names[i], &hdrs[i].msg_hdr, hdrs[i].msg_len as usize);
-        meta[i].dst = io.local_addr()?.as_socket();
+        meta[i] = decode_recv(
+            &names[i],
+            &hdrs[i].msg_hdr,
+            hdrs[i].msg_len as usize,
+            local_port,
+        );
     }
     Ok(msg_count as usize)
 }
@@ -537,9 +547,18 @@ fn recv(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> 
             _ => return Err(e),
         }
     };
+    let local_port = io
+        .local_addr()?
+        .as_socket()
+        .map(|addr| addr.port())
+        .unwrap_or(0);
     for i in 0..(msg_count as usize) {
-        meta[i] = decode_recv(&names[i], &hdrs[i], hdrs[i].msg_datalen as usize);
-        meta[i].dst = io.local_addr()?.as_socket();
+        meta[i] = decode_recv(
+            &names[i],
+            &hdrs[i],
+            hdrs[i].msg_datalen as usize,
+            local_port,
+        );
     }
     Ok(msg_count as usize)
 }
@@ -568,8 +587,12 @@ fn recv(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> 
             _ => return Err(e),
         }
     };
-    meta[0] = decode_recv(&name, &hdr, n as usize);
-    meta[0].dst = io.local_addr()?.as_socket();
+    let local_port = io
+        .local_addr()?
+        .as_socket()
+        .map(|addr| addr.port())
+        .unwrap_or(0);
+    meta[0] = decode_recv(&name, &hdr, n as usize, local_port);
     Ok(1)
 }
 
@@ -710,9 +733,11 @@ fn decode_recv(
     #[cfg(not(apple_fast))] hdr: &libc::msghdr,
     #[cfg(apple_fast)] hdr: &msghdr_x,
     len: usize,
+    local_port: u16,
 ) -> RecvMeta {
     let name = unsafe { name.assume_init() };
     let mut ecn_bits = 0;
+    let mut dst_ip = None;
     #[allow(unused_mut)] // only mutable on Linux
     let mut stride = len;
 
@@ -739,6 +764,22 @@ fn decode_recv(
                     ecn_bits = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as u8;
                 }
             },
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            (libc::IPPROTO_IP, libc::IP_PKTINFO) => unsafe {
+                let pktinfo = cmsg::decode::<libc::in_pktinfo, libc::cmsghdr>(cmsg);
+                dst_ip = Some(IpAddr::V4(Ipv4Addr::from(
+                    pktinfo.ipi_addr.s_addr.to_ne_bytes(),
+                )));
+            },
+            #[cfg(any(bsd, apple, solarish))]
+            (libc::IPPROTO_IP, libc::IP_RECVDSTADDR) => {
+                let in_addr = unsafe { cmsg::decode::<libc::in_addr, libc::cmsghdr>(cmsg) };
+                dst_ip = Some(IpAddr::V4(Ipv4Addr::from(in_addr.s_addr.to_ne_bytes())));
+            }
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
+                let pktinfo = unsafe { cmsg::decode::<libc::in6_pktinfo, libc::cmsghdr>(cmsg) };
+                dst_ip = Some(IpAddr::V6(Ipv6Addr::from(pktinfo.ipi6_addr.s6_addr)));
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             (libc::SOL_UDP, gro::UDP_GRO) => unsafe {
                 stride = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as usize;
@@ -783,7 +824,7 @@ fn decode_recv(
         addr,
         dscp,
         ecn: EcnCodepoint::from_bits(ecn_bits),
-        dst: None,
+        dst: dst_ip.map(|ip| SocketAddr::new(ip, local_port)),
     }
 }
 

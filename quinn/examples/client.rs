@@ -156,7 +156,7 @@ async fn run(options: Opt) -> Result<()> {
         .map_err(|e| anyhow!("failed to open stream: {}", e))?;
     if rebind {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let addr = socket.local_addr().unwrap();
         eprintln!("rebinding to {addr}");
         let initial_path_id = conn.initial_path().map(|p| p.id());

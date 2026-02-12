@@ -723,12 +723,12 @@ fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
         let contents = buffer.split_to(end);
         transmits.push((
             Transmit {
-                destination: transmit.destination,
-                size: contents.len(),
-                ecn: transmit.ecn,
-                segment_size: None,
                 source: transmit.source,
+                destination: transmit.destination,
                 dscp: transmit.dscp,
+                ecn: transmit.ecn,
+                size: contents.len(),
+                segment_size: None,
                 path_id: PathId(0),
             },
             contents,

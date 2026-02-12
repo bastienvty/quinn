@@ -18,7 +18,7 @@ use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
-    Dir, Duration, EndpointConfig, Frame, FrameType, INITIAL_MTU, Instant, MAX_CID_SIZE,
+    Dir, Duration, EndpointConfig, FourTuple, Frame, FrameType, INITIAL_MTU, Instant, MAX_CID_SIZE,
     MAX_STREAM_COUNT, MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit,
     TransportError, TransportErrorCode, VarInt,
     cid_generator::ConnectionIdGenerator,
@@ -27,7 +27,6 @@ use crate::{
     config::{ServerConfig, TransportConfig},
     connection::{packet_builder::PadDatagram, paths::PathState, stats::DeliveryRateStats},
     crypto::{self, KeyPair, Keys, PacketKey},
-    endpoint::FourTuple,
     frame::{
         self, Ack, AckFrequency, ApplicationClose, Close, ConnectionClose, Crypto, Datagram,
         FrameStruct, NewConnectionId, NewToken, PathAbandon, PathStatus, RetireConnectionId,
@@ -1051,12 +1050,12 @@ impl Connection {
                     );
                     self.stats.udp_tx.on_sent(1, transmit.len());
                     return Some(Transmit {
+                        source: local,
                         destination: remote,
-                        size: buf.len(),
                         dscp: self.dscp,
                         ecn: None,
+                        size: buf.len(),
                         segment_size: None,
-                        source: local,
                         path_id,
                     });
                 }
@@ -1261,15 +1260,15 @@ impl Connection {
         path_data.total_sent = path_data.total_sent.saturating_add(transmit.len() as u64);
 
         Some(Transmit {
+            source: path_data.addresses.local,
             destination,
-            size: transmit.len(),
             dscp,
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
+            size: transmit.len(),
             segment_size: match transmit.num_datagrams() {
                 1 => None,
                 _ => Some(transmit.segment_size()),
             },
-            source: path_data.addresses.local,
             path_id,
         })
     }
@@ -1424,12 +1423,12 @@ impl Connection {
         self.stats.udp_tx.on_sent(1, buf.len());
 
         Some(Transmit {
+            source,
             destination,
-            size: buf.len(),
             dscp: self.dscp,
             ecn: None,
+            size: buf.len(),
             segment_size: None,
-            source,
             path_id,
         })
     }
@@ -3196,6 +3195,12 @@ impl Connection {
             if remote != self.path_data(path_id).addresses.remote {
                 debug!("discarding packet with unexpected remote during handshake");
                 return;
+            }
+        }
+
+        if let Some(path) = self.path_mut(path_id) {
+            if path.addresses.local.ip().is_unspecified() && !local.ip().is_unspecified() {
+                path.addresses.local = local;
             }
         }
 

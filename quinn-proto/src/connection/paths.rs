@@ -11,8 +11,8 @@ use super::{
     spaces::{PacketSpace, SentPacket},
 };
 use crate::{
-    ConnectionError, ConnectionId, Duration, Instant, PathStats, RateSampler, TIMER_GRANULARITY,
-    TransportConfig, TransportErrorCode, VarInt, coding, congestion, endpoint::FourTuple,
+    ConnectionError, ConnectionId, Duration, FourTuple, Instant, PathStats, RateSampler,
+    TIMER_GRANULARITY, TransportConfig, TransportErrorCode, VarInt, coding, congestion,
     frame::PathStatus, packet::Epoch,
 };
 
