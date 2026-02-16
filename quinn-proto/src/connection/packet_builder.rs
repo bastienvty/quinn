@@ -55,7 +55,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         // Do one time `ensure_pns` to make sure the PNS exists and so that all the next
         // `pns` and `pns_mut` calls are automatically valid.
         let sent_with_keys = conn.spaces[epoch]
-            .ensure_pns(epoch, path_id, &mut conn.rng)
+            .ensure_pns(now, epoch, path_id, &mut conn.rng)
             .sent_with_keys;
         if epoch == Epoch::Data {
             if sent_with_keys >= conn.key_phase_size {

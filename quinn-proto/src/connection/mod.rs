@@ -826,10 +826,10 @@ impl Connection {
                 transmit.segment_size()
             };
 
-            let can_send = self.space_can_send(epoch, path_id, max_packet_size, false);
+            let can_send = self.space_can_send(now, epoch, path_id, max_packet_size, false);
             let path_should_send = {
                 let needs_loss_probe = self.spaces[epoch]
-                    .ensure_pns(epoch, path_id, &mut self.rng)
+                    .ensure_pns(now, epoch, path_id, &mut self.rng)
                     .loss_probes
                     > 0;
                 !can_send.is_empty()
@@ -1118,7 +1118,7 @@ impl Connection {
                     .saturating_sub(builder.predict_packet_end())
                     > MIN_PACKET_SPACE
                 && self
-                    .next_send_space(epoch, path_id, builder.buf, close)
+                    .next_send_space(now, epoch, path_id, builder.buf, close)
                     .is_some()
             {
                 // We can append/coalesce the next packet into the current
@@ -1293,6 +1293,7 @@ impl Connection {
     // TODO(flub): This duplication is not nice.
     fn next_send_space(
         &mut self,
+        now: Instant,
         current_epoch: Epoch,
         path_id: PathId,
         buf: &TransmitBuf<'_>,
@@ -1306,7 +1307,7 @@ impl Connection {
         // because frames can always spill into the next datagram.
         let mut epoch = current_epoch;
         loop {
-            let can_send = self.space_can_send(epoch, path_id, buf.segment_size(), false);
+            let can_send = self.space_can_send(now, epoch, path_id, buf.segment_size(), false);
             if !can_send.is_empty() || (close && self.spaces[epoch].crypto.is_some()) {
                 return Some(epoch);
             }
@@ -1436,13 +1437,14 @@ impl Connection {
     /// Indicate what types of frames are ready to send for the given epoch
     fn space_can_send(
         &mut self,
+        now: Instant,
         epoch: Epoch,
         path_id: PathId,
         packet_size: usize,
         is_backup: bool,
     ) -> SendableFrames {
         let pn = self.spaces[Epoch::Data]
-            .ensure_pns(Epoch::Data, path_id, &mut self.rng)
+            .ensure_pns(now, Epoch::Data, path_id, &mut self.rng)
             .peek();
         let frame_space_1rtt =
             packet_size.saturating_sub(self.predict_1rtt_overhead(Some((pn, path_id))));
@@ -1675,7 +1677,7 @@ impl Connection {
                     trace!("max ack delay reached on path {path_id}");
                     // This timer is only armed in the Data space
                     self.spaces[Epoch::Data]
-                        .ensure_pns(self.highest_epoch, path_id, &mut self.rng)
+                        .ensure_pns(now, self.highest_epoch, path_id, &mut self.rng)
                         .pending_acks
                         .on_max_ack_delay_timeout()
                 }
@@ -2045,7 +2047,7 @@ impl Connection {
         // One `ensure_pns` call is enough, because the PNS is guaranteed to exist
         if ack.largest
             >= self.spaces[epoch]
-                .ensure_pns(epoch, path_id, &mut self.rng)
+                .ensure_pns(now, epoch, path_id, &mut self.rng)
                 .next_packet_number
         {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
@@ -2250,7 +2252,7 @@ impl Connection {
         largest_sent_time: Instant,
     ) {
         match self.spaces[epoch]
-            .ensure_pns(epoch, path_id, &mut self.rng)
+            .ensure_pns(now, epoch, path_id, &mut self.rng)
             .detect_ecn(newly_acked, ecn)
         {
             Err(e) => {
@@ -2376,7 +2378,7 @@ impl Connection {
             // Conventional loss probe
             _ => 2,
         };
-        let pns = self.spaces[epoch].ensure_pns(epoch, path_id, &mut self.rng);
+        let pns = self.spaces[epoch].ensure_pns(now, epoch, path_id, &mut self.rng);
         pns.loss_probes = pns.loss_probes.saturating_add(count);
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
@@ -2499,7 +2501,7 @@ impl Connection {
         // Packets sent before this time are deemed lost.
         let lost_send_time = now.checked_sub(loss_delay).unwrap();
         let largest_acked_packet = self.spaces[epoch]
-            .ensure_pns(epoch, path_id, &mut self.rng) // Ensure the packet number space exists, can call `unwrap()` safely later
+            .ensure_pns(now, epoch, path_id, &mut self.rng) // Ensure the packet number space exists, can call `unwrap()` safely later
             .largest_acked_packet
             .unwrap();
         let packet_threshold = self.config.packet_threshold as u64;
@@ -2776,7 +2778,7 @@ impl Connection {
         self.permit_idle_reset = true;
         self.receiving_ecn |= ecn.is_some();
         if let Some(x) = ecn {
-            let space = self.spaces[epoch].ensure_pns(epoch, path_id, &mut self.rng);
+            let space = self.spaces[epoch].ensure_pns(now, epoch, path_id, &mut self.rng);
             space.ecn_counters += x;
 
             if x.is_ce() {
@@ -2808,7 +2810,7 @@ impl Connection {
             }
         }
 
-        let space = self.spaces[epoch].ensure_pns(epoch, path_id, &mut self.rng);
+        let space = self.spaces[epoch].ensure_pns(now, epoch, path_id, &mut self.rng);
         space.pending_acks.insert_one(packet, now);
         if packet >= space.rx_packet {
             space.rx_packet = packet;
@@ -3083,7 +3085,7 @@ impl Connection {
         space.crypto = None;
         // Only initial path is used for Initial and Handshake epochs
         let path_id = PathId::INITIAL;
-        let pns = space.ensure_pns(epoch, path_id, &mut self.rng);
+        let pns = space.ensure_pns(now, epoch, path_id, &mut self.rng);
         pns.time_of_last_ack_eliciting_packet = None;
         pns.loss_time = None;
         let sent_packets = mem::take(&mut pns.sent_packets);
@@ -3249,7 +3251,7 @@ impl Connection {
 
                 let is_duplicate = |n| {
                     self.spaces[packet.header.epoch()]
-                        .ensure_pns(packet.header.epoch(), path_id, &mut self.rng)
+                        .ensure_pns(now, packet.header.epoch(), path_id, &mut self.rng)
                         .dedup
                         .insert(n)
                 };
@@ -3448,8 +3450,12 @@ impl Connection {
                     .update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
 
-                let space =
-                    self.spaces[Epoch::Initial].ensure_pns(Epoch::Initial, path_id, &mut self.rng);
+                let space = self.spaces[Epoch::Initial].ensure_pns(
+                    now,
+                    Epoch::Initial,
+                    path_id,
+                    &mut self.rng,
+                );
                 if let Some(info) = space.take(0) {
                     self.on_packet_acked(
                         now,
@@ -3467,9 +3473,9 @@ impl Connection {
                     space.crypto_offset = client_hello.len() as u64;
 
                     space
-                        .ensure_pns(Epoch::Initial, path_id, &mut self.rng)
+                        .ensure_pns(now, Epoch::Initial, path_id, &mut self.rng)
                         .next_packet_number = self.spaces[Epoch::Initial]
-                        .ensure_pns(Epoch::Initial, path_id, &mut self.rng)
+                        .ensure_pns(now, Epoch::Initial, path_id, &mut self.rng)
                         .next_packet_number;
 
                     space.pending.crypto.push_back(Crypto {
@@ -3482,7 +3488,7 @@ impl Connection {
                 // Retransmit all 0-RTT data
                 let zero_rtt = mem::take(
                     &mut self.spaces[Epoch::Data]
-                        .ensure_pns(Epoch::Data, path_id, &mut self.rng)
+                        .ensure_pns(now, Epoch::Data, path_id, &mut self.rng)
                         .sent_packets,
                 );
                 for info in zero_rtt.into_values() {
@@ -3555,7 +3561,7 @@ impl Connection {
                             // Discard 0-RTT packets
                             let sent_packets = mem::take(
                                 &mut self.spaces[Epoch::Data]
-                                    .ensure_pns(Epoch::Data, path_id, &mut self.rng)
+                                    .ensure_pns(now, Epoch::Data, path_id, &mut self.rng)
                                     .sent_packets,
                             );
                             for packet in sent_packets.into_values() {
@@ -3720,7 +3726,7 @@ impl Connection {
         if ack_eliciting {
             // In the initial and handshake spaces, ACKs must be sent immediately
             self.spaces[packet.header.epoch()]
-                .ensure_pns(packet.header.epoch(), PathId::INITIAL, &mut self.rng)
+                .ensure_pns(now, packet.header.epoch(), PathId::INITIAL, &mut self.rng)
                 .pending_acks
                 .set_immediate_ack_required();
         }
@@ -4289,7 +4295,7 @@ impl Connection {
 
         // The `ensure_pns` call will create a new PNS if necessary, so we can safely
         // call `pns` and `pns_mut` afterwards.`
-        let space = self.spaces[Epoch::Data].ensure_pns(Epoch::Data, path_id, &mut self.rng);
+        let space = self.spaces[Epoch::Data].ensure_pns(now, Epoch::Data, path_id, &mut self.rng);
         if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
@@ -4569,7 +4575,7 @@ impl Connection {
         let is_0rtt = epoch == Epoch::Data && space.crypto.is_none();
         // Ensure the packet number space exists and is initialized, can then use unwrap safely
         space
-            .ensure_pns(epoch, path_id, &mut self.rng)
+            .ensure_pns(now, epoch, path_id, &mut self.rng)
             .pending_acks
             .maybe_ack_non_eliciting();
 

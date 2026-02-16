@@ -182,12 +182,12 @@ impl<'a> Transmitter<'a> {
                 transmit.segment_size()
             };
 
-            let can_send = self
-                .conn
-                .space_can_send(epoch, path_id, max_packet_size, false);
+            let can_send =
+                self.conn
+                    .space_can_send(self.now, epoch, path_id, max_packet_size, false);
             let path_should_send = {
                 let needs_loss_probe = self.conn.spaces[epoch]
-                    .ensure_pns(epoch, path_id, &mut self.conn.rng)
+                    .ensure_pns(self.now, epoch, path_id, &mut self.conn.rng)
                     .loss_probes
                     > 0;
                 !can_send.is_empty() || self.conn.spaces[epoch].crypto.is_some() && needs_loss_probe
@@ -288,7 +288,7 @@ impl<'a> Transmitter<'a> {
                     > MIN_PACKET_SPACE
                 && self
                     .conn
-                    .next_send_space(epoch, path_id, builder.buf, false)
+                    .next_send_space(self.now, epoch, path_id, builder.buf, false)
                     .is_some();
             match self.finish_packet(coalesce, pad_datagram, builder, sent_frames) {
                 PacketResult::Done => {}
@@ -418,9 +418,9 @@ impl<'a> Transmitter<'a> {
                 transmit.segment_size()
             };
 
-            let can_send = self
-                .conn
-                .space_can_send(epoch, path_id, max_packet_size, is_backup);
+            let can_send =
+                self.conn
+                    .space_can_send(self.now, epoch, path_id, max_packet_size, is_backup);
             let path_should_send = {
                 let path_should_send = if is_backup {
                     can_send.path_exclusive
@@ -428,7 +428,7 @@ impl<'a> Transmitter<'a> {
                     !can_send.is_empty()
                 };
                 let needs_loss_probe = self.conn.spaces[epoch]
-                    .ensure_pns(epoch, path_id, &mut self.conn.rng)
+                    .ensure_pns(self.now, epoch, path_id, &mut self.conn.rng)
                     .loss_probes
                     > 0;
                 self.conn.spaces[epoch].crypto.is_some() && path_should_send || needs_loss_probe
@@ -705,9 +705,9 @@ impl<'a> Transmitter<'a> {
                 transmit.segment_size()
             };
 
-            let can_send = self
-                .conn
-                .space_can_send(epoch, path_id, max_packet_size, is_backup);
+            let can_send =
+                self.conn
+                    .space_can_send(self.now, epoch, path_id, max_packet_size, is_backup);
             let path_should_send = {
                 let path_should_send = if is_backup {
                     can_send.path_exclusive
@@ -715,7 +715,7 @@ impl<'a> Transmitter<'a> {
                     !can_send.is_empty()
                 };
                 let needs_loss_probe = self.conn.spaces[epoch]
-                    .ensure_pns(epoch, path_id, &mut self.conn.rng)
+                    .ensure_pns(self.now, epoch, path_id, &mut self.conn.rng)
                     .loss_probes
                     > 0;
                 self.conn.spaces[epoch].crypto.is_some() && path_should_send || needs_loss_probe

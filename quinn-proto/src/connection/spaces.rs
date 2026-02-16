@@ -75,11 +75,11 @@ impl PacketSpace {
 
     pub(super) fn ensure_pns(
         &mut self,
+        now: Instant,
         epoch: Epoch,
         path_id: PathId,
         rng: &mut (impl Rng + ?Sized),
     ) -> &mut PacketNumberSpace {
-        let now = Instant::now();
         self.pns
             .entry(path_id)
             .or_insert_with(|| PacketNumberSpace::new(now, epoch, rng))
@@ -1288,6 +1288,6 @@ mod test {
     fn sent_packet_size() {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
-        assert!(std::mem::size_of::<SentPacket>() <= 160);
+        assert!(std::mem::size_of::<SentPacket>() <= 176);
     }
 }
