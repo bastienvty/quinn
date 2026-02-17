@@ -2,7 +2,6 @@ use std::{
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
-    time::{Duration, Instant},
 };
 
 use bytes::BufMut;
@@ -138,8 +137,6 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
-
-    pub(super) max_path_skew: Option<u64>,
 }
 
 impl StreamsState {
@@ -184,7 +181,6 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
-            max_path_skew: None,
         };
 
         for dir in Dir::iter() {
@@ -209,7 +205,6 @@ impl StreamsState {
                 s.max_data = params.initial_max_stream_data_bidi_local.into();
             }
         }
-        self.max_path_skew = params.initial_max_path_skew.map(|v| v.into());
     }
 
     /// Ensure we have space for at least a full flow control window of remotely-initiated streams
@@ -259,9 +254,6 @@ impl StreamsState {
         &mut self,
         frame: frame::Stream,
         payload_len: usize,
-        path_id: crate::PathId,
-        rtt: Duration,
-        now: Instant,
     ) -> Result<ShouldTransmit, TransportError> {
         let id = frame.id;
         self.validate_receive_id(id).map_err(|e| {
@@ -269,10 +261,11 @@ impl StreamsState {
             e
         })?;
 
-        let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(
-            self.stream_receive_window,
-            self.max_path_skew,
-        )) {
+        let rs = match self
+            .recv
+            .get_mut(&id)
+            .map(get_or_insert_recv(self.stream_receive_window))
+        {
             Some(rs) => rs,
             None => {
                 trace!("dropping frame for closed stream");
@@ -285,15 +278,8 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
-        let (new_bytes, closed) = rs.ingest(
-            frame,
-            payload_len,
-            self.data_recvd,
-            self.local_max_data,
-            path_id,
-            rtt,
-            now,
-        )?;
+        let (new_bytes, closed) =
+            rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
@@ -329,10 +315,11 @@ impl StreamsState {
             e
         })?;
 
-        let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(
-            self.stream_receive_window,
-            self.max_path_skew,
-        )) {
+        let rs = match self
+            .recv
+            .get_mut(&id)
+            .map(get_or_insert_recv(self.stream_receive_window))
+        {
             Some(stream) => stream,
             None => {
                 trace!("received RESET_STREAM on closed stream");
@@ -409,22 +396,10 @@ impl StreamsState {
         // Reset streams may linger in the pending stream list, but will never produce stream frames
         self.pending.iter().any(|stream| {
             self.send
-                .get(&stream.0)
+                .get(&stream.id)
                 .and_then(|s| s.as_ref())
                 .is_some_and(|s| !s.is_reset())
         })
-    }
-
-    /// What is the next stream that can send data
-    pub(crate) fn next_stream(&self) -> Option<StreamId> {
-        let (stream_id, _priority) = self.pending.peek()?;
-
-        // Validate the stream actually has pending data
-        self.send
-            .get(&stream_id)
-            .and_then(|s| s.as_ref())
-            .filter(|s| !s.is_reset())
-            .map(|_| stream_id)
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
@@ -440,7 +415,7 @@ impl StreamsState {
         self.queued_streams_stats().1
     }
 
-    pub(crate) fn stream_pending_bytes(&self, id: StreamId) -> Option<usize> {
+    pub(crate) fn _stream_pending_bytes(&self, id: StreamId) -> Option<usize> {
         self.send.get(&id)?.as_ref().map(|s| s.pending.len())
     }
 
@@ -541,7 +516,7 @@ impl StreamsState {
             let (max, _) = rs.max_stream_data(self.stream_receive_window);
             rs.record_sent_max_stream_data(max);
 
-            trace!(stream = ?id, max = max, "MAX_STREAM_DATA");
+            trace!(stream = %id, max = max, "MAX_STREAM_DATA");
             buf.write(frame::FrameType::MAX_STREAM_DATA);
             buf.write(id);
             buf.write_var(max);
@@ -579,115 +554,48 @@ impl StreamsState {
         fair: bool,
     ) -> StreamMetaVec {
         let mut stream_frames = StreamMetaVec::new();
-
-        // Track how many consecutive streams we've skipped due to deficit exhaustion
-        let mut consecutive_skips = 0;
-
-        self.pending.new_round();
-
         while buf.remaining_mut() > frame::Stream::SIZE_BOUND {
-            // Pop the stream of the highest priority that currently has pending data. If
-            // the stream still has some pending data left after writing, it will be
-            // reinserted, otherwise not
-            let Some((id, priority)) = self.pending.pop() else {
+            // Pop the stream of the highest priority that currently has pending data
+            // If the stream still has some pending data left after writing, it will be reinserted, otherwise not
+            let Some(stream) = self.pending.pop() else {
                 break;
             };
 
-            // Check if stream is valid (not reset or removed)
-            let stream_valid = self
-                .send
-                .get(&id)
-                .and_then(|s| s.as_ref())
-                .map_or(false, |s| !s.is_reset());
+            let id = stream.id;
 
-            if !stream_valid {
-                // Remove invalid stream and continue
-                self.pending.advance_priority();
+            let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
+                Some(s) => s,
+                // Stream was reset with pending data and the reset was acknowledged
+                None => continue,
+            };
+
+            // Reset streams aren't removed from the pending list and still exist while the peer
+            // hasn't acknowledged the reset, but should not generate STREAM frames, so we need to
+            // check for them explicitly.
+            if stream.is_reset() {
                 continue;
             }
 
-            // In fair mode, check if this priority has enough deficit
-            use crate::connection::send_buffer::STREAM_OVERHEAD;
-            let deficit = if fair {
-                // Special case: if this is the only stream, bypass deficit limits
-                // to allow full utilization of available buffer space
-                if self.pending.len() < 1 {
-                    usize::MAX
-                } else {
-                    let d = self.pending.get_priority_deficit(priority);
-
-                    if d < STREAM_OVERHEAD {
-                        consecutive_skips += 1;
-
-                        // If we've cycled through all streams, lift the deficit restriction
-                        // to avoid wasting buffer space
-                        if consecutive_skips >= self.pending.len() {
-                            usize::MAX
-                        } else {
-                            // Rotate: move this stream to the back of its priority queue
-                            self.pending.advance_priority();
-                            self.pending.push_pending(id, priority);
-                            continue;
-                        }
-                    } else {
-                        d
-                    }
-                }
-            } else {
-                usize::MAX // No limit in unfair mode
-            };
-
-            // Get mutable reference to the stream
-            let stream = self.send.get_mut(&id).and_then(|s| s.as_mut()).unwrap();
-
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
-            let frame_budget = buf.remaining_mut() - 1 - VarInt::size(id.into());
-
-            // In DRR mode with fairness, limit transmission to the priority's remaining deficit
-            // In non-fair mode, use the full frame budget
-            let transmission_limit = if fair {
-                frame_budget.min(deficit)
-            } else {
-                frame_budget
-            };
-
-            let (offsets, encode_length) = stream.pending.poll_transmit(transmission_limit);
+            let max_buf_size = buf.remaining_mut() - 1 - VarInt::size(id.into());
+            let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
                 stream.fin_pending = false;
             }
 
-            // Calculate bytes sent and update priority deficit
-            let bytes_sent = (offsets.end - offsets.start) as usize;
-            if fair && bytes_sent > 0 {
-                self.pending.update_priority_deficit(priority, bytes_sent);
-                // Reset consecutive skips counter since we successfully sent data
-                consecutive_skips = 0;
-            }
-
-            // Determine if we should advance to the next priority
-            let should_advance_priority = if stream.is_pending() {
-                // Stream still has data
+            if stream.is_pending() {
+                // If the stream still has pending data, reinsert it, possibly with an updated priority value
+                // Fairness with other streams is achieved by implementing round-robin scheduling,
+                // so that the other streams will have a chance to write data
+                // before we touch this stream again.
                 if fair {
-                    // In fair mode with multiple streams, push to back and advance to next priority
                     self.pending.push_pending(id, stream.priority);
-                    true
                 } else {
-                    // In unfair mode, reinsert at front and don't advance
                     self.pending.reinsert_pending(id, stream.priority);
-                    false
                 }
-            } else {
-                // Stream finished - check if we have enough deficit to stay at this priority
-                let remaining_deficit = self.pending.get_priority_deficit(priority);
-                remaining_deficit < STREAM_OVERHEAD
-            };
-
-            // Manually advance the priority index if needed
-            if should_advance_priority {
-                self.pending.advance_priority();
             }
 
             let meta = frame::StreamMeta { id, offsets, fin };
@@ -767,7 +675,7 @@ impl StreamsState {
             Some(x) => x,
         };
         if !stream.is_pending() {
-            self.pending.push_new_pending(frame.id, stream.priority);
+            self.pending.push_pending(frame.id, stream.priority);
         }
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);
@@ -787,18 +695,11 @@ impl StreamsState {
                     continue;
                 }
                 if !stream.is_pending() {
-                    self.pending.push_new_pending(id, stream.priority);
+                    self.pending.push_pending(id, stream.priority);
                 }
                 stream.pending.retransmit_all_for_0rtt();
             }
         }
-    }
-
-    pub(crate) fn has_retransmit(&self) -> bool {
-        self.send.values().any(|s| {
-            s.as_ref()
-                .is_some_and(|stream| stream.pending.has_retransmit())
-        })
     }
 
     pub(crate) fn received_max_streams(
@@ -847,7 +748,6 @@ impl StreamsState {
         {
             if ss.increase_max_data(offset) {
                 if write_limit > 0 {
-                    // debug!(stream = ?id, "stream unblocked by MAX_STREAM_DATA");
                     self.events.push_back(StreamEvent::Writable { id });
                 } else if !ss.connection_blocked {
                     // The stream is still blocked on the connection flow control
@@ -1060,19 +960,6 @@ impl StreamsState {
         }
     }
 
-    pub(super) fn max_path_skew(&self, id: StreamId) -> Option<std::time::Duration> {
-        if let Some(skew) = self
-            .recv
-            .get(&id)
-            .and_then(|s| s.as_ref())
-            .and_then(|s| s.as_open_recv())
-            .and_then(|s| s.max_path_skew)
-        {
-            return Some(skew);
-        }
-        self.max_path_skew.map(std::time::Duration::from_micros)
-    }
-
     pub(crate) fn queued_streams_stats(&self) -> (usize, usize) {
         let mut count = 0;
         let mut bytes = 0;
@@ -1096,18 +983,15 @@ pub(super) fn get_or_insert_send(
 #[inline]
 pub(super) fn get_or_insert_recv(
     initial_max_data: u64,
-    initial_max_path_skew: Option<u64>,
 ) -> impl FnMut(&mut Option<StreamRecv>) -> &mut Recv {
     move |opt| {
         *opt = opt.take().map(|s| match s {
             StreamRecv::Free(recv) => StreamRecv::Open(recv),
             s => s,
         });
-        opt.get_or_insert_with(|| {
-            StreamRecv::Open(Recv::new(initial_max_data, initial_max_path_skew))
-        })
-        .as_open_recv_mut()
-        .unwrap()
+        opt.get_or_insert_with(|| StreamRecv::Open(Recv::new(initial_max_data)))
+            .as_open_recv_mut()
+            .unwrap()
     }
 }
 
@@ -1115,11 +999,10 @@ pub(super) fn get_or_insert_recv(
 mod tests {
     use super::*;
     use crate::{
-        PathId, ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
-        connection::{State as ConnState, Streams},
+        ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
+        connection::State as ConnState, connection::Streams,
     };
     use bytes::Bytes;
-    use tracing_subscriber;
 
     fn make(side: Side) -> StreamsState {
         StreamsState::new(
@@ -1130,13 +1013,6 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
-    }
-
-    fn setup_tracing() {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_test_writer()
-            .try_init();
     }
 
     #[test]
@@ -1161,10 +1037,7 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[0; MESSAGE_SIZE]),
                     },
-                    2048,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    2048
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1205,10 +1078,7 @@ mod tests {
                         fin: false,
                         data: Bytes::from_static(&[0; 2048]),
                     },
-                    2048,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    2048
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1271,10 +1141,7 @@ mod tests {
                         fin: false,
                         data: Bytes::from_static(&[0; 0]),
                     },
-                    0,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    0
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1337,10 +1204,7 @@ mod tests {
                         fin: false,
                         data: Bytes::from_static(&[0; 32]),
                     },
-                    32,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    32
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1372,10 +1236,7 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[0; 16]),
                     },
-                    16,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    16
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1398,10 +1259,7 @@ mod tests {
                         fin: false,
                         data: Bytes::from_static(&[0; 32])
                     },
-                    32,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    32
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1590,7 +1448,8 @@ mod tests {
         assert_eq!(server.pending.len(), 2);
 
         // Requeue the high priority stream to lowest priority. The initial send
-        // will use mid priority since the high one has been requeued lower.
+        // still uses high priority since it's queued that way. After that it will
+        // switch to low priority
         let mut high = SendStream {
             id: id_high,
             state: &mut server,
@@ -1599,46 +1458,23 @@ mod tests {
         };
         high.set_priority(-1).unwrap();
 
-        let mut buf = Vec::with_capacity(1000).limit(40);
-        let meta = server.write_stream_frames(&mut buf, true);
+        let mut buf = Vec::with_capacity(1000);
+        let mut buf_chunk = buf.limit(40);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        buf = buf_chunk.into_inner();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id_high);
 
+        // After requeuing we should end up with 2 priorities - not 3
+        assert_eq!(server.pending.len(), 2);
+
+        // Send the remaining data. The initial mid priority one should go first now
+        buf_chunk = buf.limit(1000);
+        let meta = server.write_stream_frames(&mut buf_chunk, true);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
 
-        // After requeuing we should end up with 1 priority left
-        assert_eq!(server.pending.len(), 1);
-        let mut buf = buf.into_inner();
-
-        // Send the remaining data. The initial high priority (now low) is the only one left.
-        let meta = server.write_stream_frames(&mut buf, true);
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].id, id_high);
-        assert!(!server.can_send_stream_data());
-        assert_eq!(server.pending.len(), 0);
-
-        let mut mid = SendStream {
-            id: id_mid,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        assert_eq!(mid.write(&[0; 100]).unwrap(), 100);
-        let mut high = SendStream {
-            id: id_high,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        high.set_priority(1).unwrap();
-        assert_eq!(high.write(&[0; 100]).unwrap(), 100);
-        assert_eq!(server.pending.len(), 2);
-
-        // Write again, high priority should go first
-        let meta = server.write_stream_frames(&mut buf, true);
-        assert_eq!(meta.len(), 2);
-        assert_eq!(meta[0].id, id_high);
-        assert_eq!(meta[1].id, id_mid);
         assert!(!server.can_send_stream_data());
         assert_eq!(server.pending.len(), 0);
     }
@@ -1720,90 +1556,6 @@ mod tests {
                 assert_eq!(
                     stream_ids,
                     vec![id_a, id_a, id_a, id_b, id_b, id_b, id_c, id_c, id_c]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn diff_stream_priority() {
-        for fair in [true, false] {
-            let mut server = make(Side::Server);
-            server.set_params(&TransportParameters {
-                initial_max_streams_bidi: 3u32.into(),
-                initial_max_data: 300u32.into(),
-                initial_max_stream_data_bidi_remote: 300u32.into(),
-                ..TransportParameters::default()
-            });
-
-            let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-            let mut streams = Streams {
-                state: &mut server,
-                conn_state: &state,
-            };
-
-            // a, b and c all have the same priority
-            let id_a = streams.open(Dir::Bi).unwrap();
-            let id_b = streams.open(Dir::Bi).unwrap();
-            let id_c = streams.open(Dir::Bi).unwrap();
-
-            let mut stream_a = SendStream {
-                id: id_a,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_a.write(&[b'a'; 100]).unwrap();
-
-            let mut stream_b = SendStream {
-                id: id_b,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_b.set_priority(1).unwrap();
-            stream_b.write(&[b'b'; 100]).unwrap();
-
-            let mut stream_c = SendStream {
-                id: id_c,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_c.write(&[b'c'; 100]).unwrap();
-
-            let mut metas = vec![];
-            let mut buf = Vec::with_capacity(1024);
-
-            // loop until all the streams are written
-            loop {
-                let mut buf_chunk = buf.limit(40);
-                let meta = server.write_stream_frames(&mut buf_chunk, fair);
-                if meta.is_empty() {
-                    break;
-                }
-                metas.extend(meta);
-                buf = buf_chunk.into_inner();
-            }
-
-            assert!(!server.can_send_stream_data());
-            assert_eq!(server.pending.len(), 0);
-
-            let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
-            if fair {
-                // When fairness is enabled, if we run out of buffer space to write out a stream,
-                // the stream is re-queued after all the streams with the same priority, with a RR
-                // among all priorities.
-                assert_eq!(
-                    stream_ids,
-                    vec![id_b, id_a, id_b, id_c, id_b, id_a, id_c, id_a, id_c]
-                );
-            } else {
-                // When fairness is disabled the stream is re-queued before all the other streams
-                // with the same priority. The first stream to write is always the highest priority.
-                assert_eq!(
-                    stream_ids,
-                    vec![id_b, id_b, id_b, id_a, id_a, id_a, id_c, id_c, id_c]
                 );
             }
         }
@@ -1903,9 +1655,6 @@ mod tests {
                     data: Bytes::from_static(&[0; 32]),
                 },
                 32,
-                PathId::INITIAL,
-                Duration::from_millis(100),
-                Instant::now(),
             )
             .unwrap();
         let mut pending = Retransmits::default();
@@ -1960,10 +1709,7 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0,
-                PathId::INITIAL,
-                Duration::from_millis(100),
-                Instant::now(),
+                0
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1977,10 +1723,7 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[]),
                     },
-                    0,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    0
                 )
                 .unwrap_err()
                 .code,
@@ -2005,10 +1748,7 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0,
-                PathId::INITIAL,
-                Duration::from_millis(100),
-                Instant::now(),
+                0
             ),
             Ok(ShouldTransmit(false))
         );
@@ -2026,10 +1766,7 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0,
-                PathId::INITIAL,
-                Duration::from_millis(100),
-                Instant::now(),
+                0
             ),
             Ok(ShouldTransmit(false))
         );
@@ -2043,10 +1780,7 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[]),
                     },
-                    0,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    0
                 )
                 .unwrap_err()
                 .code,
@@ -2065,10 +1799,7 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0,
-                PathId::INITIAL,
-                Duration::from_millis(100),
-                Instant::now(),
+                0
             ),
             Ok(ShouldTransmit(false))
         );
@@ -2086,10 +1817,7 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0,
-                PathId::INITIAL,
-                Duration::from_millis(100),
-                Instant::now(),
+                0
             ),
             Ok(ShouldTransmit(false))
         );
@@ -2116,10 +1844,7 @@ mod tests {
                         fin: true,
                         data: Bytes::from_static(&[]),
                     },
-                    0,
-                    PathId::INITIAL,
-                    Duration::from_millis(100),
-                    Instant::now(),
+                    0
                 )
                 .unwrap_err()
                 .code,
@@ -2152,10 +1877,7 @@ mod tests {
                     fin: true,
                     data: Bytes::from_static(&[]),
                 },
-                0,
-                PathId::INITIAL,
-                Duration::from_millis(100),
-                Instant::now(),
+                0
             ),
             Ok(ShouldTransmit(false))
         );
@@ -2394,483 +2116,5 @@ mod tests {
         // Assert that only `smaller_send_window` bytes are accepted
         assert_eq!(stream.write(&data), Ok(smaller_send_window as usize));
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
-    }
-
-    #[test]
-    fn drr_prevents_starvation() {
-        let mut server = make(Side::Server);
-        server.pending.set_base_quantum(50);
-        server.set_params(&TransportParameters {
-            initial_max_streams_bidi: 7u32.into(),
-            initial_max_data: 2000u32.into(),
-            initial_max_stream_data_bidi_remote: 2000u32.into(),
-            ..TransportParameters::default()
-        });
-
-        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-        let mut streams = Streams {
-            state: &mut server,
-            conn_state: &state,
-        };
-
-        // Create streams with different priorities
-        let id_bulk = streams.open(Dir::Bi).unwrap(); // id 1, quantum 25
-        let id_default1 = streams.open(Dir::Bi).unwrap(); // id 5, quantum 50
-        let id_medium1 = streams.open(Dir::Bi).unwrap(); // id 9, quantum 62
-        let id_medium2 = streams.open(Dir::Bi).unwrap(); // id 13, quantum 62
-        let id_high1 = streams.open(Dir::Bi).unwrap(); // id 17, quantum 75
-        let id_default2 = streams.open(Dir::Bi).unwrap(); // id 21, quantum 50
-        let id_high2 = streams.open(Dir::Bi).unwrap(); // id 25, quantum 75
-
-        // Set priorities and write data
-        let mut high1 = SendStream {
-            id: id_high1,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        high1.set_priority(100).unwrap();
-        assert_eq!(high1.write(&vec![b'H'; 100]).unwrap(), 100);
-
-        let mut high2 = SendStream {
-            id: id_high2,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        high2.set_priority(100).unwrap();
-        assert_eq!(high2.write(&vec![b'H'; 150]).unwrap(), 150);
-
-        let mut medium1 = SendStream {
-            id: id_medium1,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        medium1.set_priority(50).unwrap();
-        assert_eq!(medium1.write(&vec![b'M'; 100]).unwrap(), 100);
-
-        let mut medium2 = SendStream {
-            id: id_medium2,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        medium2.set_priority(50).unwrap();
-        assert_eq!(medium2.write(&vec![b'M'; 300]).unwrap(), 300);
-
-        let mut bulk = SendStream {
-            id: id_bulk,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        bulk.set_priority(-100).unwrap();
-        assert_eq!(bulk.write(&vec![b'B'; 50]).unwrap(), 50);
-
-        let mut default1 = SendStream {
-            id: id_default1,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        assert_eq!(default1.write(&vec![b'D'; 500]).unwrap(), 500);
-
-        let mut default2 = SendStream {
-            id: id_default2,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        assert_eq!(default2.write(&vec![b'D'; 200]).unwrap(), 200);
-        assert_eq!(server.pending.len(), 7);
-
-        let mut buf = Vec::with_capacity(1000);
-
-        // We add 200 bytes of buffer space per round
-        let max_size = 200;
-        let mut buf_chunk = buf.limit(max_size);
-
-        // 1st round, we expect: high1, medium1, default1 to send => 75 + 62 + 50 => 187 >= 200 - 25
-        // 25 is the STREAM_BOUND overhead we reserve to avoid going over the limit
-        // There is not engough space for bulk, it will carry its deficit forward (x2)
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        assert_eq!(meta.len(), 3);
-        assert_eq!(meta[0].id, id_high1);
-        assert_eq!(meta[1].id, id_medium1);
-        assert_eq!(meta[2].id, id_default1);
-
-        // 2nd round: bulk, high2, medium2 => (25*2) + 75 + 62 => 187 >= 200 - 25
-        buf_chunk = buf.limit(max_size);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        assert_eq!(meta.len(), 3);
-        assert_eq!(meta[0].id, id_bulk);
-        assert_eq!(meta[1].id, id_high2);
-        assert_eq!(meta[2].id, id_medium2);
-
-        // no longer pending: bulk => 50 bytes total
-        assert!(
-            !server
-                .pending
-                .streams
-                .iter()
-                .any(|s| s.1.iter().any(|id| *id == id_bulk))
-        );
-        assert_eq!(server.pending.len(), 6);
-
-        // Third round: default2, high1 (done), high2 => (50*2) + 75 = 175 >= 200 - 25
-        // No medium => deficit x2
-        buf_chunk = buf.limit(max_size);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        assert_eq!(meta.len(), 3);
-        assert_eq!(meta[0].id, id_default2);
-        assert_eq!(meta[1].id, id_high1);
-        assert_eq!(meta[2].id, id_high2);
-        assert!(
-            !server
-                .pending
-                .streams
-                .iter()
-                .any(|s| s.1.iter().any(|id| *id == id_high1))
-        );
-        assert_eq!(server.pending.len(), 5);
-
-        // 4th round: medium1 (done), medium2, default1 => (62*2) + 50 = ~175 >= 200 - 25 (some header overhead)
-        // no high => deficit x2
-        buf_chunk = buf.limit(max_size);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        assert_eq!(meta.len(), 3);
-        assert_eq!(meta[0].id, id_medium1);
-        assert_eq!(meta[1].id, id_medium2);
-        assert_eq!(meta[2].id, id_default1);
-        assert!(
-            !server
-                .pending
-                .streams
-                .iter()
-                .any(|s| s.1.iter().any(|id| *id == id_medium1))
-        );
-        assert_eq!(server.pending.len(), 4);
-
-        // 5th round: high2 (done), medium2, default2, medium2 => 25 + 62 + 50 + 45 >= 200 - 25
-        // medium2 should be called twice (and fill the buffer) as there is a rotation since all
-        // priorities left have no more deficit available
-        buf_chunk = buf.limit(max_size);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        assert_eq!(meta.len(), 4);
-        assert_eq!(meta[0].id, id_high2);
-        assert_eq!(meta[1].id, id_medium2);
-        assert_eq!(meta[2].id, id_default2);
-        assert_eq!(meta[3].id, id_medium2);
-        assert!(
-            !server
-                .pending
-                .streams
-                .iter()
-                .any(|s| s.1.iter().any(|id| *id == id_high2))
-        );
-        assert_eq!(server.pending.len(), 3);
-
-        // 6th round: default1, medium2 (done), default2 (done), default1 => 50 + 45 + 50 + 35 >= 200 - 25
-        buf_chunk = buf.limit(max_size);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        assert_eq!(meta.len(), 4);
-        assert_eq!(meta[0].id, id_default1);
-        assert_eq!(meta[1].id, id_medium2);
-        assert_eq!(meta[2].id, id_default2);
-        assert_eq!(meta[0].id, id_default1);
-        assert!(
-            !server
-                .pending
-                .streams
-                .iter()
-                .any(|s| s.1.iter().any(|id| *id == id_medium2))
-        );
-        assert!(
-            !server
-                .pending
-                .streams
-                .iter()
-                .any(|s| s.1.iter().any(|id| *id == id_default2))
-        );
-        assert_eq!(server.pending.len(), 1);
-
-        // 7th round: default1 => 200 >= 200 - 25
-        // last stream left, can use more than its deficit available
-        buf_chunk = buf.limit(max_size);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].id, id_default1);
-        assert!(
-            server
-                .pending
-                .streams
-                .iter()
-                .any(|s| s.1.iter().any(|id| *id == id_default1))
-        );
-
-        // 8th round: default1 (done)
-        buf_chunk = buf.limit(max_size);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].id, id_default1);
-        assert!(!server.can_send_stream_data());
-        assert_eq!(server.pending.len(), 0);
-    }
-
-    #[test]
-    fn drr_load_balancing() {
-        let mut server = make(Side::Server);
-        server.pending.set_base_quantum(50);
-        server.set_params(&TransportParameters {
-            initial_max_streams_bidi: 3u32.into(),
-            initial_max_data: 1000u32.into(),
-            initial_max_stream_data_bidi_remote: 1000u32.into(),
-            ..TransportParameters::default()
-        });
-
-        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-        let mut streams = Streams {
-            state: &mut server,
-            conn_state: &state,
-        };
-
-        // Create streams with different priorities
-        let id_a = streams.open(Dir::Bi).unwrap(); // id 1, quantum 75
-        let id_b = streams.open(Dir::Bi).unwrap(); // id 5, quantum 50
-        let id_c = streams.open(Dir::Bi).unwrap(); // id 9, quantum 75
-
-        let mut stream_a = SendStream {
-            id: id_a,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        stream_a.set_priority(100).unwrap();
-        assert_eq!(stream_a.write(&vec![b'A'; 50]).unwrap(), 50);
-
-        let mut stream_b = SendStream {
-            id: id_b,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        assert_eq!(stream_b.write(&vec![b'B'; 200]).unwrap(), 200);
-        let mut stream_c = SendStream {
-            id: id_c,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        stream_c.set_priority(100).unwrap();
-        assert_eq!(stream_c.write(&vec![b'C'; 300]).unwrap(), 300);
-        assert_eq!(server.pending.len(), 3);
-
-        let mut buf = Vec::with_capacity(1000);
-        // As the stream a does not require all its quantum, stream c gets to send the remaining data
-        let mut buf_chunk = buf.limit(90);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        assert_eq!(meta.len(), 2);
-        assert_eq!(meta[0].id, id_a); // 50 bytes
-        assert_eq!(meta[1].id, id_c); // 25 bytes
-        assert_eq!(server.pending.len(), 2);
-
-        buf_chunk = buf.limit(500);
-        let meta2 = server.write_stream_frames(&mut buf_chunk, true);
-
-        assert_eq!(meta2.len(), 4);
-        assert_eq!(meta2[0].id, id_b); // 50 bytes
-        assert_eq!(meta2[1].id, id_c); // 75 bytes
-        assert_eq!(meta2[2].id, id_b); // remaining bytes
-        assert_eq!(meta2[3].id, id_c); // remaining bytes
-        assert!(!server.can_send_stream_data());
-        assert_eq!(server.pending.len(), 0);
-    }
-
-    #[test]
-    fn drr_deficit_carry_forward() {
-        // Test that deficit is carried forward correctly when a stream is not called during a round
-        let mut server = make(Side::Server);
-        server.pending.set_base_quantum(50);
-        server.set_params(&TransportParameters {
-            initial_max_streams_bidi: 2u32.into(),
-            initial_max_data: 2000u32.into(),
-            initial_max_stream_data_bidi_remote: 2000u32.into(),
-            ..TransportParameters::default()
-        });
-
-        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-        let mut streams = Streams {
-            state: &mut server,
-            conn_state: &state,
-        };
-
-        let id_a = streams.open(Dir::Bi).unwrap();
-        let id_b = streams.open(Dir::Bi).unwrap();
-
-        // Stream A: write very large amount
-        SendStream {
-            id: id_a,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        }
-        .write(&vec![b'A'; 400])
-        .unwrap();
-
-        // Stream B: write only small amount (less than quantum)
-        let mut b = SendStream {
-            id: id_b,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        b.set_priority(-100).unwrap();
-        b.write(&vec![b'B'; 50]).unwrap();
-        assert_eq!(server.pending.len(), 2);
-
-        let mut buf = Vec::with_capacity(1000);
-
-        // First call: streams write in one round but with not enough buffer for both
-        // the deficit of stream B should be carried forward and served first in the next round
-        let mut buf_chunk = buf.limit(60);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        // Verify that only stream a got served
-        let a_wrote = meta.iter().any(|m| m.id == id_a);
-        let b_wrote = meta.iter().any(|m| m.id == id_b);
-        assert_eq!(meta.len(), 1);
-        assert!(a_wrote, "Stream A should write");
-        assert!(!b_wrote, "Stream B should have not written yet");
-
-        // Second call, stream B can write up to twice its quantum (25*2 = 50) and do it first due to RR
-        buf_chunk = buf.limit(100);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
-
-        let a_wrote = meta.iter().any(|m| m.id == id_a);
-        let b_wrote = meta.iter().any(|m| m.id == id_b);
-        assert!(a_wrote, "Stream A should write");
-        assert!(b_wrote, "Stream B should write");
-        assert_eq!(meta.len(), 2);
-        assert_eq!(meta[0].id, id_b);
-        assert_eq!(meta[0].offsets.start, 0);
-        assert_eq!(meta[0].offsets.end, 50);
-        assert_eq!(server.pending.len(), 1);
-
-        // Third call, stream B is done, stream A should write remaining data
-        buf_chunk = buf.limit(500);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        tracing::debug!("Sent metas: {:?}", meta);
-
-        // No more pending data, stream A should have sent remaining data
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].offsets.end, 400);
-        assert!(!server.can_send_stream_data());
-        assert_eq!(server.pending.len(), 0);
-    }
-
-    #[test]
-    fn drr_utilization_one_stream() {
-        let mut server = make(Side::Server);
-        server.pending.set_base_quantum(50);
-        server.set_params(&TransportParameters {
-            initial_max_streams_bidi: 1u32.into(),
-            initial_max_data: 1000u32.into(),
-            initial_max_stream_data_bidi_remote: 1000u32.into(),
-            ..TransportParameters::default()
-        });
-
-        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-        let mut streams = Streams {
-            state: &mut server,
-            conn_state: &state,
-        };
-
-        let id_a = streams.open(Dir::Bi).unwrap();
-        SendStream {
-            id: id_a,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        }
-        .write(&vec![b'A'; 200])
-        .unwrap();
-
-        let mut buf = Vec::with_capacity(1000);
-        let meta = server.write_stream_frames(&mut buf, true);
-
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].id, id_a);
-        assert_eq!(meta[0].offsets.start, 0);
-        assert_eq!(meta[0].offsets.end, 200);
-        assert!(!server.can_send_stream_data());
-        assert_eq!(server.pending.len(), 0);
-    }
-
-    #[test]
-    fn drr_utilization_two_streams() {
-        let mut server = make(Side::Server);
-        server.pending.set_base_quantum(50);
-        server.set_params(&TransportParameters {
-            initial_max_streams_bidi: 2u32.into(),
-            initial_max_data: 2000u32.into(),
-            initial_max_stream_data_bidi_remote: 2000u32.into(),
-            ..TransportParameters::default()
-        });
-
-        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-        let mut streams = Streams {
-            state: &mut server,
-            conn_state: &state,
-        };
-
-        let id_a = streams.open(Dir::Bi).unwrap();
-        let id_b = streams.open(Dir::Bi).unwrap();
-        SendStream {
-            id: id_a,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        }
-        .write(&vec![b'A'; 200])
-        .unwrap();
-
-        let mut b = SendStream {
-            id: id_b,
-            state: &mut server,
-            pending: &mut pending,
-            conn_state: &state,
-        };
-        b.set_priority(100).unwrap();
-        b.write(&vec![b'B'; 200]).unwrap();
-
-        let mut metas = vec![];
-        let mut buf = Vec::with_capacity(2000);
-        loop {
-            let meta = server.write_stream_frames(&mut buf, true);
-            if meta.is_empty() {
-                break;
-            }
-            metas.extend(meta);
-        }
     }
 }

@@ -3843,15 +3843,11 @@ impl Connection {
                     self.read_crypto(Epoch::Data, &frame, payload_len)?;
                 }
                 Frame::Stream(frame) => {
-                    let Some(path) = self.paths.get(&path_id) else {
+                    let Some(_path) = self.paths.get(&path_id) else {
                         debug!(%path_id, "discarding STREAM frame for unknown path");
                         continue;
                     };
-                    if self
-                        .streams
-                        .received(frame, payload_len, path_id, path.data.rtt.get(), now)?
-                        .should_transmit()
-                    {
+                    if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[Epoch::Data].pending.max_data = true;
                     }
                 }

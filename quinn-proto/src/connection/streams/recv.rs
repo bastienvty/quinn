@@ -1,7 +1,6 @@
-use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::mem;
-use std::time::{Duration, Instant};
+
 use thiserror::Error;
 use tracing::debug;
 
@@ -9,7 +8,7 @@ use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
-use crate::{PathId, TransportError, VarInt, frame};
+use crate::{TransportError, VarInt, frame};
 
 #[derive(Debug, Default)]
 pub(super) struct Recv {
@@ -19,20 +18,16 @@ pub(super) struct Recv {
     sent_max_stream_data: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
-    pub(super) max_path_skew: Option<Duration>,
-    sampler: FxHashMap<PathId, ArrivalRateSampler>,
 }
 
 impl Recv {
-    pub(super) fn new(initial_max_data: u64, initial_max_path_skew: Option<u64>) -> Box<Self> {
+    pub(super) fn new(initial_max_data: u64) -> Box<Self> {
         Box::new(Self {
             state: RecvState::default(),
             assembler: Assembler::new(),
             sent_max_stream_data: initial_max_data,
             end: 0,
             stopped: false,
-            max_path_skew: initial_max_path_skew.map(|v| Duration::from_millis(v)),
-            sampler: FxHashMap::default(),
         })
     }
 
@@ -54,9 +49,6 @@ impl Recv {
         payload_len: usize,
         received: u64,
         max_data: u64,
-        path_id: PathId,
-        rtt: Duration,
-        now: Instant,
     ) -> Result<(u64, bool), TransportError> {
         let end = frame.offset + frame.data.len() as u64;
         if end >= 2u64.pow(62) {
@@ -71,11 +63,6 @@ impl Recv {
                 return Err(TransportError::FINAL_SIZE_ERROR(""));
             }
         }
-
-        self.sampler
-            .entry(path_id)
-            .or_insert_with(|| ArrivalRateSampler::new(now))
-            .on_data_arrived(frame.data.len(), rtt, now, path_id);
 
         let new_bytes = self.credit_consumed_by(end, received, max_data)?;
 
@@ -276,15 +263,11 @@ impl<'a> Chunks<'a> {
             Entry::Vacant(_) => return Err(ReadableError::ClosedStream),
         };
 
-        let mut recv = match get_or_insert_recv(
-            streams.stream_receive_window,
-            streams.max_path_skew,
-        )(entry.get_mut())
-        .stopped
-        {
-            true => return Err(ReadableError::ClosedStream),
-            false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
-        };
+        let mut recv =
+            match get_or_insert_recv(streams.stream_receive_window)(entry.get_mut()).stopped {
+                true => return Err(ReadableError::ClosedStream),
+                false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
+            };
 
         recv.assembler.ensure_ordering(ordered)?;
         Ok(Self {
@@ -457,66 +440,6 @@ impl Default for RecvState {
     }
 }
 
-#[derive(Debug)]
-struct ArrivalRateSampler {
-    /// Total bytes arrived for this stream
-    total_arrived: usize,
-    /// Start of current measurement window
-    window_start: Instant,
-    /// Bytes in current window
-    window_bytes: usize,
-    /// Smoothed arrival rate (bytes/sec)
-    arrival_rate: u64,
-    /// Minimum window duration before computing rate
-    min_window: Duration,
-    rtt: Duration,
-}
-
-impl ArrivalRateSampler {
-    fn new(now: Instant) -> Self {
-        Self {
-            total_arrived: 0,
-            window_start: now,
-            window_bytes: 0,
-            arrival_rate: 0,
-            min_window: Duration::from_millis(50), // Configurable
-            rtt: Duration::from_millis(10000),     // Very big initial RTT
-        }
-    }
-
-    // TODO(@bastienvty): remove path_id
-    fn on_data_arrived(&mut self, bytes: usize, rtt: Duration, now: Instant, path_id: PathId) {
-        self.total_arrived += bytes;
-        self.window_bytes += bytes;
-        self.rtt = rtt;
-
-        let elapsed = now.saturating_duration_since(self.window_start);
-        if elapsed >= self.min_window && self.window_bytes > 0 {
-            let sample_rate = (self.window_bytes as f64 / elapsed.as_secs_f64()) as u64;
-
-            // EWMA smoothing (α = 0.3)
-            const ALPHA: f64 = 0.3;
-            if self.arrival_rate == 0 {
-                self.arrival_rate = sample_rate;
-            } else {
-                self.arrival_rate =
-                    (ALPHA * sample_rate as f64 + (1.0 - ALPHA) * self.arrival_rate as f64) as u64;
-            }
-
-            // tracing::debug!(
-            //     path_id = ?path_id,
-            //     "arrival rate: {} Mbps, rtt: {} ms",
-            //     self.arrival_rate * 8 / 1_000_000,
-            //     self.rtt.as_millis()
-            // );
-
-            // Reset window
-            self.window_start = now;
-            self.window_bytes = 0;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
@@ -530,10 +453,8 @@ mod tests {
         const INITIAL_BYTES: u64 = 3;
         const INITIAL_OFFSET: u64 = 3;
         const RECV_WINDOW: u64 = 8;
-        let mut s = Recv::new(RECV_WINDOW, None);
+        let mut s = Recv::new(RECV_WINDOW);
         let mut data_recvd = 0;
-        let now = Instant::now();
-        let rtt = Duration::from_millis(100);
         // Receive bytes 3..6
         let (new_bytes, is_closed) = s
             .ingest(
@@ -546,9 +467,6 @@ mod tests {
                 123,
                 data_recvd,
                 data_recvd + 1024,
-                PathId::INITIAL,
-                rtt,
-                now,
             )
             .unwrap();
         data_recvd += new_bytes;
@@ -582,9 +500,6 @@ mod tests {
                 123,
                 data_recvd,
                 data_recvd + 1024,
-                PathId::INITIAL,
-                rtt,
-                now,
             )
             .unwrap();
         data_recvd += new_bytes;
@@ -610,9 +525,6 @@ mod tests {
                 123,
                 data_recvd,
                 data_recvd + 1024,
-                PathId::INITIAL,
-                rtt,
-                now,
             )
             .unwrap();
         assert_eq!(

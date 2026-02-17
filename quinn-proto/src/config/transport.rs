@@ -59,8 +59,6 @@ pub struct TransportConfig {
 
     pub(crate) max_additional_paths: Option<u32>,
     pub(crate) packet_scheduler: Option<Arc<dyn scheduler::PacketSchedulerFactory + Send + Sync>>,
-
-    pub(crate) max_skew: Option<VarInt>,
 }
 
 impl TransportConfig {
@@ -392,16 +390,6 @@ impl TransportConfig {
         self.packet_scheduler = Some(factory);
         self
     }
-
-    /// Maximum skew in milliseconds to tolerate between paths in a multipath connection
-    ///
-    /// Is used to delimit the acceptable difference in RTT between paths. If the skew exceeds this
-    /// value, the connection may take corrective actions, such as re-evaluating path selection or
-    /// adjusting scheduling.
-    pub fn max_skew(&mut self, value: VarInt) -> &mut Self {
-        self.max_skew = Some(value);
-        self
-    }
 }
 
 impl Default for TransportConfig {
@@ -448,8 +436,6 @@ impl Default for TransportConfig {
 
             max_additional_paths: None,
             packet_scheduler: None,
-
-            max_skew: None,
         }
     }
 }
@@ -485,7 +471,6 @@ impl fmt::Debug for TransportConfig {
             qlog_sink,
             max_additional_paths,
             packet_scheduler,
-            max_skew,
         } = self;
         let mut s = fmt.debug_struct("TransportConfig");
 
@@ -519,8 +504,7 @@ impl fmt::Debug for TransportConfig {
                 "max_additional_paths",
                 &max_additional_paths.map(|x| x.to_string()),
             )
-            .field("packet_scheduler", &packet_scheduler)
-            .field("max_skew", &max_skew);
+            .field("packet_scheduler", &packet_scheduler);
         if cfg!(feature = "qlog") {
             s.field("qlog_stream", &qlog_sink.is_enabled());
         }

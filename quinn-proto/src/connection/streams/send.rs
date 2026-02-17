@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use thiserror::Error;
 
-use crate::{PathId, VarInt, connection::send_buffer::SendBuffer, frame};
+use crate::{VarInt, connection::send_buffer::SendBuffer, frame};
 
 #[derive(Debug)]
 pub(super) struct Send {
@@ -15,8 +15,6 @@ pub(super) struct Send {
     pub(super) connection_blocked: bool,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
     pub(super) stop_reason: Option<VarInt>,
-    pub(super) anchor_path: Option<PathId>,
-    pub(super) mode: SchedulingMode,
 }
 
 impl Send {
@@ -29,8 +27,6 @@ impl Send {
             fin_pending: false,
             connection_blocked: false,
             stop_reason: None,
-            anchor_path: None,
-            mode: SchedulingMode::Striped,
         })
     }
 
@@ -66,12 +62,6 @@ impl Send {
         }
         let budget = self.max_data - self.pending.offset();
         if budget == 0 {
-            tracing::debug!(
-                connection_blocked = self.connection_blocked,
-                max_data = self.max_data,
-                data_sent = self.pending.offset(),
-                "write blocked by stream-level flow control"
-            );
             return Err(WriteError::Blocked);
         }
         let mut limit = limit.min(budget) as usize;
@@ -312,12 +302,6 @@ pub enum FinishError {
     /// The stream has not been opened or was already finished or reset
     #[error("closed stream")]
     ClosedStream,
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(super) enum SchedulingMode {
-    Striped,
-    Pinned,
 }
 
 #[cfg(test)]

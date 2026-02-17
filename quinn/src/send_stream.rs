@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use proto::{ClosedStream, ConnectionError, FinishError, PathId, StreamId, Written};
+use proto::{ClosedStream, ConnectionError, FinishError, StreamId, Written};
 use thiserror::Error;
 
 use crate::{
@@ -287,29 +287,6 @@ impl SendStream {
         buf: &[u8],
     ) -> Poll<Result<usize, WriteError>> {
         pin!(self.get_mut().write(buf)).as_mut().poll(cx)
-    }
-
-    /// Set the anchor path for this stream.
-    ///
-    /// The anchor path serves as the reference for scheduling decisions:
-    /// - In Pinned mode, data is sent exclusively on the anchor path
-    /// - In Striped mode, the anchor's RTT is the baseline for skew calculation
-    ///
-    /// If not set, the stream has no path preference and may use any available path.
-    ///
-    /// Returns an error if the stream is closed or if the extension for path-aware
-    /// scheduling is not enabled.
-    pub fn set_anchor(&self, path_id: PathId) -> Result<(), ClosedStream> {
-        let mut conn = self.conn.state.lock("SendStream::set_anchor");
-        conn.inner.send_stream(self.stream).set_anchor(path_id)
-    }
-
-    /// Get the current anchor path for this stream.
-    ///
-    /// Returns `None` if no anchor has been set.
-    pub fn anchor(&self) -> Result<Option<PathId>, ClosedStream> {
-        let mut conn = self.conn.state.lock("SendStream::anchor");
-        conn.inner.send_stream(self.stream).anchor()
     }
 }
 
