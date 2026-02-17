@@ -532,7 +532,14 @@ impl TransportParameters {
                     params.max_receive_timestamps_per_ack = Some(r.get().unwrap())
                 }
                 TransportParameterId::InitialMaxPathId => {
-                    params.initial_max_path_id = Some(r.get().unwrap());
+                    if params.initial_max_path_id.is_some() {
+                        return Err(Error::Malformed);
+                    }
+                    let v: PathId = r.get().map_err(|_| Error::IllegalValue)?;
+                    if len != v.size() {
+                        return Err(Error::Malformed);
+                    }
+                    params.initial_max_path_id = Some(v);
                 }
                 _ => {
                     macro_rules! parse {
@@ -580,10 +587,6 @@ impl TransportParameters {
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-4.38.1
             || params
                 .preferred_address.is_some_and(|x| x.connection_id.is_empty())
-            // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#section-2.1-5
-            || params.initial_max_path_id.is_some_and(|path_id| {
-                path_id > PathId::MAX
-            })
         {
             return Err(Error::IllegalValue);
         }
@@ -842,6 +845,15 @@ mod test {
         assert_eq!(
             TransportParameters::read(Side::Client, &mut buf.as_slice()).unwrap(),
             params
+        );
+        buf.clear();
+        buf.write_var(TransportParameterId::InitialMaxPathId as u64);
+        let value = VarInt::from_u64(u64::from(u32::MAX) + 1).unwrap();
+        buf.write_var(value.size() as u64);
+        buf.write(value);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()),
+            Err(Error::IllegalValue)
         );
     }
 

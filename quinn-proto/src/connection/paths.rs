@@ -147,7 +147,10 @@ impl std::fmt::Display for PathId {
 
 impl coding::Codec for PathId {
     fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {
-        VarInt::decode(buf).map(|v| Self(v.0 as u32))
+        // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#section-2.1-5
+        let val = VarInt::decode(buf)?;
+        let raw = u32::try_from(val.0).map_err(|_| coding::UnexpectedEnd)?;
+        Ok(Self(raw))
     }
 
     fn encode<B: bytes::BufMut>(&self, buf: &mut B) {
