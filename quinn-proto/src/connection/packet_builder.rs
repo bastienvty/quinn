@@ -234,20 +234,21 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             false => 0,
         };
 
-        let in_flight = conn
+        let Some(data) = conn
             .paths
-            .get(&path_id)
-            .expect("path_id must be valid to be processed in finish_and_track")
-            .data
-            .in_flight
-            .bytes;
-        let rate_sampler_state =
-            conn.path_data_mut(path_id)
-                .rate_sampler
-                .new_packet_state(now, in_flight, size as u64);
+            .get_mut(path_id)
+            .and_then(|p| p.data.active_mut())
+        else {
+            return; // unreachable! should never happen
+        };
+        let in_flight = data.in_flight.bytes;
+        let generation = data.generation();
+        let rate_sampler_state = data
+            .rate_sampler
+            .new_packet_state(now, in_flight, size as u64);
 
         let packet = SentPacket {
-            path_generation: conn.path_data(path_id).generation(),
+            path_generation: generation,
             largest_acked: sent.largest_acked,
             time_sent: now,
             size,
@@ -257,11 +258,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             rate_sampler_state,
         };
 
-        conn.paths
-            .get_mut(&path_id)
-            .expect("path_id must be valid to be processed in finish_and_track")
-            .data
-            .sent(exact_number, packet, &mut conn.spaces[epoch], path_id);
+        data.sent(exact_number, packet, &mut conn.spaces[epoch], path_id);
         conn.stats.paths.entry(path_id).or_default().sent_packets += 1;
         conn.stats.paths.entry(path_id).or_default().sent_bytes += size as u64;
         conn.reset_keep_alive(now);

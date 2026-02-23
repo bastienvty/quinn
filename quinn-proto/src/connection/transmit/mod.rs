@@ -74,13 +74,14 @@ impl<'a> Transmitter<'a> {
         if !self.conn.multipath_enabled() {
             return Some(PathId::INITIAL);
         }
-        for (&path_id, path) in self.conn.paths.iter() {
+        for (path_id, path) in self.conn.active_paths() {
             if self.conn.abandoned_paths.contains(&path_id)
                 || Some(path_id) > self.conn.negotiated_max_path_id()
             {
                 continue;
             }
-            if path.data.challenge_pending || !path.data.path_responses.is_empty() {
+
+            if path.challenge_pending || !path.path_responses.is_empty() {
                 return Some(path_id);
             }
             // Prioritize paths needing ACKs, pings, or loss probes.
@@ -116,19 +117,25 @@ impl<'a> Transmitter<'a> {
         let mut has_available = false;
         let mut paths_to_schedule = Vec::new();
 
-        for (&path_id, path) in &self.conn.paths {
-            if !self.conn.abandoned_paths.contains(&path_id) && path.data.validated {
-                let status = path.data.path_status.effective_status();
+        // cannot use `self.conn.active_paths()` because of borrow checker
+        for (path_id, path) in self
+            .conn
+            .paths
+            .iter()
+            .filter_map(|(id, p)| Some((id, p.data.active()?)))
+        {
+            if !self.conn.abandoned_paths.contains(&path_id) && path.validated {
+                let status = path.path_status.effective_status();
                 let is_available = matches!(status, PathStatusType::Available);
 
-                let cwnd = path.data.congestion.window();
-                let in_flight = path.data.in_flight.bytes;
-                let mtu = path.data.current_mtu() as u64;
-                let is_ready = !path.data.congested && cwnd > in_flight + max_size;
+                let cwnd = path.congestion.window();
+                let in_flight = path.in_flight.bytes;
+                let mtu = path.current_mtu() as u64;
+                let is_ready = !path.congested && cwnd > in_flight + max_size;
 
                 let info = crate::scheduler::SchedulerPathInfo {
                     path_id,
-                    rtt: &path.data.rtt,
+                    rtt: &path.rtt,
                     cwnd,
                     in_flight,
                     mtu,
@@ -342,7 +349,7 @@ impl<'a> Transmitter<'a> {
         })
     }
 
-    fn _established_with_gso(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
+    fn established_with_gso(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         debug_assert!(
             self.conn.state.is_established(),
             "discrepancy between transmit phase and connection state",
@@ -350,23 +357,21 @@ impl<'a> Transmitter<'a> {
 
         let max_size = self
             .conn
-            .paths
-            .values()
-            .map(|p| p.data.current_mtu())
+            .active_paths()
+            .map(|(_, d)| d.current_mtu())
             .max()? as u64;
 
         // Use packet scheduler to select the best path for transmission
         let path_id = match self.schedule_path(max_size) {
             Some(path_id) => path_id,
-            None => self.conn.paths.keys().copied().next()?,
+            None => self.conn.paths.first().map(|(id, _)| id)?,
         };
         let epoch = Epoch::Data;
 
         let has_available_path = self
             .conn
-            .paths
-            .values()
-            .any(|path| path.data.path_status.effective_status() == PathStatusType::Available);
+            .active_paths()
+            .any(|(_, d)| d.path_status.effective_status() == PathStatusType::Available);
 
         let mut transmit = TransmitBuf::new(
             buf,
@@ -404,7 +409,7 @@ impl<'a> Transmitter<'a> {
                 == PathStatusType::Backup;
 
         loop {
-            if self.conn.paths.get(&path_id).is_none() {
+            if self.conn.paths.get(path_id).is_none() {
                 // The path was removed while processing
                 break;
             }
@@ -636,7 +641,7 @@ impl<'a> Transmitter<'a> {
         })
     }
 
-    fn established(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
+    fn _established(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         debug_assert!(
             self.conn.state.is_established(),
             "discrepancy between transmit phase and connection state",
@@ -644,23 +649,21 @@ impl<'a> Transmitter<'a> {
 
         let max_size = self
             .conn
-            .paths
-            .values()
-            .map(|p| p.data.current_mtu())
+            .active_paths()
+            .map(|(_, d)| d.current_mtu())
             .max()? as u64;
 
         // Use packet scheduler to select the best path for transmission
         let path_id = match self.schedule_path(max_size) {
             Some(path_id) => path_id,
-            None => self.conn.paths.keys().copied().next()?,
+            None => self.conn.paths.first().map(|(id, _)| id)?,
         };
         let epoch = Epoch::Data;
 
         let has_available_path = self
             .conn
-            .paths
-            .values()
-            .any(|path| path.data.path_status.effective_status() == PathStatusType::Available);
+            .active_paths()
+            .any(|(_, d)| d.path_status.effective_status() == PathStatusType::Available);
 
         let mut transmit = TransmitBuf::new(
             buf,
@@ -941,7 +944,7 @@ impl<'a> Transmitter<'a> {
         }
 
         // TODO(@bastienvty): send on the fastest path
-        let path_id = self.conn.paths.keys().copied().next()?;
+        let path_id = self.conn.paths.first().map(|(id, _)| id)?;
         let rem_cid = self.active_remote_cid(path_id)?;
 
         let mut transmit = TransmitBuf::new(
@@ -1224,7 +1227,8 @@ impl<'a> Transmitter<'a> {
                 .conn
                 .paths
                 .values()
-                .map(|p| p.data.rtt.get())
+                .filter_map(|p| p.data.active())
+                .map(|d| d.rtt.get())
                 .min()
                 .unwrap_or(Duration::ZERO);
             self.conn.spaces[Epoch::Data].pending.ack_frequency = self
@@ -1302,17 +1306,23 @@ impl<'a> Transmitter<'a> {
     ) {
         // Update congestion controller
         if let Some(last_packet_number) = last_packet_number {
-            let path_data = &mut self.conn.paths.get_mut(&path_id).unwrap().data;
-            path_data
-                .congestion
-                .on_sent(self.now, buf.len() as u64, last_packet_number);
+            if let Some(path_data) = self
+                .conn
+                .paths
+                .get_mut(path_id)
+                .and_then(|p| p.data.active_mut())
+            {
+                path_data
+                    .congestion
+                    .on_sent(self.now, buf.len() as u64, last_packet_number);
 
-            self.conn.config.qlog_sink.emit_recovery_metrics(
-                path_data.pto_count,
-                path_data,
-                self.now,
-                self.conn.orig_rem_cid,
-            );
+                self.conn.config.qlog_sink.emit_recovery_metrics(
+                    path_data.pto_count,
+                    path_data,
+                    self.now,
+                    self.conn.orig_rem_cid,
+                );
+            }
         }
 
         // Mark app-limited if we only sent ACKs or nothing
@@ -1337,7 +1347,7 @@ impl<'a> Transmitter<'a> {
 
         let result = match self.phase {
             TransmitPhase::Handshake => self.handshake(buf),
-            TransmitPhase::Established => self.established(buf),
+            TransmitPhase::Established => self.established_with_gso(buf),
             TransmitPhase::Closing => self.closing(buf),
         };
 
