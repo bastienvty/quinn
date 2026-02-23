@@ -1295,6 +1295,7 @@ impl Connection {
         let mut stats = self.stats;
         stats.path.rtt = self.path.rtt.get();
         stats.path.cwnd = self.path.congestion.window();
+        stats.path.pacing_rate = self.path.congestion.pacing_rate(self.path.rtt.get());
         stats.path.current_mtu = self.path.mtud.current_mtu();
         stats.queued_datagrams = self.datagrams.outgoing.len();
         stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
