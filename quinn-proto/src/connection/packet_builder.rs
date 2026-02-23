@@ -259,8 +259,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         };
 
         data.sent(exact_number, packet, &mut conn.spaces[epoch], path_id);
-        conn.stats.paths.entry(path_id).or_default().sent_packets += 1;
-        conn.stats.paths.entry(path_id).or_default().sent_bytes += size as u64;
+        // safe: if here, the path must exist and have stats
+        let stats = &mut conn.paths.get_mut(path_id).unwrap().stats;
+        stats.sent_packets += 1;
+        stats.sent_bytes += size as u64;
         conn.reset_keep_alive(now);
 
         if size != 0 {

@@ -602,12 +602,7 @@ impl<'a> Transmitter<'a> {
                 PadDatagram::ToSize(probe_size),
             );
 
-            self.conn
-                .stats
-                .paths
-                .entry(path_id)
-                .or_default()
-                .sent_plpmtud_probes += 1;
+            self.conn.paths.get_mut(path_id)?.stats.sent_plpmtud_probes += 1;
         }
 
         self.conn
@@ -888,12 +883,7 @@ impl<'a> Transmitter<'a> {
                 PadDatagram::ToSize(probe_size),
             );
 
-            self.conn
-                .stats
-                .paths
-                .entry(path_id)
-                .or_default()
-                .sent_plpmtud_probes += 1;
+            self.conn.paths.get_mut(path_id)?.stats.sent_plpmtud_probes += 1;
         }
 
         self.conn

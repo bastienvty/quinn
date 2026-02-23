@@ -946,18 +946,14 @@ fn key_update() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PathId::INITIAL)
             .unwrap()
             .lost_packets,
         0
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PathId::INITIAL)
             .unwrap()
             .lost_packets,
         0
@@ -988,9 +984,7 @@ fn key_update() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&add_path)
+            .path_stats(add_path)
             .unwrap()
             .lost_packets,
         0
@@ -998,9 +992,7 @@ fn key_update() {
 
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
-            .paths
-            .get(&add_path)
+            .path_stats(add_path)
             .unwrap()
             .lost_packets,
         0

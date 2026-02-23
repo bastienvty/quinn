@@ -497,9 +497,8 @@ impl TestSuite {
 
         let response = recv.read_to_end(100 * 1024 * 1024).await?;
 
-        let stats = conn.stats();
         for path_id in 0..=conn.paths().len() as u32 {
-            if let Some(path_stats) = stats.paths.get(&PathId(path_id)) {
+            if let Ok(path_stats) = conn.path_stats(PathId(path_id)) {
                 if path_stats.received_bytes == 0 {
                     return Err(anyhow!("No data received on path {}", path_id));
                 }

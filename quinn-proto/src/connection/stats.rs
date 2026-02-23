@@ -1,8 +1,10 @@
 //! Connection statistics
 
-use rustc_hash::FxHashMap;
-
-use crate::{Dir, Duration, connection::PathId, frame::Frame};
+use crate::{
+    Dir, Duration,
+    connection::{PathDataState, PathState},
+    frame::Frame,
+};
 
 /// Statistics about UDP datagrams transmitted or received on a connection
 ///
@@ -167,6 +169,25 @@ impl std::fmt::Debug for FrameStats {
     }
 }
 
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeliveryRateStats {
+    /// The current delivery rate of the connection
+    pub rate: u64,
+    /// Whether the connection is application limited
+    pub app_limited: bool,
+    /// Total number of bytes delivered on this path
+    pub total_delivered: u64,
+    /// Total number of bytes lost on this path
+    pub total_lost: u64,
+    /// The amount of bytes delivered in the current round of acknowledgments
+    pub round_delivered: u64,
+    /// The amount of bytes lost in the current round
+    pub round_lost: u64,
+    /// The number of bytes in flight at the time of the last acknowledged packet
+    pub tx_in_flight: u64,
+}
+
 /// Statistics related to a transmission path
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -204,23 +225,28 @@ pub struct PathStats {
     pub delivery_stats: DeliveryRateStats,
 }
 
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct DeliveryRateStats {
-    /// The current delivery rate of the connection
-    pub rate: u64,
-    /// Whether the connection is application limited
-    pub app_limited: bool,
-    /// Total number of bytes delivered on this path
-    pub total_delivered: u64,
-    /// Total number of bytes lost on this path
-    pub total_lost: u64,
-    /// The amount of bytes delivered in the current round of acknowledgments
-    pub round_delivered: u64,
-    /// The amount of bytes lost in the current round
-    pub round_lost: u64,
-    /// The number of bytes in flight at the time of the last acknowledged packet
-    pub tx_in_flight: u64,
+impl From<&PathState> for PathStats {
+    fn from(state: &PathState) -> Self {
+        let mut stats = state.stats;
+        if let PathDataState::Active(data) = &state.data {
+            stats.rtt = data.rtt.get();
+            stats.congested = data.congested;
+            stats.cwnd = data.congestion.window();
+            stats.current_mtu = data.current_mtu();
+
+            let rs = &data.rate_sampler;
+            stats.delivery_stats = DeliveryRateStats {
+                rate: rs.delivery_rate(),
+                app_limited: rs.is_app_limited(),
+                total_delivered: rs.total_delivered(),
+                total_lost: rs.total_lost(),
+                round_delivered: rs.round_delivered(),
+                round_lost: rs.round_lost(),
+                tx_in_flight: rs.tx_in_flight(),
+            };
+        }
+        stats
+    }
 }
 
 /// Connection statistics
@@ -235,8 +261,6 @@ pub struct ConnectionStats {
     pub frame_tx: FrameStats,
     /// Statistics about frames received on a connection
     pub frame_rx: FrameStats,
-    /// Statistics related to the current transmission path
-    pub paths: FxHashMap<PathId, PathStats>,
     /// Statistics about currently queued datagrams
     pub queued_datagrams: usize,
     /// Statistics about currently queued datagrams bytes

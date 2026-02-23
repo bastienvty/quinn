@@ -696,6 +696,16 @@ impl Connection {
         self.0.state.lock("stats").inner.stats()
     }
 
+    /// Returns statistics for a specific path
+    pub fn path_stats(&self, path_id: PathId) -> Result<proto::PathStats, PathError> {
+        self.0
+            .state
+            .lock("path_stats")
+            .inner
+            .path_stats(path_id)
+            .ok_or_else(|| PathError::NotFound)
+    }
+
     /// Current state of the congestion control algorithm, for debugging purposes
     ///
     /// Returns the congestion state of the first available path in the connection.

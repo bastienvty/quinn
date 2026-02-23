@@ -182,6 +182,7 @@ pub(super) struct PathState {
     pub(super) local_cid: CidState,
     pub(super) data: PathDataState,
     pub(super) prev: Option<(ConnectionId, PathData)>,
+    pub(super) stats: PathStats,
 }
 
 impl PathState {
@@ -193,6 +194,7 @@ impl PathState {
                 None => PathDataState::Pending,
             },
             prev: None,
+            stats: PathStats::default(),
         }
     }
 

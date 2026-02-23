@@ -25,7 +25,7 @@ use crate::{
     cid_queue::CidQueue,
     coding::BufMutExt,
     config::{ServerConfig, TransportConfig},
-    connection::{packet_builder::PadDatagram, stats::DeliveryRateStats},
+    connection::packet_builder::PadDatagram,
     crypto::{self, KeyPair, Keys, PacketKey},
     frame::{
         self, Ack, AckFrequency, ApplicationClose, Close, ConnectionClose, Crypto, Datagram,
@@ -1261,10 +1261,10 @@ impl Connection {
                 PadDatagram::ToSize(probe_size),
             );
 
-            self.stats
-                .paths
-                .entry(path_id)
-                .or_default()
+            self.paths
+                .get_mut(path_id)
+                .unwrap()
+                .stats
                 .sent_plpmtud_probes += 1;
         }
 
@@ -1713,21 +1713,16 @@ impl Connection {
                         .on_max_ack_delay_timeout()
                 }
                 Timer::BlackHoleDetection(path_id) => {
-                    if let Some(path) = self.paths.get_mut(&path_id) {
-                        if path.data.mtud.confirm_black_hole(now) {
-                            path.data
-                                .congestion
-                                .on_mtu_update(path.data.mtud.current_mtu());
-                            if let Some(max_datagram_size) =
-                                self.datagrams().max_size(Some(path_id))
-                            {
-                                self.datagrams.drop_oversized(max_datagram_size);
+                    let max_datagram_size = self.datagrams().max_size(Some(path_id));
+                    if let Some(path) = self.paths.get_mut(path_id) {
+                        if let Some(active) = path.data.active_mut() {
+                            if active.mtud.confirm_black_hole(now) {
+                                active.congestion.on_mtu_update(active.mtud.current_mtu());
+                                if let Some(max_datagram_size) = max_datagram_size {
+                                    self.datagrams.drop_oversized(max_datagram_size);
+                                }
+                                path.stats.black_holes_detected += 1;
                             }
-                            self.stats
-                                .paths
-                                .get_mut(&path_id)
-                                .unwrap() // safe: we just created the entry above
-                                .black_holes_detected += 1;
                         }
                     }
                 }
@@ -1786,26 +1781,6 @@ impl Connection {
 
     /// Returns connection statistics
     pub fn stats(&mut self) -> ConnectionStats {
-        // TODO(@bastienvty): PathStats in PathState rather than ConnectionStats
-        // for (path_id, path) in self.paths.iter() {
-        //     let stat = self.stats.paths.entry(*path_id).or_default();
-        //     stat.rtt = path.data.rtt.get();
-        //     stat.congested = path.data.congested;
-        //     stat.cwnd = path.data.congestion.window();
-        //     stat.current_mtu = path.data.mtud.current_mtu();
-
-        //     let rs = &path.data.rate_sampler;
-        //     stat.delivery_stats = DeliveryRateStats {
-        //         rate: rs.delivery_rate(),
-        //         app_limited: rs.is_app_limited(),
-        //         total_delivered: rs.total_delivered(),
-        //         total_lost: rs.total_lost(),
-        //         round_delivered: rs.round_delivered(),
-        //         round_lost: rs.round_lost(),
-        //         tx_in_flight: rs.tx_in_flight(),
-        //     }
-        // }
-
         self.stats.queued_datagrams = self.datagrams.outgoing.len();
         self.stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
 
@@ -1813,6 +1788,11 @@ impl Connection {
             self.streams.queued_streams_stats();
 
         self.stats.clone()
+    }
+
+    /// Returns statistics for a specific path, or `None` if the path does not exist
+    pub fn path_stats(&self, path_id: PathId) -> Option<PathStats> {
+        Some(PathStats::from(self.paths.get(path_id)?))
     }
 
     /// Ping the remote endpoint through path 0
@@ -2310,11 +2290,7 @@ impl Connection {
                 self.path_data_mut(path_id).congested = false;
             }
             Ok(true) => {
-                self.stats
-                    .paths
-                    .entry(path_id)
-                    .or_default()
-                    .congestion_events += 1;
+                self.paths.get_mut(path_id).unwrap().stats.congestion_events += 1;
                 let path_data = self.path_data_mut(path_id);
                 path_data.congested = true;
                 path_data.congestion.on_congestion_event_v2(
@@ -2444,7 +2420,7 @@ impl Connection {
             let old_bytes_in_flight = self.path_data(path_id).in_flight.bytes;
             let largest_lost_sent =
                 self.spaces[epoch].pns(path_id).unwrap().sent_packets[&largest_lost].time_sent;
-            let path_stats = self.stats.paths.entry(path_id).or_default();
+            let path_stats = &mut self.paths.get_mut(path_id).unwrap().stats; // safe: path must exist if it has lost packets
             path_stats.lost_packets += lost_packets.len() as u64;
             path_stats.lost_bytes += size_of_lost_packets;
             trace!(
@@ -2482,9 +2458,10 @@ impl Connection {
             let path_data = self.path_data_mut(path_id);
             path_data.mtud.black_hole_detected(now, path_data.rtt.get());
             self.sync_black_hole_timer(path_id);
+            let path = self.paths.get_mut(path_id).unwrap();
+            let path_data = path.data.active_mut().unwrap();
 
             // Don't apply congestion penalty for lost ack-only packets
-            let path_data = self.path_data_mut(path_id);
             let lost_ack_eliciting = old_bytes_in_flight != path_data.in_flight.bytes;
 
             if lost_ack_eliciting {
@@ -2496,11 +2473,7 @@ impl Connection {
                     size_of_lost_packets,
                     &mut path_data.rate_sampler,
                 );
-                self.stats
-                    .paths
-                    .entry(path_id)
-                    .or_default()
-                    .congestion_events += 1;
+                path.stats.congestion_events += 1;
             } else {
                 path_data.congested = false;
             }
@@ -2513,16 +2486,13 @@ impl Connection {
                 .unwrap()
                 .take(packet)
                 .unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and therefore must not have been removed yet
-            self.paths
-                .get_mut(path_id)
-                .expect("lost MTU probe for unknown path")
-                .remove_in_flight(&info);
-            self.path_data_mut(path_id).mtud.on_probe_lost();
-            self.stats
+            let path = self
                 .paths
-                .entry(path_id)
-                .or_default()
-                .lost_plpmtud_probes += 1;
+                .get_mut(path_id)
+                .expect("lost MTU probe for unknown path");
+            path.remove_in_flight(&info);
+            path.data.active_mut().unwrap().mtud.on_probe_lost();
+            path.stats.lost_plpmtud_probes += 1;
         }
     }
 
@@ -2751,7 +2721,12 @@ impl Connection {
 
     /// Drops the path state, declaring any remaining in-flight packets as lost
     fn drop_path_state(&mut self, path_id: PathId, now: Instant) {
-        if let Some(data) = self.path(path_id) {
+        if let Some(path) = self.paths.get(path_id) {
+            let path_stats = PathStats::from(path);
+            let data = match path.data.active() {
+                Some(data) => data,
+                None => return,
+            };
             let lost_mtu_probe = data.mtud.in_flight_mtu_probe();
 
             let mut size_of_lost_packets = 0u64;
@@ -2785,6 +2760,10 @@ impl Connection {
                     false,
                 );
             }
+            self.events.push_back(Event::Path(PathEvent::Abandoned {
+                id: path_id,
+                path_stats,
+            }));
         }
 
         self.rem_cids.remove(&path_id);
@@ -2796,11 +2775,6 @@ impl Connection {
         self.endpoint_events
             .push_back(EndpointEventInner::ClosePath(path_id));
 
-        let path_stats = self.stats.paths.remove(&path_id).unwrap_or_default();
-        self.events.push_back(Event::Path(PathEvent::Abandoned {
-            id: path_id,
-            path_stats,
-        }));
         self.paths.remove(path_id);
     }
 
@@ -3797,12 +3771,9 @@ impl Connection {
         let mut is_probing_packet = true;
         let mut close = None;
         let payload_len = payload.len();
-        self.stats
-            .paths
-            .entry(path_id)
-            .or_default()
-            .received_packets += 1;
-        self.stats.paths.entry(path_id).or_default().received_bytes += payload_len as u64;
+        let stats = &mut self.paths.get_mut(path_id).unwrap().stats;
+        stats.received_packets += 1;
+        stats.received_bytes += payload_len as u64;
         let mut ack_eliciting = false;
         #[cfg(feature = "recv-ts")]
         let ack_has_timestamps =
@@ -5569,8 +5540,9 @@ impl Connection {
     fn sync_black_hole_timer(&mut self, path_id: PathId) {
         let timeout = self
             .paths
-            .get(&path_id)
-            .and_then(|p| p.data.mtud.black_hole_detection_timeout());
+            .get(path_id)
+            .and_then(|p| p.data.active())
+            .and_then(|p| p.mtud.black_hole_detection_timeout());
         match timeout {
             Some(t) => self.timers.set(Timer::BlackHoleDetection(path_id), t),
             None => self.timers.stop(Timer::BlackHoleDetection(path_id)),
