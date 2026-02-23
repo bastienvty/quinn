@@ -23,6 +23,7 @@ fn basic() {
         &recv.into(),
         Transmit {
             destination: dst_addr,
+            dscp: None,
             ecn: None,
             contents: b"hello",
             segment_size: None,
@@ -46,6 +47,7 @@ fn basic_src_ip() {
         &recv.into(),
         Transmit {
             destination: dst_addr,
+            dscp: None,
             ecn: None,
             contents: b"hello",
             segment_size: None,
@@ -64,6 +66,7 @@ fn ecn_v6() {
             &recv,
             Transmit {
                 destination: recv.local_addr().unwrap().as_socket().unwrap(),
+                dscp: None,
                 ecn: Some(codepoint),
                 contents: b"hello",
                 segment_size: None,
@@ -84,6 +87,7 @@ fn ecn_v4() {
             &recv,
             Transmit {
                 destination: recv.local_addr().unwrap().as_socket().unwrap(),
+                dscp: None,
                 ecn: Some(codepoint),
                 contents: b"hello",
                 segment_size: None,
@@ -129,6 +133,7 @@ fn ecn_v6_dualstack() {
                 &recv,
                 Transmit {
                     destination: dst,
+                    dscp: None,
                     ecn: Some(codepoint),
                     contents: b"hello",
                     segment_size: None,
@@ -169,6 +174,7 @@ fn ecn_v4_mapped_v6() {
             &recv,
             Transmit {
                 destination: recv_v4_mapped_v6,
+                dscp: None,
                 ecn: Some(codepoint),
                 contents: b"hello",
                 segment_size: None,
@@ -201,6 +207,7 @@ fn gso() {
         &recv.into(),
         Transmit {
             destination: dst_addr,
+            dscp: None,
             ecn: None,
             contents: &msg,
             segment_size: Some(SEGMENT_SIZE),
@@ -274,6 +281,7 @@ fn socket_buffers() {
         &recv,
         Transmit {
             destination: recv.local_addr().unwrap().as_socket().unwrap(),
+            dscp: None,
             ecn: None,
             contents: b"hello",
             segment_size: None,

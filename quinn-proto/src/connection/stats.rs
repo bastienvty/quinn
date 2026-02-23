@@ -157,6 +157,8 @@ pub struct PathStats {
     pub current_mtu: u16,
     /// Current pacing rate returned by the CCA in bytes/s
     pub pacing_rate: u64,
+    /// Current delivery rate
+    pub delivery_rate: u64,
 }
 
 /// Connection statistics
