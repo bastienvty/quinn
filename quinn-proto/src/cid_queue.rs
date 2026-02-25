@@ -41,6 +41,7 @@ impl CidQueue {
         &mut self,
         cid: NewConnectionId,
     ) -> Result<Option<(Option<Range<u64>>, ResetToken)>, InsertError> {
+        let was_empty = self.is_empty();
         // Position of new CID wrt. the current active CID
         let index = match cid.sequence.checked_sub(self.offset) {
             None => return Err(InsertError::Retired),
@@ -61,8 +62,11 @@ impl CidQueue {
         let index = ((self.cursor as u64 + index) % Self::LEN as u64) as usize;
         self.buffer[index] = Some((cid.id, Some(cid.reset_token)));
 
-        // For every path except the initial one, we must set the reset token of the first CID
-        if self.offset == 0 && cid.sequence == 0 {
+        // For every path (except the initial one), the first CID is got from a NEW_CONNECTION_ID
+        // frame and should be the first in the queue.
+        if was_empty {
+            self.cursor = index;
+            self.offset = cid.sequence;
             return Ok(Some((None, cid.reset_token)));
         }
 
@@ -115,13 +119,14 @@ impl CidQueue {
 
     /// Replace the initial CID
     pub(crate) fn update_initial_cid(&mut self, cid: ConnectionId) {
+        debug_assert!(!self.is_empty());
         debug_assert_eq!(self.offset, 0);
         self.buffer[self.cursor] = Some((cid, None));
     }
 
     /// Return active remote CID itself
-    pub(crate) fn active(&self) -> ConnectionId {
-        self.buffer[self.cursor].unwrap().0
+    pub(crate) fn active(&self) -> Option<ConnectionId> {
+        self.buffer[self.cursor].map(|(cid, _)| cid)
     }
 
     /// Return the sequence number of active remote CID
@@ -129,7 +134,21 @@ impl CidQueue {
         self.offset
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buffer[self.cursor].is_none()
+    }
+
     pub(crate) const LEN: usize = 5;
+}
+
+impl Default for CidQueue {
+    fn default() -> Self {
+        Self {
+            buffer: [None; Self::LEN],
+            cursor: 0,
+            offset: 0,
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -276,8 +295,9 @@ mod tests {
     #[test]
     fn insert_retired() {
         let mut q = CidQueue::new(initial_cid());
-        assert!(
-            matches!(q.insert(cid(0, 0)), Ok(Some((None, _)))),
+        assert_eq!(
+            q.insert(cid(0, 0)),
+            Ok(None),
             "reinserting active CID succeeds"
         );
         assert!(q.next().is_none(), "active CID isn't requeued");
@@ -308,7 +328,23 @@ mod tests {
     fn always_valid() {
         let mut q = CidQueue::new(initial_cid());
         assert!(q.next().is_none());
-        assert_eq!(q.active(), initial_cid());
+        assert_eq!(q.active().unwrap(), initial_cid());
         assert_eq!(q.active_seq(), 0);
+    }
+
+    #[test]
+    fn out_of_order() {
+        let mut q = CidQueue::default();
+        let c = cid(1, 0);
+        assert_eq!(
+            q.insert(c),
+            Ok(Some((None, c.reset_token))),
+            "first CID should be accepted even if it is not sequence 0"
+        );
+        assert_eq!(
+            q.insert(cid(0, 0)),
+            Err(InsertError::Retired),
+            "second CID should be accepted and cause the first one to be retired"
+        );
     }
 }

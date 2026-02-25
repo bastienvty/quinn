@@ -19,7 +19,6 @@ use crate::INITIAL_MTU;
 use crate::MIN_INITIAL_SIZE;
 use crate::Transmit;
 use crate::TransportErrorCode;
-use crate::cid_queue::CidQueue;
 use crate::coding::BufMutExt;
 use crate::connection::paths::{PathError, PathEvent, PathId, PathStatusType};
 use crate::connection::{
@@ -1086,13 +1085,18 @@ impl<'a> Transmitter<'a> {
 
     /// Retrieves the active remote CID for the given path, or closes the path if exhausted
     fn active_remote_cid(&mut self, path_id: PathId) -> Option<ConnectionId> {
-        if let Some(rem_cid) = self.conn.rem_cids.get(&path_id).map(CidQueue::active) {
+        if let Some(rem_cid) = self
+            .conn
+            .paths
+            .get(path_id)
+            .and_then(|p| p.rem_cid.active())
+        {
             return Some(rem_cid);
         }
 
         // No active CID available
         if self.conn.abandoned_paths.contains(&path_id) {
-            trace!(?path_id, "remote CIDs retired for abandoned path");
+            trace!(?path_id, "path already abandoned, skipping CID search");
         } else {
             let err = PathError::RemoteCidsExhausted;
             debug!(?err, %path_id, "no active CID for path");

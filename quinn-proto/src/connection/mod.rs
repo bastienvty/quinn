@@ -1,10 +1,5 @@
 use std::{
-    cmp,
-    collections::{VecDeque, hash_map::Entry},
-    convert::TryFrom,
-    fmt, io, mem,
-    net::SocketAddr,
-    num::NonZeroUsize,
+    cmp, collections::VecDeque, convert::TryFrom, fmt, io, mem, net::SocketAddr, num::NonZeroUsize,
     sync::Arc,
 };
 
@@ -241,8 +236,6 @@ pub struct Connection {
     /// application data is sent and acknowledged.
     app_limited: bool,
     streams: StreamsState,
-    /// Surplus remote CIDs for future use on new paths
-    rem_cids: FxHashMap<PathId, CidQueue>,
     /// State of the unreliable datagram extension
     datagrams: DatagramState, // TODO(@bastienvty): move to PathData for multipath QoS?
     /// Connection level statistics
@@ -299,7 +292,7 @@ impl Connection {
             &config,
             initial_path_id,
         );
-        let initial_path = PathState::new(local_cid, Some(data));
+        let initial_path = PathState::new(local_cid, CidQueue::new(rem_cid), Some(data));
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(&init_cid, side)),
             ..PacketSpace::new(now, Epoch::Initial, &mut rng)
@@ -384,7 +377,6 @@ impl Connection {
             ),
             datagrams: DatagramState::default(),
             config,
-            rem_cids: FxHashMap::from_iter([(initial_path_id, CidQueue::new(rem_cid))]),
             rng,
             stats: ConnectionStats::default(),
             version,
@@ -560,7 +552,12 @@ impl Connection {
             }
         };
 
-        if self.rem_cids.get(&path_id).map(CidQueue::active).is_none() {
+        if self
+            .paths
+            .get(path_id)
+            .and_then(|p| p.rem_cid.active())
+            .is_none()
+        {
             self.spaces[Epoch::Data]
                 .pending
                 .path_cids_blocked
@@ -812,7 +809,7 @@ impl Connection {
         let mut last_packet_number = None;
 
         // Check if there is at least one active CID to use for sending
-        let Some(rem_cid) = self.rem_cids.get(&path_id).map(CidQueue::active) else {
+        let Some(rem_cid) = self.paths.get(path_id).and_then(|p| p.rem_cid.active()) else {
             let err = PathError::RemoteCidsExhausted;
             if !self.abandoned_paths.contains(&path_id) {
                 debug!(?err, %path_id, "no active CID for path");
@@ -2766,7 +2763,6 @@ impl Connection {
             }));
         }
 
-        self.rem_cids.remove(&path_id);
         for space in &mut self.spaces {
             space.pns.remove(&path_id);
         }
@@ -3133,12 +3129,7 @@ impl Connection {
         let local = path_data.addresses.local;
         path_data.total_recvd = path_data.total_recvd.saturating_add(data.len() as u64);
         let mut remaining = Some(data);
-        let cid_len = self
-            .paths
-            .values()
-            .next()
-            .map(|p| p.local_cid.cid_len())
-            .expect("no local CID states");
+        let (cid_len, _) = self.cid_config().expect("no local CID states");
 
         while let Some(data) = remaining {
             match PartialDecode::new(
@@ -3449,7 +3440,8 @@ impl Connection {
                 if self.total_authed_packets > 1
                             || packet.payload.len() <= 16 // token + 16 byte tag
                             || !self.crypto.is_valid_retry(
-                                &self.rem_cids.get(&path_id).expect("retry packet must have remote CID").active(),
+                                // safe: Initial path is guaranteed to exist and have a remote CID
+                                &self.paths.get(path_id).unwrap().rem_cid.active().expect("retry packet must have remote CID"),
                                 &packet.header_data,
                                 &packet.payload,
                             )
@@ -3468,9 +3460,10 @@ impl Connection {
                 trace!("retrying with CID {}", rem_cid);
                 let client_hello = state.client_hello.take().unwrap();
                 self.retry_src_cid = Some(rem_cid);
-                self.rem_cids
-                    .get_mut(&path_id)
+                self.paths
+                    .get_mut(path_id)
                     .expect("retry packet must have remote CID")
+                    .rem_cid
                     .update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
 
@@ -3636,9 +3629,10 @@ impl Connection {
                 if !state.rem_cid_set {
                     trace!("switching remote CID to {}", rem_cid);
                     let mut state = state.clone();
-                    self.rem_cids
-                        .get_mut(&path_id)
+                    self.paths
+                        .get_mut(path_id)
                         .expect("Initial packet must have remote CID")
+                        .rem_cid
                         .update_initial_cid(rem_cid);
                     self.rem_handshake_cid = rem_cid;
                     self.orig_rem_cid = rem_cid;
@@ -4035,16 +4029,25 @@ impl Connection {
                         ));
                     }
 
-                    let entry = self.rem_cids.entry(path_id);
-                    let is_new_path = matches!(entry, Entry::Vacant(_));
-                    let rem_cids = entry.or_insert(CidQueue::new(frame.id));
+                    if !self.paths.contains_key(path_id) {
+                        let (cid_len, cid_lifetime) =
+                            self.cid_config().expect("at least one path must exist");
+                        let cid_state = CidState::new(cid_len, cid_lifetime, now, 0);
+                        self.paths.insert(
+                            path_id,
+                            PathState::new(cid_state, CidQueue::default(), None),
+                        );
+                    }
+
+                    let path = self.paths.get_mut(path_id).unwrap(); // safe: checked existence above
+                    let is_new_path = path.rem_cid.is_empty();
 
                     if is_new_path && path_id != PathId::INITIAL {
                         self.events
                             .push_back(Event::Path(PathEvent::Issued { id: path_id }));
                     }
 
-                    if rem_cids.active().is_empty() {
+                    if frame.id.is_empty() {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "(PATH_)NEW_CONNECTION_ID when CIDs aren't in use",
                         ));
@@ -4056,7 +4059,7 @@ impl Connection {
                     }
 
                     use crate::cid_queue::InsertError;
-                    match rem_cids.insert(frame) {
+                    match path.rem_cid.insert(frame) {
                         Ok(None) => {}
                         Ok(Some((None, reset_token))) => {
                             // No CIDs were retired, but we still got a reset token.
@@ -4099,7 +4102,7 @@ impl Connection {
 
                     if self.side.is_server()
                         && path_id == PathId::INITIAL
-                        && self.rem_cids.get(&path_id).unwrap().active_seq() == 0
+                        && self.paths.get(path_id).unwrap().rem_cid.active_seq() == 0
                     {
                         // We're a server still using the initial remote CID for the client, so
                         // let's switch immediately to enable clientside stateless resets.
@@ -4424,18 +4427,18 @@ impl Connection {
             // We haven't updated the remote CID yet, this captures the remote CID we were using on
             // the previous path.
             // TODO(@bastienvty): Handle better failure if no rem_cid for path_id
-            let rem_cid = self
-                .rem_cids
-                .get(&path_id)
-                .map(|cid_queue| cid_queue.active())
-                .unwrap_or_else(|| {
+            let rem_cid = path
+                .rem_cid
+                .active()
+                .or_else(|| {
                     // If path_id doesn't exist, fall back to initial path
-                    self.rem_cids
-                        .get(&PathId::INITIAL)
-                        .map(|cid_queue| cid_queue.active())
-                        .expect("initial path CID must exist")
-                });
-            path.prev = Some((rem_cid, prev));
+                    self.paths
+                        .get(PathId::INITIAL)
+                        .and_then(|p| p.rem_cid.active())
+                })
+                .expect("initial path CID must exist");
+            // safe, we know for sure the path exists if we're here
+            self.paths.get_mut(path_id).unwrap().prev = Some((rem_cid, prev));
         }
 
         self.timers.set(
@@ -4452,7 +4455,7 @@ impl Connection {
 
     /// Switch to a previously unused remote connection ID, if possible
     fn update_rem_cid(&mut self, path_id: PathId) {
-        if let Some(rem_cid) = self.rem_cids.get_mut(&path_id) {
+        if let Some(rem_cid) = self.paths.get_mut(path_id).map(|p| &mut p.rem_cid) {
             let (reset_token, retired) = match rem_cid.next() {
                 Some(x) => x,
                 None => return,
@@ -4517,10 +4520,7 @@ impl Connection {
         // Get cid_len and cid_lifetime from an existing CidState. Always one path must exist at
         // this point, so we can safely unwrap.
         let (cid_len, cid_lifetime) = self
-            .paths
-            .values()
-            .next()
-            .map(|p| (p.local_cid.cid_len(), p.local_cid.cid_lifetime()))
+            .cid_config()
             .expect("at least one path must exist to issue CIDs for new paths");
 
         // Only iterate through the new path IDs that need CIDs
@@ -4528,18 +4528,23 @@ impl Connection {
             let path_id = PathId(path_id_value);
 
             // Skip if this path already has issued CIDs
-            if self.paths.contains_key(path_id) {
-                continue;
+            if let Some(path) = self.paths.get(path_id) {
+                if path.local_cid.issued() > 0 {
+                    continue;
+                }
+            } else {
+                let cid_state = CidState::new(
+                    cid_len,
+                    cid_lifetime,
+                    now,
+                    0, // No CIDs issued yet for this new path
+                );
+
+                self.paths.insert(
+                    path_id,
+                    PathState::new(cid_state, CidQueue::default(), None),
+                );
             }
-
-            let cid_state = CidState::new(
-                cid_len,
-                cid_lifetime,
-                now,
-                0, // No CIDs issued yet for this new path
-            );
-
-            self.paths.insert(path_id, PathState::new(cid_state, None));
 
             // Request CIDs for this new path up to the active connection ID limit (same for all paths)
             self.endpoint_events
@@ -4858,8 +4863,8 @@ impl Connection {
                     None => break,
                 };
                 space.pending.path_cids_blocked.remove(&blocked_path_id);
-                let next_sequence = match self.rem_cids.get(&blocked_path_id) {
-                    Some(cid) => cid.active_seq() + 1,
+                let next_sequence = match self.paths.get(blocked_path_id) {
+                    Some(path) => path.rem_cid.active_seq() + 1,
                     None => 0,
                 };
 
@@ -5158,7 +5163,7 @@ impl Connection {
         trace!("negotiated max idle timeout {:?}", self.idle_timeout);
         let path_id = PathId::INITIAL;
         if let Some(ref info) = params.preferred_address {
-            self.rem_cids.get_mut(&path_id).expect("preferred address CID is missing").insert(NewConnectionId {
+            self.paths.get_mut(path_id).expect("no initial path to set params").rem_cid.insert(NewConnectionId {
                 path_id: Some(path_id), // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-2.2-3
                 sequence: 1,
                 id: info.connection_id,
@@ -5277,6 +5282,13 @@ impl Connection {
 
     fn peer_supports_ack_frequency(&self) -> bool {
         self.peer_params.min_ack_delay.is_some()
+    }
+
+    fn cid_config(&self) -> Option<(usize, Option<Duration>)> {
+        self.paths
+            .values()
+            .next()
+            .map(|p| (p.local_cid.cid_len(), p.local_cid.cid_lifetime()))
     }
 
     /// Send an IMMEDIATE_ACK frame to the remote endpoint
@@ -5404,9 +5416,9 @@ impl Connection {
     /// Check the current active remote CID sequence
     #[cfg(test)]
     pub(crate) fn active_rem_cid_seq(&self, path_id: PathId) -> u64 {
-        self.rem_cids
-            .get(&path_id)
-            .map(|rem_cid| rem_cid.active_seq())
+        self.paths
+            .get(path_id)
+            .map(|p| p.rem_cid.active_seq())
             .unwrap_or(0)
     }
 
@@ -5489,14 +5501,16 @@ impl Connection {
         };
 
         let cid_len = if let Some((_, path_id)) = pn_path {
-            self.rem_cids
-                .get(&path_id)
-                .map_or(20, |cids| cids.active().len())
+            self.paths
+                .get(path_id)
+                .and_then(|p| p.rem_cid.active())
+                .map_or(20, |cid| cid.len())
         } else {
             // TODO(@bastienvty): Good idea to check on all paths? Are they all the same length?
-            self.rem_cids
+            self.paths
                 .values()
-                .map(|cids| cids.active().len())
+                .filter_map(|p| p.rem_cid.active())
+                .map(|cid| cid.len())
                 .max()
                 .unwrap_or(20)
         };
