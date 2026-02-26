@@ -709,7 +709,7 @@ pub(crate) enum TransportParameterId {
     ReceiveTimestampsExponent = 0xff0a003,
 
     // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#transport-parameters
-    InitialMaxPathId = 0x0F739BBC1B666D0D,
+    InitialMaxPathId = 0x3E,
 }
 
 impl TransportParameterId {

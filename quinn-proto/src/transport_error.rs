@@ -129,8 +129,8 @@ errors! {
     KEY_UPDATE_ERROR(0xE) "key update error";
     AEAD_LIMIT_REACHED(0xF) "the endpoint has reached the confidentiality or integrity limit for the AEAD algorithm";
     NO_VIABLE_PATH(0x10) "no viable network path exists";
-    APPLICATION_ABANDON_PATH(0x004150504142414E) "path abandoned at the application's request";
-    PATH_RESOURCE_LIMIT_REACHED(0x0052534C494D4954) "path abandoned due to resource limitations in the transport";
-    PATH_UNSTABLE_OR_POOR(0x00554E5F494E5446) "Path abandoned due to unstable interfaces or poor performance";
-    NO_CID_AVAILABLE_FOR_PATH(0x004E4F5F4349445F) "path abandoned due to no available connection IDs for the path";
+    APPLICATION_ABANDON_PATH(0x3E) "path abandoned at the application's request";
+    PATH_RESOURCE_LIMIT_REACHED(0x3E75) "path abandoned due to resource limitations in the transport";
+    PATH_UNSTABLE_OR_POOR(0x3E76) "Path abandoned due to unstable interfaces or poor performance";
+    NO_CID_AVAILABLE_FOR_PATH(0x3E77) "path abandoned due to no available connection IDs for the path";
 }
