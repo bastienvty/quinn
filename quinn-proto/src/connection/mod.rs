@@ -31,6 +31,7 @@ use crate::{
         Packet, PacketNumber, PartialDecode,
     },
     range_set::ArrayRangeSet,
+    scheduler::PacketScheduler,
     shared::{
         ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
         EndpointEvent, EndpointEventInner,
@@ -248,7 +249,7 @@ pub struct Connection {
     //
     // MPQUIC
     //
-    packet_scheduler: Option<Box<dyn crate::scheduler::PacketScheduler>>,
+    packet_scheduler: Option<Box<dyn PacketScheduler>>,
     local_max_path_id: PathId,
     rem_max_path_id: PathId,
     abandoned_paths: Vec<PathId>, // ArrayRangeSet?
@@ -5268,10 +5269,7 @@ impl Connection {
                 .packet,
             mem::replace(self.next_crypto.as_mut().unwrap(), new),
         );
-        // Reset sent_with_keys for all PNS in Data epoch
-        for pns in self.spaces[Epoch::Data].pns_values_mut() {
-            pns.sent_with_keys = 0;
-        }
+        self.spaces[Epoch::Data].sent_with_keys = 0;
         self.prev_crypto = Some(PrevCrypto {
             crypto: old,
             end_packet,

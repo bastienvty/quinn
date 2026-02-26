@@ -27,6 +27,8 @@ pub(super) struct PacketSpace {
     pub(super) crypto_stream: Assembler,
     /// Current offset of outgoing cryptographic handshake stream
     pub(super) crypto_offset: u64,
+    /// Number of packets sent in the current key phase
+    pub(super) sent_with_keys: u64,
 
     /// Data to send
     pub(super) pending: Retransmits,
@@ -40,6 +42,7 @@ impl PacketSpace {
             crypto: None,
             crypto_stream: Assembler::new(),
             crypto_offset: 0,
+            sent_with_keys: 0,
 
             pending: Retransmits::default(),
             pns: FxHashMap::from_iter([(PathId::new(0), PacketNumberSpace::new(now, epoch, rng))]),
@@ -52,6 +55,7 @@ impl PacketSpace {
             crypto: None,
             crypto_stream: Assembler::new(),
             crypto_offset: 0,
+            sent_with_keys: 0,
 
             pending: Retransmits::default(),
             pns: FxHashMap::from_iter([(
@@ -83,11 +87,6 @@ impl PacketSpace {
         self.pns
             .entry(path_id)
             .or_insert_with(|| PacketNumberSpace::new(now, epoch, rng))
-    }
-
-    /// Get mutable iterator over all packet number spaces
-    pub(super) fn pns_values_mut(&mut self) -> impl Iterator<Item = &mut PacketNumberSpace> {
-        self.pns.values_mut()
     }
 
     /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
@@ -244,8 +243,6 @@ pub(super) struct PacketNumberSpace {
     ///
     /// [`Connection::immediate_ack`]: super::Connection::immediate_ack
     pub(super) immediate_ack_pending: bool,
-    /// Number of packets sent in the current key phase
-    pub(super) sent_with_keys: u64,
 
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
     pn_filter: Option<PacketNumberFilter>,
@@ -277,7 +274,6 @@ impl PacketNumberSpace {
             loss_probes: 0,
             ping_pending: FxHashSet::default(),
             immediate_ack_pending: false,
-            sent_with_keys: 0,
 
             pn_filter,
         }
@@ -309,7 +305,6 @@ impl PacketNumberSpace {
             loss_probes: 0,
             ping_pending: FxHashSet::default(),
             immediate_ack_pending: false,
-            sent_with_keys: 0,
 
             pn_filter,
         }
@@ -324,7 +319,6 @@ impl PacketNumberSpace {
         assert!(self.next_packet_number < 2u64.pow(62));
         let x = self.next_packet_number;
         self.next_packet_number += 1;
-        self.sent_with_keys += 1;
         x
     }
 

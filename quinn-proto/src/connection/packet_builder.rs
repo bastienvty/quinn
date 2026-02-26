@@ -52,11 +52,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     {
         let version = conn.version;
         // Initiate key update if we're approaching the confidentiality limit
-        // Do one time `ensure_pns` to make sure the PNS exists and so that all the next
-        // `pns` and `pns_mut` calls are automatically valid.
-        let sent_with_keys = conn.spaces[epoch]
-            .ensure_pns(now, epoch, path_id, &mut conn.rng)
-            .sent_with_keys;
+        let sent_with_keys = conn.spaces[epoch].sent_with_keys;
         if epoch == Epoch::Data {
             if sent_with_keys >= conn.key_phase_size {
                 debug!("routine key update due to phase exhaustion");
@@ -91,21 +87,16 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         }
 
         let space = &mut conn.spaces[epoch];
+        space.sent_with_keys += 1;
+        let pns = space.ensure_pns(now, epoch, path_id, &mut conn.rng);
         let exact_number = match epoch {
-            Epoch::Data => space.pns_mut(path_id).unwrap().allocate(&mut conn.rng),
-            _ => space.pns_mut(path_id).unwrap().get_tx_number(),
+            Epoch::Data => pns.allocate(&mut conn.rng),
+            _ => pns.get_tx_number(),
         };
 
         let span = trace_span!("send", space = ?epoch, %path_id, pn = exact_number).entered();
 
-        let number = PacketNumber::new(
-            exact_number,
-            space
-                .pns(path_id)
-                .unwrap()
-                .largest_acked_packet
-                .unwrap_or(0),
-        );
+        let number = PacketNumber::new(exact_number, pns.largest_acked_packet.unwrap_or(0));
         let header = match epoch {
             Epoch::Data if space.crypto.is_some() => Header::Short {
                 dst_cid,
