@@ -88,7 +88,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         let space = &mut conn.spaces[epoch];
         space.sent_with_keys += 1;
-        let pns = space.ensure_pns(now, epoch, path_id, &mut conn.rng);
+        let pns = conn.paths.get_mut(path_id)?.pns_mut(epoch);
         let exact_number = match epoch {
             Epoch::Data => pns.allocate(&mut conn.rng),
             _ => pns.get_tx_number(),
@@ -225,10 +225,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             false => 0,
         };
 
-        let Some(data) = conn
+        let Some((Some(data), pns)) = conn
             .paths
             .get_mut(path_id)
-            .and_then(|p| p.data.active_mut())
+            .map(|p| p.data_and_pns_mut(epoch))
         else {
             return; // unreachable! should never happen
         };
@@ -249,7 +249,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             rate_sampler_state,
         };
 
-        data.sent(exact_number, packet, &mut conn.spaces[epoch], path_id);
+        data.sent(exact_number, packet, pns);
         // safe: if here, the path must exist and have stats
         let stats = &mut conn.paths.get_mut(path_id).unwrap().stats;
         stats.sent_packets += 1;
@@ -258,9 +258,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         if size != 0 {
             if ack_eliciting {
-                conn.spaces[epoch]
-                    .pns_mut(path_id)
-                    .unwrap()
+                conn.paths
+                    .get_mut(path_id)
+                    .unwrap() // safe if here
+                    .pns_mut(epoch)
                     .time_of_last_ack_eliciting_packet = Some(now);
                 if conn.permit_idle_reset {
                     conn.reset_idle_timeout(now, epoch);

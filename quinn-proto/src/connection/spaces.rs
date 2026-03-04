@@ -32,12 +32,10 @@ pub(super) struct PacketSpace {
 
     /// Data to send
     pub(super) pending: Retransmits,
-    /// Packet number space
-    pub(super) pns: FxHashMap<PathId, PacketNumberSpace>,
 }
 
 impl PacketSpace {
-    pub(super) fn new(now: Instant, epoch: Epoch, rng: &mut (impl Rng + ?Sized)) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             crypto: None,
             crypto_stream: Assembler::new(),
@@ -45,134 +43,6 @@ impl PacketSpace {
             sent_with_keys: 0,
 
             pending: Retransmits::default(),
-            pns: FxHashMap::from_iter([(PathId::new(0), PacketNumberSpace::new(now, epoch, rng))]),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
-        Self {
-            crypto: None,
-            crypto_stream: Assembler::new(),
-            crypto_offset: 0,
-            sent_with_keys: 0,
-
-            pending: Retransmits::default(),
-            pns: FxHashMap::from_iter([(
-                PathId::new(0),
-                PacketNumberSpace::new_deterministic(now, epoch),
-            )]),
-        }
-    }
-
-    /// Get immutable reference to a packet space
-    #[inline]
-    pub(super) fn pns(&self, path_id: PathId) -> Option<&PacketNumberSpace> {
-        self.pns.get(&path_id)
-    }
-
-    /// Get mutable reference to a packet space
-    #[inline]
-    pub(super) fn pns_mut(&mut self, path_id: PathId) -> Option<&mut PacketNumberSpace> {
-        self.pns.get_mut(&path_id)
-    }
-
-    pub(super) fn ensure_pns(
-        &mut self,
-        now: Instant,
-        epoch: Epoch,
-        path_id: PathId,
-        rng: &mut (impl Rng + ?Sized),
-    ) -> &mut PacketNumberSpace {
-        self.pns
-            .entry(path_id)
-            .or_insert_with(|| PacketNumberSpace::new(now, epoch, rng))
-    }
-
-    /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
-    ///
-    /// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never
-    /// deem a packet lost until we receive an ACK that should have included it, but if a trailing
-    /// run of packets (or their ACKs) are lost, this might not happen in a timely fashion. We send
-    /// probe packets to force an ACK, and exempt them from congestion control to prevent a deadlock
-    /// when the congestion window is filled with lost tail packets.
-    ///
-    /// We prefer to send new data, to make the most efficient use of bandwidth. If there's no data
-    /// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
-    /// in-flight data either, we're probably a client guarding against a handshake
-    /// anti-amplification deadlock and we just make something up.
-    pub(super) fn maybe_queue_probe(
-        &mut self,
-        path_id: PathId,
-        request_immediate_ack: bool,
-        streams: &StreamsState,
-    ) {
-        let Some(pns) = self.pns(path_id) else {
-            return;
-        };
-
-        // If we are here, we know for sure that there is a packet number space for this path ID
-
-        if pns.loss_probes == 0 {
-            return;
-        }
-
-        if request_immediate_ack {
-            // The probe should be ACKed without delay (should only be used in the Data space and
-            // when the peer supports the acknowledgement frequency extension)
-            self.pns_mut(path_id).unwrap().immediate_ack_pending = true;
-        }
-
-        if !self.pending.is_empty(streams) {
-            // There's real data to send here, no need to make something up
-            return;
-        }
-
-        // Retransmit the data of the oldest in-flight packet
-        for packet in self
-            .pns
-            .values_mut()
-            .flat_map(|s| s.sent_packets.values_mut())
-        {
-            if !packet.retransmits.is_empty(streams) {
-                // Remove retransmitted data from the old packet so we don't end up retransmitting
-                // it *again* even if the copy we're sending now gets acknowledged.
-                self.pending |= mem::take(&mut packet.retransmits);
-                return;
-            }
-        }
-
-        // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
-        // happen in rare cases during the handshake when the server becomes blocked by
-        // anti-amplification.
-        let pns = self.pns_mut(path_id).unwrap();
-        if !pns.immediate_ack_pending {
-            pns.ping_pending.insert(path_id);
-        }
-    }
-
-    /// Whether there is anything to send in this space
-    ///
-    /// For the data space [`Connection::can_send_1rtt`] also needs to be consulted.
-    ///
-    /// [`Connection::can_send_1rtt`]: super::Connection::can_send_1rtt
-    pub(super) fn can_send(
-        &self,
-        path_id: PathId,
-        streams: &StreamsState,
-        is_backup: bool,
-    ) -> SendableFrames {
-        let Some(pns) = self.pns(path_id) else {
-            return SendableFrames::empty();
-        };
-        let acks = self.pns.values().any(|pns| pns.pending_acks.can_send());
-
-        let path_exclusive = pns.ping_pending.contains(&path_id) || pns.immediate_ack_pending;
-
-        SendableFrames {
-            acks,
-            other: !is_backup && !self.pending.is_empty(streams) || path_exclusive,
-            path_exclusive,
         }
     }
 }
@@ -280,7 +150,7 @@ impl PacketNumberSpace {
     }
 
     #[cfg(test)]
-    fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
+    pub(super) fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
         let pn_filter = match epoch {
             Epoch::Initial | Epoch::Handshake => None,
             Epoch::Data => Some(PacketNumberFilter::disabled()),

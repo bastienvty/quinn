@@ -66,7 +66,7 @@ mod paths;
 pub use paths::{
     ClosePathError, MaxPathIdError, PathError, PathEvent, PathId, PathStatusType, RttEstimator,
 };
-use paths::{PathData, PathDataState, PathMap, PathState};
+use paths::{PathData, PathDataState, PathMap, PathSpace, PathState};
 
 pub(crate) mod qlog;
 
@@ -76,8 +76,9 @@ mod spaces;
 #[cfg(fuzzing)]
 pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
-use spaces::Retransmits;
-use spaces::{PacketNumberSpace, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+use spaces::{
+    PacketNumberSpace, PacketSpace, Retransmits, SendableFrames, SentPacket, ThinRetransmits,
+};
 
 mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
@@ -293,18 +294,20 @@ impl Connection {
             &config,
             initial_path_id,
         );
-        let initial_path = PathState::new(local_cid, CidQueue::new(rem_cid), Some(data));
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(&init_cid, side)),
-            ..PacketSpace::new(now, Epoch::Initial, &mut rng)
+            ..PacketSpace::new()
         };
         #[cfg(test)]
-        let data_space = match config.deterministic_packet_numbers {
-            false => PacketSpace::new(now, Epoch::Data, &mut rng),
-            true => PacketSpace::new_deterministic(now, Epoch::Data),
+        let path_space = match config.deterministic_packet_numbers {
+            false => PathSpace::new(now, Epoch::Initial, &mut rng),
+            true => PathSpace::new_deterministic(now, Epoch::Initial),
         };
         #[cfg(not(test))]
-        let data_space = PacketSpace::new(now, Epoch::Data, &mut rng);
+        let path_space = PathSpace::new(now, Epoch::Initial, &mut rng);
+
+        let initial_path =
+            PathState::new(local_cid, CidQueue::new(rem_cid), path_space, Some(data));
         let state = State::Handshake(state::Handshake {
             rem_cid_set: side.is_server(),
             expected_token: Bytes::new(),
@@ -340,11 +343,7 @@ impl Connection {
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
             spin: false,
-            spaces: [
-                initial_space,
-                PacketSpace::new(now, Epoch::Handshake, &mut rng),
-                data_space,
-            ],
+            spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
             highest_epoch: Epoch::Initial,
             prev_crypto: None,
             next_crypto: None,
@@ -469,11 +468,9 @@ impl Connection {
         let path = self.paths.get_mut(path_id).unwrap();
         path.data = PathDataState::Active(data);
 
-        let mut pn_space = PacketNumberSpace::new(now, Epoch::Data, &mut self.rng);
         if let Some(pn) = pn {
-            pn_space.dedup.insert(pn);
+            path.pns_mut(Epoch::Data).dedup.insert(pn);
         }
-        self.spaces[Epoch::Data].pns.insert(path_id, pn_space);
 
         self.timers.set(
             Timer::PathValidation(path_id),
@@ -734,7 +731,7 @@ impl Connection {
     }
 
     // Compatibility wrapper for quinn < x.
-    // If you want to use multipath, use `Transmitter` instead.
+    // If you want to use multipath, use `poll_transmit_iter` instead.
     #[doc(hidden)]
     #[deprecated]
     pub fn poll_transmit(
@@ -847,12 +844,9 @@ impl Connection {
                 transmit.segment_size()
             };
 
-            let can_send = self.space_can_send(now, epoch, path_id, max_packet_size, false);
+            let can_send = self.space_can_send(epoch, path_id, max_packet_size, false);
             let path_should_send = {
-                let needs_loss_probe = self.spaces[epoch]
-                    .ensure_pns(now, epoch, path_id, &mut self.rng)
-                    .loss_probes
-                    > 0;
+                let needs_loss_probe = self.paths.get(path_id)?.pns(epoch).loss_probes > 0;
                 !can_send.is_empty()
                     || self.spaces[epoch].crypto.is_some() && (needs_loss_probe || close)
             };
@@ -897,19 +891,15 @@ impl Connection {
                     break;
                 }
 
-                match self.spaces[epoch].pns(path_id).unwrap().loss_probes {
+                let pns = self.paths.get_mut(path_id)?.pns_mut(epoch);
+                match pns.loss_probes {
                     0 => transmit.start_new_datagram(),
                     _ => {
                         // We need something to send for a tail-loss probe.
+                        pns.loss_probes -= 1;
                         let request_immediate_ack =
                             epoch == Epoch::Data && self.peer_supports_ack_frequency();
-                        self.spaces[epoch].maybe_queue_probe(
-                            path_id,
-                            request_immediate_ack,
-                            &self.streams,
-                        );
-
-                        self.spaces[epoch].pns_mut(path_id).unwrap().loss_probes -= 1;
+                        self.maybe_queue_probe(path_id, epoch, request_immediate_ack);
 
                         // Clamp the datagram to at most the minimum MTU to ensure that loss
                         // probes can get through and enable recovery even if the path MTU
@@ -972,9 +962,10 @@ impl Connection {
                 // a better approximate on what data has been processed. This is
                 // especially important with ack delay, since the peer might not
                 // have gotten any other ACK for the data earlier on.
-                if !self.spaces[epoch]
-                    .pns(path_id)
-                    .unwrap()
+                if !self
+                    .paths
+                    .get(path_id)?
+                    .pns(epoch)
                     .pending_acks
                     .ranges()
                     .is_empty()
@@ -1116,9 +1107,9 @@ impl Connection {
             }
 
             for (path_id, _) in sent_frames.largest_acked.iter() {
-                self.spaces[epoch]
-                    .pns_mut(*path_id)
-                    .unwrap()
+                self.paths
+                    .get_mut(*path_id)?
+                    .pns_mut(epoch)
                     .pending_acks
                     .acks_sent();
                 self.timers.stop(Timer::MaxAckDelay(*path_id));
@@ -1139,7 +1130,7 @@ impl Connection {
                     .saturating_sub(builder.predict_packet_end())
                     > MIN_PACKET_SPACE
                 && self
-                    .next_send_space(now, epoch, path_id, builder.buf, close)
+                    .next_send_space(epoch, path_id, builder.buf, close)
                     .is_some()
             {
                 // We can append/coalesce the next packet into the current
@@ -1208,23 +1199,23 @@ impl Connection {
         // TODO(@bastienvty): be careful if pacing done in app
         self.app_limited = (only_sent_ack || transmit.is_empty()) && !congestion_blocked;
         if self.app_limited {
-            if let Some(pns) = self.spaces[Epoch::Data].pns(path_id) {
-                if let Some(number) = pns.largest_acked_packet {
-                    self.path_data_mut(path_id)
-                        .rate_sampler
-                        .on_app_limited(number);
-                }
+            if let Some(number) = self
+                .paths
+                .get(path_id)?
+                .pns(Epoch::Data)
+                .largest_acked_packet
+            {
+                self.path_data_mut(path_id)
+                    .rate_sampler
+                    .on_app_limited(number);
             }
         }
 
         // Send MTU probe if necessary
         if transmit.is_empty() && self.state.is_established() {
             let epoch = Epoch::Data;
-            let Some(pns) = self.spaces[epoch].pns(path_id) else {
-                return None;
-            };
 
-            let next_pn = pns.peek();
+            let next_pn = self.paths.get(path_id)?.pns(epoch).peek();
             let probe_size = self
                 .path_data_mut(path_id)
                 .mtud
@@ -1320,7 +1311,6 @@ impl Connection {
     // TODO(flub): This duplication is not nice.
     fn next_send_space(
         &mut self,
-        now: Instant,
         current_epoch: Epoch,
         path_id: PathId,
         buf: &TransmitBuf<'_>,
@@ -1334,7 +1324,7 @@ impl Connection {
         // because frames can always spill into the next datagram.
         let mut epoch = current_epoch;
         loop {
-            let can_send = self.space_can_send(now, epoch, path_id, buf.segment_size(), false);
+            let can_send = self.space_can_send(epoch, path_id, buf.segment_size(), false);
             if !can_send.is_empty() || (close && self.spaces[epoch].crypto.is_some()) {
                 return Some(epoch);
             }
@@ -1373,8 +1363,9 @@ impl Connection {
         // Congestion control and pacing checks
         // Tail loss probes must not be blocked by congestion, or a deadlock could arise.
         let bytes_to_send = buf.segment_size() as u64;
-        let need_loss_probe = self.spaces[epoch].pns(path_id).unwrap().loss_probes > 0;
-        let path_data = self.path_data_mut(path_id);
+        let path = self.paths.get_mut(path_id).unwrap();
+        let need_loss_probe = path.pns(epoch).loss_probes > 0;
+        let path_data = path.data.active_mut().unwrap();
 
         if can_send.other && !need_loss_probe {
             if path_data.in_flight.bytes + bytes_to_send >= path_data.congestion.window() {
@@ -1464,15 +1455,16 @@ impl Connection {
     /// Indicate what types of frames are ready to send for the given epoch
     fn space_can_send(
         &mut self,
-        now: Instant,
         epoch: Epoch,
         path_id: PathId,
         packet_size: usize,
         is_backup: bool,
     ) -> SendableFrames {
-        let pn = self.spaces[Epoch::Data]
-            .ensure_pns(now, Epoch::Data, path_id, &mut self.rng)
-            .peek();
+        let Some(path) = self.paths.get(path_id) else {
+            return SendableFrames::empty();
+        };
+
+        let pn = path.pns(Epoch::Data).peek();
         let frame_space_1rtt =
             packet_size.saturating_sub(self.predict_1rtt_overhead(Some((pn, path_id))));
         if self.spaces[epoch].crypto.is_none()
@@ -1481,7 +1473,7 @@ impl Connection {
             // No keys available for this epoch
             return SendableFrames::empty();
         }
-        let mut can_send = self.spaces[epoch].can_send(path_id, &self.streams, is_backup);
+        let mut can_send = self.can_send(path_id, epoch, path.pns(epoch), is_backup);
         if epoch == Epoch::Data {
             can_send |= self.can_send_1rtt(path_id, frame_space_1rtt, is_backup);
         }
@@ -1705,10 +1697,9 @@ impl Connection {
                 Timer::MaxAckDelay(path_id) => {
                     trace!("max ack delay reached on path {path_id}");
                     // This timer is only armed in the Data space
-                    self.spaces[Epoch::Data]
-                        .ensure_pns(now, self.highest_epoch, path_id, &mut self.rng)
-                        .pending_acks
-                        .on_max_ack_delay_timeout()
+                    if let Some(pns) = self.paths.get_mut(path_id).map(|p| p.pns_mut(Epoch::Data)) {
+                        pns.pending_acks.on_max_ack_delay_timeout();
+                    }
                 }
                 Timer::BlackHoleDetection(path_id) => {
                     let max_datagram_size = self.datagrams().max_size(Some(path_id));
@@ -1802,8 +1793,12 @@ impl Connection {
 
     /// Ping the remote endpoint through a specific path
     pub fn ping_on_path(&mut self, path_id: PathId) {
-        if let Some(space) = self.spaces[self.highest_epoch].pns_mut(path_id) {
-            space.ping_pending.insert(path_id);
+        if let Some(pns) = self
+            .paths
+            .get_mut(path_id)
+            .map(|p| p.pns_mut(self.highest_epoch))
+        {
+            pns.ping_pending.insert(path_id);
         } else {
             trace!("PING: No PacketNumberSpace for path ID {}", path_id);
         }
@@ -2063,18 +2058,26 @@ impl Connection {
         epoch: Epoch,
         ack: Ack,
     ) -> Result<(), TransportError> {
-        // TODO(@bastienvty): What if path ID 0 is abandoned?
+        // Ensure that the path exists and is active
         let path_id = ack.path_id.unwrap_or_default();
-        // One `ensure_pns` call is enough, because the PNS is guaranteed to exist
-        if ack.largest
-            >= self.spaces[epoch]
-                .ensure_pns(now, epoch, path_id, &mut self.rng)
-                .next_packet_number
-        {
+        match self.paths.get(path_id) {
+            None => {
+                trace!(?epoch, %path_id, "ignoring ACK for unknown path");
+                return Ok(());
+            }
+            Some(path) if !path.is_active() => {
+                trace!(?epoch, %path_id, "ignoring ACK for inactive path");
+                return Ok(());
+            }
+            Some(_) => {}
+        }
+
+        // safe if here
+        let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
+        if ack.largest >= pns.next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
         let new_largest = {
-            let pns = self.spaces[epoch].pns_mut(path_id).unwrap();
             if pns.largest_acked_packet.map_or(true, |pn| ack.largest > pn) {
                 pns.largest_acked_packet = Some(ack.largest);
                 if let Some(info) = pns.sent_packets.get(&ack.largest) {
@@ -2094,16 +2097,8 @@ impl Connection {
         // above.
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
-            self.spaces[epoch]
-                .pns(path_id)
-                .unwrap()
-                .check_ack(range.clone())?;
-            for (&pn, _) in self.spaces[epoch]
-                .pns(path_id)
-                .unwrap()
-                .sent_packets
-                .range(range)
-            {
+            pns.check_ack(range.clone())?;
+            for (&pn, _) in pns.sent_packets.range(range) {
                 newly_acked.insert_one(pn);
             }
         }
@@ -2127,84 +2122,83 @@ impl Connection {
         #[cfg(feature = "recv-ts")]
         let mut next_ts = timestamps.next();
 
-        for packet in newly_acked.elts() {
-            if let Some(info) = self.spaces[epoch].pns_mut(path_id).unwrap().take(packet) {
-                for (acked_path_id, acked_pn) in info.largest_acked.iter() {
-                    // Assume ACKs for all packets below the largest acknowledged in `packet` have
-                    // been received. This can cause the peer to spuriously retransmit if some of
-                    // our earlier ACKs were lost, but allows for simpler state tracking. See
-                    // discussion at
-                    // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
-                    if let Some(pns) = self.spaces[epoch].pns_mut(*acked_path_id) {
-                        pns.pending_acks.subtract_below(*acked_pn);
-                    }
+        // TODO(@bastienvty): ensure that the vec allocation is small and not too costly
+        let infos: Vec<(u64, SentPacket)> = newly_acked
+            .elts()
+            .filter_map(|packet| pns.take(packet).map(|info| (packet, info)))
+            .collect();
+
+        for (packet, info) in infos {
+            for (acked_path_id, acked_pn) in info.largest_acked.iter() {
+                // Assume ACKs for all packets below the largest acknowledged in `packet` have
+                // been received. This can cause the peer to spuriously retransmit if some of
+                // our earlier ACKs were lost, but allows for simpler state tracking. See
+                // discussion at
+                // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
+                if let Some(acked_pns) =
+                    self.paths.get_mut(*acked_path_id).map(|p| p.pns_mut(epoch))
+                {
+                    acked_pns.pending_acks.subtract_below(*acked_pn);
                 }
-                ack_eliciting_acked |= info.ack_eliciting;
-                // safe: path verified active by process_decrypted_packet guard
-                let path_data = self.path_data_mut(path_id);
-                // Notify MTU discovery that a packet was acked, because it might be an MTU probe
-                let mtu_updated = path_data.mtud.on_acked(epoch, packet, info.size);
-                if mtu_updated {
-                    path_data
-                        .congestion
-                        .on_mtu_update(path_data.mtud.current_mtu());
-                }
-                self.sync_black_hole_timer(path_id);
-
-                // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
-                self.ack_frequency.on_acked(packet);
-
-                self.path_data_mut(path_id)
-                    .rate_sampler
-                    .update(now, packet, &info);
-
-                #[cfg(feature = "recv-ts")]
-                // skip timestamps that are not for newly acked packet
-                let recv_ts = loop {
-                    let Some((pn, ts)) = &next_ts else {
-                        break None;
-                    };
-                    if epoch != Epoch::Data {
-                        return Err(TransportError::PROTOCOL_VIOLATION(
-                            "timestamps in ack are only allowed in data space",
-                        ));
-                    }
-                    if *pn == packet {
-                        break Some(
-                            *ts << self.peer_params.receive_timestamps_exponent.into_inner(),
-                        );
-                    } else if *pn < packet {
-                        next_ts = timestamps.next();
-                    } else {
-                        break None;
-                    }
-                };
-
-                self.on_packet_acked(
-                    now,
-                    path_id,
-                    info,
-                    #[cfg(feature = "recv-ts")]
-                    recv_ts,
-                );
             }
+            ack_eliciting_acked |= info.ack_eliciting;
+            // safe: path verified active by process_decrypted_packet guard
+            let path_data = self.path_data_mut(path_id);
+            // Notify MTU discovery that a packet was acked, because it might be an MTU probe
+            let mtu_updated = path_data.mtud.on_acked(epoch, packet, info.size);
+            if mtu_updated {
+                path_data
+                    .congestion
+                    .on_mtu_update(path_data.mtud.current_mtu());
+            }
+            self.sync_black_hole_timer(path_id);
+
+            // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
+            self.ack_frequency.on_acked(packet);
+
+            self.path_data_mut(path_id)
+                .rate_sampler
+                .update(now, packet, &info);
+
+            #[cfg(feature = "recv-ts")]
+            // skip timestamps that are not for newly acked packet
+            let recv_ts = loop {
+                let Some((pn, ts)) = &next_ts else {
+                    break None;
+                };
+                if epoch != Epoch::Data {
+                    return Err(TransportError::PROTOCOL_VIOLATION(
+                        "timestamps in ack are only allowed in data space",
+                    ));
+                }
+                if *pn == packet {
+                    break Some(*ts << self.peer_params.receive_timestamps_exponent.into_inner());
+                } else if *pn < packet {
+                    next_ts = timestamps.next();
+                } else {
+                    break None;
+                }
+            };
+
+            self.on_packet_acked(
+                now,
+                path_id,
+                info,
+                #[cfg(feature = "recv-ts")]
+                recv_ts,
+            );
         }
 
-        let largest_acked = self.spaces[epoch]
-            .pns(path_id)
-            .unwrap()
-            .largest_acked_packet;
+        let pns = self.paths.get(path_id).unwrap().pns(epoch);
+        let largest_acked = pns.largest_acked_packet;
+        let largest_acked_packet_sent = pns.largest_acked_packet_sent;
+        let next_pn = pns.next_packet_number;
+
         let path_data = self.path_data_mut(path_id);
         let rtt = path_data.rtt;
         path_data.rate_sampler.generate(&rtt);
 
-        let rtt = instant_saturating_sub(
-            now,
-            self.spaces[epoch]
-                .pns(path_id)
-                .unwrap()
-                .largest_acked_packet_sent,
-        );
+        let rtt = instant_saturating_sub(now, largest_acked_packet_sent);
 
         let app_limited = self.app_limited;
         let path_data = self.path_data_mut(path_id);
@@ -2220,7 +2214,6 @@ impl Connection {
         );
 
         if new_largest && ack_eliciting_acked {
-            let next_pn = self.spaces[epoch].pns(path_id).unwrap().next_packet_number;
             let path_data = self.path_data_mut(path_id);
             path_data.rtt.update(ack_delay, rtt);
             if path_data.first_packet_after_rtt_sample.is_none() {
@@ -2245,11 +2238,14 @@ impl Connection {
                 // of newly acked packets that remains well-defined in the presence of arbitrary packet
                 // reordering.
                 if new_largest {
-                    let sent = self.spaces[epoch]
-                        .pns(path_id)
-                        .unwrap()
-                        .largest_acked_packet_sent;
-                    self.process_ecn(now, epoch, path_id, newly_acked.len() as u64, ecn, sent);
+                    self.process_ecn(
+                        now,
+                        epoch,
+                        path_id,
+                        newly_acked.len() as u64,
+                        ecn,
+                        largest_acked_packet_sent,
+                    );
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
@@ -2272,32 +2268,30 @@ impl Connection {
         ecn: frame::EcnCounts,
         largest_sent_time: Instant,
     ) {
-        match self.spaces[epoch]
-            .ensure_pns(now, epoch, path_id, &mut self.rng)
-            .detect_ecn(newly_acked, ecn)
-        {
-            Err(e) => {
-                debug!("halting ECN due to verification failure: {}", e);
-                self.path_data_mut(path_id).sending_ecn = false;
-                // Wipe out the existing value because it might be garbage and could interfere with
-                // future attempts to use ECN on new paths.
-                // Can unwrap it directly because of the `ensure_pns` call above
-                self.spaces[epoch].pns_mut(path_id).unwrap().ecn_feedback = frame::EcnCounts::ZERO;
-            }
-            Ok(false) => {
-                self.path_data_mut(path_id).congested = false;
-            }
-            Ok(true) => {
-                self.paths.get_mut(path_id).unwrap().stats.congestion_events += 1;
-                let path_data = self.path_data_mut(path_id);
-                path_data.congested = true;
-                path_data.congestion.on_congestion_event_v2(
-                    now,
-                    largest_sent_time,
-                    false,
-                    0,
-                    &mut path_data.rate_sampler,
-                );
+        if let Some(path) = self.paths.get_mut(path_id) {
+            match path.pns_mut(epoch).detect_ecn(newly_acked, ecn) {
+                Err(e) => {
+                    debug!("halting ECN due to verification failure: {}", e);
+                    path.data.active_mut().unwrap().sending_ecn = false;
+                    // Wipe out the existing value because it might be garbage and could interfere with
+                    // future attempts to use ECN on new paths.
+                    path.pns_mut(epoch).ecn_feedback = frame::EcnCounts::ZERO;
+                }
+                Ok(false) => {
+                    path.data.active_mut().unwrap().congested = false;
+                }
+                Ok(true) => {
+                    path.stats.congestion_events += 1;
+                    let path_data = path.data.active_mut().unwrap();
+                    path_data.congested = true;
+                    path_data.congestion.on_congestion_event_v2(
+                        now,
+                        largest_sent_time,
+                        false,
+                        0,
+                        &mut path_data.rate_sampler,
+                    );
+                }
             }
         }
     }
@@ -2395,7 +2389,7 @@ impl Connection {
             // Conventional loss probe
             _ => 2,
         };
-        let pns = self.spaces[epoch].ensure_pns(now, epoch, path_id, &mut self.rng);
+        let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
         pns.loss_probes = pns.loss_probes.saturating_add(count);
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
@@ -2416,9 +2410,9 @@ impl Connection {
         // OnPacketsLost
         if let Some(largest_lost) = lost_packets.last().cloned() {
             let old_bytes_in_flight = self.path_data(path_id).in_flight.bytes;
-            let largest_lost_sent =
-                self.spaces[epoch].pns(path_id).unwrap().sent_packets[&largest_lost].time_sent;
-            let path_stats = &mut self.paths.get_mut(path_id).unwrap().stats; // safe: path must exist if it has lost packets
+            let path = self.paths.get_mut(path_id).unwrap(); // safe: path must exist if it has lost packets
+            let largest_lost_sent = path.pns(epoch).sent_packets[&largest_lost].time_sent;
+            let path_stats = &mut path.stats; // safe: path must exist if it has lost packets
             path_stats.lost_packets += lost_packets.len() as u64;
             path_stats.lost_bytes += size_of_lost_packets;
             trace!(
@@ -2427,11 +2421,7 @@ impl Connection {
             );
 
             for &packet in &lost_packets {
-                let info = self.spaces[epoch]
-                    .pns_mut(path_id)
-                    .unwrap()
-                    .take(packet)
-                    .unwrap(); // safe: lost_packets is populated just above
+                let info = path.pns_mut(epoch).take(packet).unwrap(); // safe: lost_packets is populated just above
                 self.config.qlog_sink.emit_packet_lost(
                     packet,
                     &info,
@@ -2440,7 +2430,7 @@ impl Connection {
                     now,
                     self.orig_rem_cid,
                 );
-                let path_data = self.path_data_mut(path_id);
+                let path_data = path.data.active_mut().unwrap();
                 path_data.rate_sampler.on_packet_lost(packet, &info);
                 path_data.remove_in_flight(&info);
                 for frame in info.stream_frames {
@@ -2448,9 +2438,7 @@ impl Connection {
                 }
 
                 self.spaces[epoch].pending |= info.retransmits;
-                self.path_data_mut(path_id)
-                    .mtud
-                    .on_non_probe_lost(packet, info.size);
+                path_data.mtud.on_non_probe_lost(packet, info.size);
             }
 
             let path_data = self.path_data_mut(path_id);
@@ -2479,15 +2467,12 @@ impl Connection {
 
         // Handle a lost MTU probe
         if let Some(packet) = lost_mtu_probe {
-            let info = self.spaces[Epoch::Data]
-                .pns_mut(path_id)
-                .unwrap()
-                .take(packet)
-                .unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and therefore must not have been removed yet
             let path = self
                 .paths
                 .get_mut(path_id)
                 .expect("lost MTU probe for unknown path");
+            let info = path.pns_mut(Epoch::Data).take(packet).unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and therefore must not have been removed yet
+
             path.remove_in_flight(&info);
             path.data.active_mut().unwrap().mtud.on_probe_lost();
             path.stats.lost_plpmtud_probes += 1;
@@ -2510,15 +2495,6 @@ impl Connection {
         let first_packet_after_rtt_sample = path_data.first_packet_after_rtt_sample;
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
-        // Packets sent before this time are deemed lost.
-        let lost_send_time = now.checked_sub(loss_delay).unwrap();
-        let largest_acked_packet = self.spaces[epoch]
-            .ensure_pns(now, epoch, path_id, &mut self.rng) // Ensure the packet number space exists, can call `unwrap()` safely later
-            .largest_acked_packet
-            .unwrap();
-        let packet_threshold = self.config.packet_threshold as u64;
-        let mut size_of_lost_packets = 0u64;
-
         // InPersistentCongestion: Determine if all packets in the time period before the newest
         // lost packet, including the edges, are marked lost. PTO computation must always
         // include max ACK delay, i.e. operate as if in Data space (see RFC9001 §7.6.1).
@@ -2528,8 +2504,13 @@ impl Connection {
         let mut prev_packet = None;
         let mut in_persistent_congestion = false;
 
-        let pns = self.spaces[epoch].pns_mut(path_id).unwrap();
+        // Packets sent before this time are deemed lost.
+        let lost_send_time = now.checked_sub(loss_delay).unwrap();
+        let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
         pns.loss_time = None;
+        let largest_acked_packet = pns.largest_acked_packet.unwrap();
+        let packet_threshold = self.config.packet_threshold as u64;
+        let mut size_of_lost_packets = 0u64;
 
         for (&packet, info) in pns.sent_packets.range(0..largest_acked_packet) {
             if prev_packet != Some(packet.wrapping_sub(1)) {
@@ -2588,22 +2569,19 @@ impl Connection {
     }
 
     fn loss_time_and_space(&self, path_id: PathId) -> Option<(Instant, Epoch)> {
-        Epoch::iter()
-            .filter_map(|e| {
-                self.spaces[e]
-                    .pns(path_id)
-                    .and_then(|pns| pns.loss_time)
-                    .map(|t| (t, e))
-            })
+        let path = self.paths.get(path_id)?;
+        path.iter_spaces()
+            .filter_map(|e| path.pns(e).loss_time.map(|t| (t, e)))
             .min_by_key(|&(time, _)| time)
     }
 
     fn pto_time_and_space(&self, now: Instant, path_id: PathId) -> Option<(Instant, Epoch)> {
-        let path_data = self.path_data(path_id);
-        let backoff = 2u32.pow(path_data.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration: Duration = path_data.rtt.pto_base() * backoff;
+        let path = self.paths.get(path_id)?;
+        let data = path.data.active()?;
+        let backoff = 2u32.pow(data.pto_count.min(MAX_BACKOFF_EXPONENT));
+        let mut duration: Duration = data.rtt.pto_base() * backoff;
 
-        if path_data.in_flight.ack_eliciting == 0 {
+        if data.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation(path_id));
             let epoch = match self.highest_epoch {
                 Epoch::Handshake => Epoch::Handshake,
@@ -2613,10 +2591,9 @@ impl Connection {
         }
 
         let mut result = None;
-        for epoch in Epoch::iter() {
-            let Some(pns) = self.spaces[epoch].pns(path_id) else {
-                continue;
-            };
+        // Only iterate live epochs to avoid aliasing the single PNS in PathSpace::Data
+        for epoch in path.iter_spaces() {
+            let pns = path.pns(epoch);
             if !pns.has_in_flight() {
                 continue;
             }
@@ -2646,11 +2623,14 @@ impl Connection {
         }
         // The server is guaranteed to have validated our address if any of our handshake or 1-RTT
         // packets are acknowledged or we've seen HANDSHAKE_DONE and discarded handshake keys.
-        self.spaces[Epoch::Handshake]
-            .pns(PathId::INITIAL)
+        self.paths
+            .get(PathId::INITIAL)
+            .map(|p| p.pns(Epoch::Handshake))
             .map_or(false, |pns| pns.largest_acked_packet.is_some())
-            || self.spaces[Epoch::Data]
-                .pns(path_id)
+            || self
+                .paths
+                .get(path_id)
+                .map(|p| p.pns(Epoch::Data))
                 .map_or(false, |pns| pns.largest_acked_packet.is_some())
             || (self.spaces[Epoch::Data].crypto.is_some()
                 && self.spaces[Epoch::Handshake].crypto.is_none())
@@ -2728,9 +2708,11 @@ impl Connection {
             let lost_mtu_probe = data.mtud.in_flight_mtu_probe();
 
             let mut size_of_lost_packets = 0u64;
-            let lost_packets: Vec<_> = self.spaces[Epoch::Data]
-                .pns(path_id)
+            let lost_packets: Vec<_> = self
+                .paths
+                .get(path_id)
                 .unwrap()
+                .pns(Epoch::Data)
                 .sent_packets
                 .iter()
                 .filter(|(&pn, _)| Some(pn) != lost_mtu_probe)
@@ -2764,9 +2746,6 @@ impl Connection {
             }));
         }
 
-        for space in &mut self.spaces {
-            space.pns.remove(&path_id);
-        }
         self.timers.clear_path(path_id);
 
         self.endpoint_events
@@ -2790,12 +2769,12 @@ impl Connection {
         self.reset_idle_timeout(now, epoch);
         self.permit_idle_reset = true;
         self.receiving_ecn |= ecn.is_some();
+        let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
         if let Some(x) = ecn {
-            let space = self.spaces[epoch].ensure_pns(now, epoch, path_id, &mut self.rng);
-            space.ecn_counters += x;
+            pns.ecn_counters += x;
 
             if x.is_ce() {
-                space.pending_acks.set_immediate_ack_required();
+                pns.pending_acks.set_immediate_ack_required();
             }
         }
 
@@ -2823,10 +2802,10 @@ impl Connection {
             }
         }
 
-        let space = self.spaces[epoch].ensure_pns(now, epoch, path_id, &mut self.rng);
-        space.pending_acks.insert_one(packet, now);
-        if packet >= space.rx_packet {
-            space.rx_packet = packet;
+        let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
+        pns.pending_acks.insert_one(packet, now);
+        if packet >= pns.rx_packet {
+            pns.rx_packet = packet;
             // Update outgoing spin bit, inverting iff we're the client
             self.spin = self.side.is_client() ^ spin;
         }
@@ -3105,10 +3084,16 @@ impl Connection {
         space.crypto = None;
         // Only initial path is used for Initial and Handshake epochs
         let path_id = PathId::INITIAL;
-        let pns = space.ensure_pns(now, epoch, path_id, &mut self.rng);
-        pns.time_of_last_ack_eliciting_packet = None;
-        pns.loss_time = None;
-        let sent_packets = mem::take(&mut pns.sent_packets);
+        let sent_packets = if let Some(p) = self.paths.get_mut(path_id) {
+            let pns = p.pns_mut(epoch);
+            pns.time_of_last_ack_eliciting_packet = None;
+            pns.loss_time = None;
+            let sent = mem::take(&mut pns.sent_packets);
+            p.discard_space(epoch);
+            sent
+        } else {
+            Default::default()
+        };
 
         for packet in sent_packets.into_values() {
             self.paths
@@ -3266,10 +3251,15 @@ impl Connection {
                 let _guard = span.enter();
 
                 let is_duplicate = |n| {
-                    self.spaces[packet.header.epoch()]
-                        .ensure_pns(now, packet.header.epoch(), path_id, &mut self.rng)
-                        .dedup
-                        .insert(n)
+                    if let Some(pns) = self
+                        .paths
+                        .get_mut(path_id)
+                        .map(|p| p.pns_mut(packet.header.epoch()))
+                    {
+                        pns.dedup.insert(n)
+                    } else {
+                        false
+                    }
                 };
                 if number.is_some_and(is_duplicate) {
                     trace!("discarding possible duplicate packet for path {}", path_id);
@@ -3461,20 +3451,15 @@ impl Connection {
                 trace!("retrying with CID {}", rem_cid);
                 let client_hello = state.client_hello.take().unwrap();
                 self.retry_src_cid = Some(rem_cid);
-                self.paths
+                let path = self
+                    .paths
                     .get_mut(path_id)
-                    .expect("retry packet must have remote CID")
-                    .rem_cid
-                    .update_initial_cid(rem_cid);
+                    .expect("retry packet must have remote CID");
+                path.rem_cid.update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
 
-                let space = self.spaces[Epoch::Initial].ensure_pns(
-                    now,
-                    Epoch::Initial,
-                    path_id,
-                    &mut self.rng,
-                );
-                if let Some(info) = space.take(0) {
+                let pns = path.pns_mut(Epoch::Initial);
+                if let Some(info) = pns.take(0) {
                     self.on_packet_acked(
                         now,
                         path_id,
@@ -3486,15 +3471,14 @@ impl Connection {
 
                 self.discard_space(now, Epoch::Initial); // Make sure we clean up after any retransmitted Initials
                 self.spaces[Epoch::Initial] = {
-                    let mut space = PacketSpace::new(now, Epoch::Initial, &mut self.rng);
+                    let mut space = PacketSpace::new();
                     space.crypto = Some(self.crypto.initial_keys(&rem_cid, self.side.side()));
                     space.crypto_offset = client_hello.len() as u64;
 
-                    space
-                        .ensure_pns(now, Epoch::Initial, path_id, &mut self.rng)
-                        .next_packet_number = self.spaces[Epoch::Initial]
-                        .ensure_pns(now, Epoch::Initial, path_id, &mut self.rng)
-                        .next_packet_number;
+                    self.paths
+                        .get_mut(path_id)
+                        .unwrap()
+                        .retry(now, &mut self.rng);
 
                     space.pending.crypto.push_back(Crypto {
                         offset: 0,
@@ -3505,8 +3489,11 @@ impl Connection {
 
                 // Retransmit all 0-RTT data
                 let zero_rtt = mem::take(
-                    &mut self.spaces[Epoch::Data]
-                        .ensure_pns(now, Epoch::Data, path_id, &mut self.rng)
+                    &mut self
+                        .paths
+                        .get_mut(path_id)
+                        .unwrap()
+                        .pns_mut(Epoch::Data)
                         .sent_packets,
                 );
                 for info in zero_rtt.into_values() {
@@ -3578,8 +3565,11 @@ impl Connection {
 
                             // Discard 0-RTT packets
                             let sent_packets = mem::take(
-                                &mut self.spaces[Epoch::Data]
-                                    .ensure_pns(now, Epoch::Data, path_id, &mut self.rng)
+                                &mut self
+                                    .paths
+                                    .get_mut(path_id)
+                                    .unwrap()
+                                    .pns_mut(Epoch::Data)
                                     .sent_packets,
                             );
                             for packet in sent_packets.into_values() {
@@ -3744,10 +3734,11 @@ impl Connection {
 
         if ack_eliciting {
             // In the initial and handshake spaces, ACKs must be sent immediately
-            self.spaces[packet.header.epoch()]
-                .ensure_pns(now, packet.header.epoch(), PathId::INITIAL, &mut self.rng)
-                .pending_acks
-                .set_immediate_ack_required();
+            if let Some(path) = self.paths.get_mut(PathId::INITIAL) {
+                path.pns_mut(packet.header.epoch())
+                    .pending_acks
+                    .set_immediate_ack_required();
+            }
         }
 
         self.write_crypto();
@@ -3766,7 +3757,11 @@ impl Connection {
         let mut is_probing_packet = true;
         let mut close = None;
         let payload_len = payload.len();
-        let stats = &mut self.paths.get_mut(path_id).unwrap().stats;
+        let stats = &mut self
+            .paths
+            .get_mut(path_id)
+            .ok_or_else(|| TransportError::PROTOCOL_VIOLATION("packet received on unknown path"))?
+            .stats;
         stats.received_packets += 1;
         stats.received_bytes += payload_len as u64;
         let mut ack_eliciting = false;
@@ -3875,10 +3870,28 @@ impl Connection {
                     close = Some(reason);
                 }
                 Frame::PathChallenge(token) => {
-                    let path_data = self.path_data_mut(path_id);
-                    let local = path_data.addresses.local;
-                    path_data.path_responses.push(number, token, remote);
-                    if remote == path_data.addresses.remote && path_data.validated {
+                    let (local, needs_probe) = if let Some(path) = self.paths.get_mut(path_id) {
+                        let data = match path.data.active_mut() {
+                            Some(data) => data,
+                            None => {
+                                debug!(%path_id, "discarding PATH_CHALLENGE for inactive path");
+                                continue;
+                            }
+                        };
+                        let local = data.addresses.local;
+                        data.path_responses.push(number, token, remote);
+                        let needs_probe = remote == data.addresses.remote && data.validated;
+
+                        path.pns_mut(Epoch::Data)
+                            .pending_acks
+                            .set_immediate_ack_required();
+                        (local, needs_probe)
+                    } else {
+                        debug!(%path_id, "discarding PATH_CHALLENGE for unknown path");
+                        continue;
+                    };
+
+                    if needs_probe {
                         // PATH_CHALLENGE on active path, possible off-path packet forwarding
                         // attack. Send a non-probing packet to recover the active path.
                         match self.peer_supports_ack_frequency() {
@@ -3886,6 +3899,7 @@ impl Connection {
                             false => self.ping_on_path(path_id),
                         }
                     }
+
                     if self.side.is_server() {
                         debug!(?path_id, "New path opened");
                         self.events.push_back(Event::Path(PathEvent::Opened {
@@ -3893,41 +3907,35 @@ impl Connection {
                             addr: local,
                         }));
                     }
-                    self.spaces[Epoch::Data]
-                        .pns_mut(path_id)
-                        .unwrap() // safe: called after `ensure_pns` in `handle_packet`
-                        .pending_acks
-                        .set_immediate_ack_required();
                 }
                 Frame::PathResponse(token) => {
                     // Should always be `Some` as we ensured the path exists at `handle_packet`
-                    let path = self
-                        .paths
-                        .get_mut(path_id)
-                        .expect("path must exist when processing the packet's payload");
-                    let Some(data) = path.data.active_mut() else {
-                        debug!(%path_id, "discarding PATH_RESPONSE for inactive path");
-                        continue;
-                    };
-                    if data.challenge == Some(token) && remote == data.addresses.remote {
-                        trace!("new path validated");
-                        self.timers.stop(Timer::PathValidation(path_id));
-                        data.challenge = None;
-                        data.validated = true;
-                        if let Some((_, ref mut prev_path)) = path.prev {
-                            prev_path.challenge = None;
-                            prev_path.challenge_pending = false;
+                    if let Some(path) = self.paths.get_mut(path_id) {
+                        let data = match path.data.active_mut() {
+                            Some(data) => data,
+                            None => {
+                                debug!(%path_id, "discarding PATH_RESPONSE for inactive path");
+                                continue;
+                            }
+                        };
+                        if data.challenge == Some(token) && remote == data.addresses.remote {
+                            trace!("new path validated");
+                            self.timers.stop(Timer::PathValidation(path_id));
+                            data.challenge = None;
+                            data.validated = true;
+                            if let Some((_, ref mut prev_path)) = path.prev {
+                                prev_path.challenge = None;
+                                prev_path.challenge_pending = false;
+                            } else {
+                                self.events
+                                    .push_back(Event::Path(PathEvent::Validated { id: path_id }));
+                            }
+                            path.pns_mut(Epoch::Data)
+                                .pending_acks
+                                .set_immediate_ack_required();
                         } else {
-                            self.events
-                                .push_back(Event::Path(PathEvent::Validated { id: path_id }));
+                            warn!(token, "ignoring invalid PATH_RESPONSE for path {}", path_id);
                         }
-                        self.spaces[Epoch::Data]
-                            .pns_mut(path_id)
-                            .unwrap()
-                            .pending_acks
-                            .set_immediate_ack_required();
-                    } else {
-                        warn!(token, "ignoring invalid PATH_RESPONSE for path {}", path_id);
                     }
                 }
                 Frame::MaxData(bytes) => {
@@ -4036,7 +4044,12 @@ impl Connection {
                         let cid_state = CidState::new(cid_len, cid_lifetime, now, 0);
                         self.paths.insert(
                             path_id,
-                            PathState::new(cid_state, CidQueue::default(), None),
+                            PathState::new(
+                                cid_state,
+                                CidQueue::default(),
+                                PathSpace::new(now, Epoch::Data, &mut self.rng),
+                                None,
+                            ),
                         );
                     }
 
@@ -4135,11 +4148,13 @@ impl Connection {
                 }
                 Frame::AckFrequency(ack_frequency) => {
                     // This frame can only be sent in the Data space
-                    let pns = self.spaces[Epoch::Data].pns_mut(path_id).ok_or(
-                        TransportError::PROTOCOL_VIOLATION(
-                            "AckFrequency frame received on unknown path",
-                        ),
-                    )?;
+                    let path =
+                        self.paths
+                            .get_mut(path_id)
+                            .ok_or(TransportError::PROTOCOL_VIOLATION(
+                                "AckFrequency frame received on unknown path",
+                            ))?;
+                    let pns = path.pns_mut(Epoch::Data);
 
                     if !self
                         .ack_frequency
@@ -4149,7 +4164,8 @@ impl Connection {
                         continue;
                     }
 
-                    for (&path_id, pns) in self.spaces[Epoch::Data].pns.iter_mut() {
+                    for (path_id, path) in self.paths.iter_mut() {
+                        let pns = path.pns_mut(Epoch::Data);
                         // Our `max_ack_delay` has been updated, so we may need to adjust its associated
                         // timeout
                         if let Some(timeout) = pns
@@ -4162,8 +4178,10 @@ impl Connection {
                 }
                 Frame::ImmediateAck => {
                     // This frame can only be sent in the Data space
-                    if let Some(pns) = self.spaces[Epoch::Data].pns_mut(path_id) {
-                        pns.pending_acks.set_immediate_ack_required();
+                    if let Some(path) = self.paths.get_mut(path_id) {
+                        path.pns_mut(Epoch::Data)
+                            .pending_acks
+                            .set_immediate_ack_required();
                     }
                 }
                 Frame::HandshakeDone => {
@@ -4318,15 +4336,13 @@ impl Connection {
             }
         }
 
-        // The `ensure_pns` call will create a new PNS if necessary, so we can safely
-        // call `pns` and `pns_mut` afterwards.`
-        let space = self.spaces[Epoch::Data].ensure_pns(now, Epoch::Data, path_id, &mut self.rng);
-        if space
+        let pns = self.paths.get_mut(path_id).unwrap().pns_mut(Epoch::Data);
+        if pns
             .pending_acks
-            .packet_received(now, number, ack_eliciting, &space.dedup)
+            .packet_received(now, number, ack_eliciting, &pns.dedup)
         {
             if self.abandoned_paths.contains(&path_id) {
-                space.pending_acks.set_immediate_ack_required();
+                pns.pending_acks.set_immediate_ack_required();
             } else {
                 self.timers.set(
                     Timer::MaxAckDelay(path_id),
@@ -4348,11 +4364,10 @@ impl Connection {
             self.close = true;
         }
 
-        let addresses = self.path_data(path_id).addresses;
-        if remote != addresses.remote
-            && !is_probing_packet
-            && number == self.spaces[Epoch::Data].pns(path_id).unwrap().rx_packet
-        {
+        let path = self.paths.get_mut(path_id).unwrap();
+        let addresses = path.data.active().unwrap().addresses;
+        let pns = path.pns_mut(Epoch::Data);
+        if remote != addresses.remote && !is_probing_packet && number == pns.rx_packet {
             let ConnectionSide::Server { ref server_config } = self.side else {
                 panic!("packets from unknown remote should be dropped by clients");
             };
@@ -4366,7 +4381,7 @@ impl Connection {
             self.spin = false;
         } else if local != addresses.local
             && !is_probing_packet
-            && number == self.spaces[Epoch::Data].pns(path_id).unwrap().rx_packet
+            && number == pns.rx_packet
             && self.side.is_client()
         {
             self.events.push_back(Event::Path(PathEvent::Migrated {
@@ -4543,7 +4558,12 @@ impl Connection {
 
                 self.paths.insert(
                     path_id,
-                    PathState::new(cid_state, CidQueue::default(), None),
+                    PathState::new(
+                        cid_state,
+                        CidQueue::default(),
+                        PathSpace::new(now, Epoch::Data, &mut self.rng),
+                        None,
+                    ),
                 );
             }
 
@@ -4616,16 +4636,12 @@ impl Connection {
         let Some(path) = self.paths.get_mut(path_id) else {
             unreachable!("path must exist to populate packet");
         };
-        let Some(data) = path.data.active_mut() else {
+        let (Some(data), pns) = path.data_and_pns_mut(epoch) else {
             unreachable!("path must be active to populate packet");
         };
         let space = &mut self.spaces[epoch];
         let is_0rtt = epoch == Epoch::Data && space.crypto.is_none();
-        // Ensure the packet number space exists and is initialized, can then use unwrap safely
-        space
-            .ensure_pns(now, epoch, path_id, &mut self.rng)
-            .pending_acks
-            .maybe_ack_non_eliciting();
+        pns.pending_acks.maybe_ack_non_eliciting();
 
         // HANDSHAKE_DONE
         if !is_0rtt
@@ -4667,23 +4683,16 @@ impl Connection {
         }
 
         // PING
-        if let Some(_) = space.pns_mut(path_id).unwrap().ping_pending.get(&path_id) {
+        if let Some(_) = pns.ping_pending.get(&path_id) {
             trace!("PING");
             buf.write(FrameType::PING);
             sent.non_retransmits = true;
             self.stats.frame_tx.ping += 1;
-            space
-                .pns_mut(path_id)
-                .unwrap()
-                .ping_pending
-                .remove(&path_id);
+            pns.ping_pending.remove(&path_id);
         }
 
         // IMMEDIATE_ACK
-        if mem::replace(
-            &mut space.pns_mut(path_id).unwrap().immediate_ack_pending,
-            false,
-        ) {
+        if mem::replace(&mut pns.immediate_ack_pending, false) {
             trace!("IMMEDIATE_ACK");
             buf.write(FrameType::IMMEDIATE_ACK);
             sent.non_retransmits = true;
@@ -4692,11 +4701,12 @@ impl Connection {
 
         // ACK
         if !path_exclusive_only {
-            for path_id in space
-                .pns
+            for path_id in self
+                .paths
                 .iter()
-                .filter(|(_, pns)| pns.pending_acks.can_send())
-                .map(|(&path_id, _)| path_id)
+                .filter_map(|(path_id, path)| {
+                    path.pns(epoch).pending_acks.can_send().then_some(path_id)
+                })
                 .collect::<Vec<_>>()
             {
                 self.populate_acks(
@@ -5063,15 +5073,19 @@ impl Connection {
                 }
             });
 
-        let space = &mut self.spaces[epoch];
-        let pns = space
-            .pns(path_id)
-            .expect("populate_acks called with no PNS");
+        let pns = self
+            .paths
+            .get(path_id)
+            .expect("populate_acks called with nonexistent path")
+            .pns(epoch);
         let ranges = pns.pending_acks.ranges();
         debug_assert!(!ranges.is_empty());
 
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
-        debug_assert!(space.crypto.is_some(), "tried to send ACK in 0-RTT");
+        debug_assert!(
+            self.spaces[epoch].crypto.is_some(),
+            "tried to send ACK in 0-RTT"
+        );
         let ecn = if self.receiving_ecn {
             Some(&pns.ecn_counters)
         } else {
@@ -5217,6 +5231,13 @@ impl Connection {
         path_id: PathId,
         packet: &mut Packet,
     ) -> Result<Option<u64>, Option<TransportError>> {
+        // Packets that do not belong to known path ids are valid as long as they can be decrypted. In
+        // this case we assume the initial packet number
+        let rx_packet = self
+            .paths
+            .get(path_id)
+            .map(|p| p.pns(packet.header.epoch()).rx_packet)
+            .unwrap_or_default();
         let result = packet_crypto::decrypt_packet_body(
             packet,
             &self.spaces,
@@ -5225,6 +5246,7 @@ impl Connection {
             self.key_phase,
             self.prev_crypto.as_ref(),
             self.next_crypto.as_ref(),
+            rx_packet,
         )?;
 
         let result = match result {
@@ -5289,13 +5311,97 @@ impl Connection {
             .map(|p| (p.local_cid.cid_len(), p.local_cid.cid_lifetime()))
     }
 
+    /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
+    ///
+    /// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never
+    /// deem a packet lost until we receive an ACK that should have included it, but if a trailing
+    /// run of packets (or their ACKs) are lost, this might not happen in a timely fashion. We send
+    /// probe packets to force an ACK, and exempt them from congestion control to prevent a deadlock
+    /// when the congestion window is filled with lost tail packets.
+    ///
+    /// We prefer to send new data, to make the most efficient use of bandwidth. If there's no data
+    /// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
+    /// in-flight data either, we're probably a client guarding against a handshake
+    /// anti-amplification deadlock and we just make something up.
+    fn maybe_queue_probe(&mut self, path_id: PathId, epoch: Epoch, request_immediate_ack: bool) {
+        let Some(path) = self.paths.get_mut(path_id) else {
+            return;
+        };
+
+        // If we are here, we know for sure that there is a packet number space for this path ID
+        let pns = path.pns_mut(epoch);
+        if pns.loss_probes == 0 {
+            return;
+        }
+
+        if request_immediate_ack {
+            // The probe should be ACKed without delay (should only be used in the Data space and
+            // when the peer supports the acknowledgement frequency extension)
+            pns.immediate_ack_pending = true;
+        }
+
+        if !self.spaces[epoch].pending.is_empty(&self.streams) {
+            // There's real data to send here, no need to make something up
+            return;
+        }
+
+        // Retransmit the data of the oldest in-flight packet
+        for packet in self
+            .paths
+            .values_mut()
+            .flat_map(|p| p.pns_mut(epoch).sent_packets.values_mut())
+        {
+            if !packet.retransmits.is_empty(&self.streams) {
+                // Remove retransmitted data from the old packet so we don't end up retransmitting
+                // it *again* even if the copy we're sending now gets acknowledged.
+                self.spaces[epoch].pending |= mem::take(&mut packet.retransmits);
+                return;
+            }
+        }
+
+        // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
+        // happen in rare cases during the handshake when the server becomes blocked by
+        // anti-amplification.
+        let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
+        if !pns.immediate_ack_pending {
+            pns.ping_pending.insert(path_id);
+        }
+    }
+
+    /// Whether there is anything to send in the path's space
+    ///
+    /// For the data space [`Connection::can_send_1rtt`] also needs to be consulted.
+    ///
+    /// [`Connection::can_send_1rtt`]: Connection::can_send_1rtt
+    fn can_send(
+        &self,
+        path_id: PathId,
+        epoch: Epoch,
+        pns: &PacketNumberSpace,
+        is_backup: bool,
+    ) -> SendableFrames {
+        let acks = self
+            .paths
+            .values()
+            .any(|p| p.pns(epoch).pending_acks.can_send());
+
+        let path_exclusive = pns.ping_pending.contains(&path_id) || pns.immediate_ack_pending;
+
+        SendableFrames {
+            acks,
+            other: !is_backup && !self.spaces[epoch].pending.is_empty(&self.streams)
+                || path_exclusive,
+            path_exclusive,
+        }
+    }
+
     /// Send an IMMEDIATE_ACK frame to the remote endpoint
     ///
     /// According to the spec, this will result in an error if the remote endpoint does not support
     /// the Acknowledgement Frequency extension
     pub(crate) fn immediate_ack(&mut self, path_id: PathId) {
-        if let Some(pns) = self.spaces[self.highest_epoch].pns_mut(path_id) {
-            pns.immediate_ack_pending = true;
+        if let Some(path) = self.paths.get_mut(path_id) {
+            path.pns_mut(self.highest_epoch).immediate_ack_pending = true;
         }
     }
 
@@ -5324,6 +5430,11 @@ impl Connection {
         )?;
 
         let mut packet = decrypted_header.packet?;
+        let rx_packet = self
+            .paths
+            .get(PathId(0))
+            .map(|p| p.pns(packet.header.epoch()).rx_packet)
+            .unwrap_or_default();
         packet_crypto::decrypt_packet_body(
             &mut packet,
             &self.spaces,
@@ -5332,6 +5443,7 @@ impl Connection {
             self.key_phase,
             self.prev_crypto.as_ref(),
             self.next_crypto.as_ref(),
+            rx_packet,
         )
         .ok()?;
 
@@ -5489,11 +5601,9 @@ impl Connection {
     fn predict_1rtt_overhead(&self, pn_path: Option<(u64, PathId)>) -> usize {
         let no_pn_len = 4;
         let pn_len = match pn_path {
-            Some((pn, path_id)) => self.spaces[Epoch::Data]
-                .pns(path_id)
-                .map_or(no_pn_len, |pns| {
-                    PacketNumber::new(pn, pns.largest_acked_packet.unwrap_or(0)).len()
-                }),
+            Some((pn, path_id)) => self.paths.get(path_id).map_or(no_pn_len, |p| {
+                PacketNumber::new(pn, p.pns(Epoch::Data).largest_acked_packet.unwrap_or(0)).len()
+            }),
             // Upper bound
             None => no_pn_len,
         };

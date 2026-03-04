@@ -998,3 +998,161 @@ fn key_update() {
         0
     );
 }
+
+#[test]
+fn zero_rtt() {
+    let _guard = subscribe();
+
+    // Build a multipath-enabled pair with address validation (needed for 0-RTT)
+    let multipath_transport_cfg = Arc::new(TransportConfig {
+        max_additional_paths: Some(MAX_ADD_PATHS),
+        packet_scheduler: Some(Arc::new(MinRTTSchedulerConfig)),
+        ..TransportConfig::default()
+    });
+    let server_cfg = Arc::new(ServerConfig {
+        transport: multipath_transport_cfg.clone(),
+        ..server_config()
+    });
+    let server = Endpoint::new(Default::default(), Some(server_cfg), true, None);
+    let client = Endpoint::new(Default::default(), None, true, None);
+
+    let mut pair = Pair::new_from_endpoint(client, server);
+    pair.server.handle_incoming = Box::new(validate_incoming);
+
+    let client_cfg = ClientConfig {
+        transport: multipath_transport_cfg.clone(),
+        ..client_config()
+    };
+
+    // Establish initial multipath connection
+    let (client_ch, server_ch) = pair.connect_with(client_cfg.clone());
+    pair.drive();
+
+    // Drain path Issued events
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Open an additional path
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+    let _ = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Close the initial path, keeping only the additional path
+    pair.client_conn_mut(client_ch)
+        .close_path(Instant::now(), PathId::INITIAL)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Send data on the remaining path to confirm it works
+    let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
+    const MSG1: &[u8] = b"before 0rtt";
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG1
+    );
+    let _ = chunks.finalize();
+
+    // Gracefully close the connection to preserve the session ticket for 0-RTT
+    pair.client
+        .connections
+        .get_mut(&client_ch)
+        .unwrap()
+        .close(pair.time, VarInt(0), [][..].into());
+    pair.drive();
+
+    // Change client address to simulate reconnecting from a different port
+    pair.client.addr = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+
+    // Reconnect with 0-RTT
+    info!("resuming session with 0-RTT");
+    let client_ch = pair.begin_connect(client_cfg);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+
+    // Send 0-RTT data before handshake completes
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    const MSG_0RTT: &[u8] = b"Hello, 0-RTT multipath!";
+    pair.client_send(client_ch, s).write(MSG_0RTT).unwrap();
+    pair.drive();
+
+    // Verify 0-RTT was accepted
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::HandshakeDataReady)
+    );
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::Connected)
+    );
+    assert!(pair.client_conn_mut(client_ch).accepted_0rtt());
+
+    let server_ch = pair.server.assert_accept();
+
+    // Drain all events on the new multipath connection (Issued, HandshakeDataReady, Connected, Stream)
+    let mut got_stream_opened = false;
+    while let Some(ev) = pair.server_conn_mut(server_ch).poll() {
+        if matches!(ev, Event::Stream(StreamEvent::Opened { dir: Dir::Uni })) {
+            got_stream_opened = true;
+        }
+    }
+    assert!(
+        got_stream_opened,
+        "server should have received the 0-RTT stream"
+    );
+
+    // Verify server received the 0-RTT data
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG_0RTT
+    );
+    let _ = chunks.finalize();
+
+    // Drain remaining client events (Issued, etc.)
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+
+    // Verify multipath still works after 0-RTT: open an additional path
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+    let add_path = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+
+    let client_conn = pair.client_conn_mut(client_ch);
+    assert_matches!(
+        client_conn.poll().unwrap(),
+        Event::Path(PathEvent::Validated { id }) if id == add_path
+    );
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+}

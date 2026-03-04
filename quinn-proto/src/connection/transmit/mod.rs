@@ -88,7 +88,8 @@ impl<'a> Transmitter<'a> {
             // If the scheduler always favors other paths, lost data is never detected and retransmitted,
             // causing flow control deadlock (e.g. STREAM stays out-of-order and flow control stalls)
             // as the peer will never sends an ACK on that path that reveals the loss.
-            if let Some(pns) = self.conn.spaces[Epoch::Data].pns(path_id) {
+            if let Some(path) = self.conn.paths.get(path_id) {
+                let pns = path.pns(Epoch::Data);
                 if pns.immediate_ack_pending
                     || pns.pending_acks.immediate_ack_required()
                     || pns.ping_pending.contains(&path_id)
@@ -188,14 +189,11 @@ impl<'a> Transmitter<'a> {
                 transmit.segment_size()
             };
 
-            let can_send =
-                self.conn
-                    .space_can_send(self.now, epoch, path_id, max_packet_size, false);
+            let can_send = self
+                .conn
+                .space_can_send(epoch, path_id, max_packet_size, false);
             let path_should_send = {
-                let needs_loss_probe = self.conn.spaces[epoch]
-                    .ensure_pns(self.now, epoch, path_id, &mut self.conn.rng)
-                    .loss_probes
-                    > 0;
+                let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
                 !can_send.is_empty() || self.conn.spaces[epoch].crypto.is_some() && needs_loss_probe
             };
 
@@ -294,7 +292,7 @@ impl<'a> Transmitter<'a> {
                     > MIN_PACKET_SPACE
                 && self
                     .conn
-                    .next_send_space(self.now, epoch, path_id, builder.buf, false)
+                    .next_send_space(epoch, path_id, builder.buf, false)
                     .is_some();
             match self.finish_packet(coalesce, pad_datagram, builder, sent_frames) {
                 PacketResult::Done => {}
@@ -422,19 +420,16 @@ impl<'a> Transmitter<'a> {
                 transmit.segment_size()
             };
 
-            let can_send =
-                self.conn
-                    .space_can_send(self.now, epoch, path_id, max_packet_size, is_backup);
+            let can_send = self
+                .conn
+                .space_can_send(epoch, path_id, max_packet_size, is_backup);
             let path_should_send = {
                 let path_should_send = if is_backup {
                     can_send.path_exclusive
                 } else {
                     !can_send.is_empty()
                 };
-                let needs_loss_probe = self.conn.spaces[epoch]
-                    .ensure_pns(self.now, epoch, path_id, &mut self.conn.rng)
-                    .loss_probes
-                    > 0;
+                let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
                 self.conn.spaces[epoch].crypto.is_some() && path_should_send || needs_loss_probe
             };
 
@@ -554,11 +549,7 @@ impl<'a> Transmitter<'a> {
 
         // Send MTU probe if necessary
         if transmit.is_empty() {
-            let Some(pns) = self.conn.spaces[epoch].pns(path_id) else {
-                return None;
-            };
-
-            let next_pn = pns.peek();
+            let next_pn = self.conn.paths.get(path_id)?.pns(epoch).peek();
             let probe_size = self
                 .conn
                 .path_data_mut(path_id)
@@ -702,19 +693,16 @@ impl<'a> Transmitter<'a> {
                 transmit.segment_size()
             };
 
-            let can_send =
-                self.conn
-                    .space_can_send(self.now, epoch, path_id, max_packet_size, is_backup);
+            let can_send = self
+                .conn
+                .space_can_send(epoch, path_id, max_packet_size, is_backup);
             let path_should_send = {
                 let path_should_send = if is_backup {
                     can_send.path_exclusive
                 } else {
                     !can_send.is_empty()
                 };
-                let needs_loss_probe = self.conn.spaces[epoch]
-                    .ensure_pns(self.now, epoch, path_id, &mut self.conn.rng)
-                    .loss_probes
-                    > 0;
+                let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
                 self.conn.spaces[epoch].crypto.is_some() && path_should_send || needs_loss_probe
             };
 
@@ -835,11 +823,7 @@ impl<'a> Transmitter<'a> {
 
         // Send MTU probe if necessary
         if transmit.is_empty() {
-            let Some(pns) = self.conn.spaces[epoch].pns(path_id) else {
-                return None;
-            };
-
-            let next_pn = pns.peek();
+            let next_pn = self.conn.paths.get(path_id)?.pns(epoch).peek();
             let probe_size = self
                 .conn
                 .path_data_mut(path_id)
@@ -985,11 +969,12 @@ impl<'a> Transmitter<'a> {
             // a better approximate on what data has been processed. This is
             // especially important with ack delay, since the peer might not
             // have gotten any other ACK for the data earlier on.
-            for path_id in self.conn.spaces[epoch]
-                .pns
+            for path_id in self
+                .conn
+                .paths
                 .iter()
-                .filter(|(_, pns)| !pns.pending_acks.ranges().is_empty())
-                .map(|(&path_id, _)| path_id)
+                .filter(|(_, path)| !path.pns(epoch).pending_acks.ranges().is_empty())
+                .map(|(path_id, _)| path_id)
                 .collect::<Vec<_>>()
             {
                 self.conn.populate_acks(
@@ -1127,21 +1112,20 @@ impl<'a> Transmitter<'a> {
             return true;
         }
 
-        match self.conn.spaces[epoch].pns(path_id).unwrap().loss_probes {
+        match self.conn.paths.get(path_id).unwrap().pns(epoch).loss_probes {
             0 => buf.start_new_datagram(),
             _ => {
                 // We need something to send for a tail-loss probe.
                 let request_immediate_ack =
                     epoch == Epoch::Data && self.conn.peer_supports_ack_frequency();
-                self.conn.spaces[epoch].maybe_queue_probe(
-                    path_id,
-                    request_immediate_ack,
-                    &self.conn.streams,
-                );
+                self.conn
+                    .maybe_queue_probe(path_id, epoch, request_immediate_ack);
 
-                self.conn.spaces[epoch]
-                    .pns_mut(path_id)
+                self.conn
+                    .paths
+                    .get_mut(path_id)
                     .unwrap()
+                    .pns_mut(epoch)
                     .loss_probes -= 1;
 
                 // Clamp the datagram to at most the minimum MTU to ensure that loss
@@ -1202,9 +1186,11 @@ impl<'a> Transmitter<'a> {
         }
 
         for (path_id, _) in sent_frames.largest_acked.iter() {
-            self.conn.spaces[epoch]
-                .pns_mut(*path_id)
+            self.conn
+                .paths
+                .get_mut(*path_id)
                 .unwrap()
+                .pns_mut(epoch)
                 .pending_acks
                 .acks_sent();
             self.conn.timers.stop(Timer::MaxAckDelay(*path_id));
@@ -1322,8 +1308,8 @@ impl<'a> Transmitter<'a> {
         // Mark app-limited if we only sent ACKs or nothing
         self.conn.app_limited = (only_sent_ack || buf.is_empty()) && !congestion_blocked;
         if self.conn.app_limited {
-            if let Some(pns) = self.conn.spaces[Epoch::Data].pns(path_id) {
-                if let Some(number) = pns.largest_acked_packet {
+            if let Some(path) = self.conn.paths.get(path_id) {
+                if let Some(number) = path.pns(Epoch::Data).largest_acked_packet {
                     self.conn
                         .path_data_mut(path_id)
                         .rate_sampler
