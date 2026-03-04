@@ -20,6 +20,7 @@ use crate::{
     cid_queue::CidQueue,
     coding::BufMutExt,
     config::{ServerConfig, TransportConfig},
+    congestion::Controller,
     connection::packet_builder::PadDatagram,
     crypto::{self, KeyPair, Keys, PacketKey},
     frame::{
@@ -76,9 +77,7 @@ mod spaces;
 #[cfg(fuzzing)]
 pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
-use spaces::{
-    PacketNumberSpace, PacketSpace, Retransmits, SendableFrames, SentPacket, ThinRetransmits,
-};
+use spaces::{PacketSpace, Retransmits, SendableFrames, SentPacket, ThinRetransmits};
 
 mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
@@ -94,8 +93,7 @@ pub use streams::{
 };
 
 mod timer;
-use crate::congestion::Controller;
-use timer::{Timer, TimerTable};
+use timer::{ConnTimer, PathTimer, Timer, TimerTable};
 
 mod delivery_rate;
 pub use delivery_rate::RateSampler;
@@ -473,7 +471,7 @@ impl Connection {
         }
 
         self.timers.set(
-            Timer::PathValidation(path_id),
+            Timer::PerPath(path_id, PathTimer::PathValidation),
             now + 3 * self.pto(Epoch::Data, path_id),
         );
     }
@@ -631,7 +629,7 @@ impl Connection {
         self.abandoned_paths.push(path_id);
 
         self.timers.set(
-            Timer::PathNotAbandon(path_id),
+            Timer::PerPath(path_id, PathTimer::AbandonConfirm),
             now + 3 * self.pto_max_path(Epoch::Data),
         );
 
@@ -647,7 +645,7 @@ impl Connection {
     /// - a call was made to `handle_timeout`
     #[must_use]
     pub fn poll_timeout(&mut self) -> Option<Instant> {
-        self.timers.next_timeout()
+        self.timers.peek()
     }
 
     /// Returns application-facing events
@@ -1112,7 +1110,8 @@ impl Connection {
                     .pns_mut(epoch)
                     .pending_acks
                     .acks_sent();
-                self.timers.stop(Timer::MaxAckDelay(*path_id));
+                self.timers
+                    .stop(Timer::PerPath(*path_id, PathTimer::MaxAckDelay));
             }
 
             // Now we need to finish the packet.  Before we do so we need to know if we will
@@ -1381,7 +1380,8 @@ impl Connection {
                     .congestion
                     .delay(smoothed_rtt, bytes_to_send, current_mtu, now)
             {
-                self.timers.set(Timer::Pacing, delay);
+                self.timers
+                    .set(Timer::PerPath(path_id, PathTimer::Pacing), delay);
                 trace!(?epoch, %path_id, "blocked by pacing");
                 return PathBlocked::Pacing;
             }
@@ -1473,7 +1473,22 @@ impl Connection {
             // No keys available for this epoch
             return SendableFrames::empty();
         }
-        let mut can_send = self.can_send(path_id, epoch, path.pns(epoch), is_backup);
+        let mut can_send = {
+            let pns = path.pns(epoch);
+            let acks = self
+                .paths
+                .values()
+                .any(|p| p.pns(epoch).pending_acks.can_send());
+
+            let path_exclusive = pns.ping_pending.contains(&path_id) || pns.immediate_ack_pending;
+
+            SendableFrames {
+                acks,
+                other: !is_backup && !self.spaces[epoch].pending.is_empty(&self.streams)
+                    || path_exclusive,
+                path_exclusive,
+            }
+        };
         if epoch == Epoch::Data {
             can_send |= self.can_send_1rtt(path_id, frame_space_1rtt, is_backup);
         }
@@ -1583,14 +1598,8 @@ impl Connection {
                 ids.into_iter().rev().for_each(|frame| {
                     self.spaces[Epoch::Data].pending.new_cids.push(frame);
                 });
-                // Update Timer::PushNewCid
-                if self
-                    .timers
-                    .get(Timer::PushNewCid(path_id))
-                    .map_or(true, |x| x <= now)
-                {
-                    self.reset_cid_retirement(path_id);
-                }
+                // Always update Timer::PerPath::PushNewCid
+                self.reset_cid_retirement(path_id);
             }
         }
     }
@@ -1605,131 +1614,138 @@ impl Connection {
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
-        // Process expired timers
-        while let Some(expired_timer) = self
-            .timers
-            .into_iter()
-            .find_map(|(&timer, &time)| (time <= now).then_some(timer))
-        {
-            self.timers.stop(expired_timer);
-            trace!(timer = ?expired_timer, "timeout");
-            match expired_timer {
-                Timer::Close => {
-                    self.state = State::Drained;
-                    self.endpoint_events.push_back(EndpointEventInner::Drained);
-                }
-                Timer::Idle => {
-                    self.kill(ConnectionError::TimedOut);
-                }
-                Timer::KeepAlive => {
-                    let path_id = self.paths.keys().next().unwrap_or(PathId::INITIAL);
-                    trace!("sending keep-alive on path {}", path_id);
-                    self.ping_on_path(path_id);
-                }
-                Timer::LossDetection(path_id) => {
-                    self.on_loss_detection_timeout(now, path_id);
+        while let Some((timer, _time)) = self.timers.expire_before(now) {
+            trace!(?timer, at=?now, "timeout");
+            match timer {
+                Timer::Conn(timer) => match timer {
+                    ConnTimer::Close => {
+                        self.state = State::Drained;
+                        self.endpoint_events.push_back(EndpointEventInner::Drained);
+                    }
+                    ConnTimer::Idle => {
+                        self.kill(ConnectionError::TimedOut);
+                    }
+                    ConnTimer::KeepAlive => {
+                        let path_id = self.paths.keys().next().unwrap_or(PathId::INITIAL);
+                        trace!("sending keep-alive on path {}", path_id);
+                        self.ping_on_path(path_id);
+                    }
+                    ConnTimer::KeyDiscard => {
+                        self.zero_rtt_crypto = None;
+                        self.prev_crypto = None;
+                    }
+                },
+                Timer::PerPath(path_id, timer) => {
+                    let span = trace_span!("per-path timer fired", %path_id, ?timer);
+                    let _guard = span.enter();
+                    match timer {
+                        PathTimer::LossDetection => {
+                            self.on_loss_detection_timeout(now, path_id);
 
-                    if let Some(data) = self
-                        .paths
-                        .get_mut(path_id)
-                        .and_then(|path| path.data.active_mut())
-                    {
-                        self.config.qlog_sink.emit_recovery_metrics(
-                            data.pto_count,
-                            data,
-                            now,
-                            self.orig_rem_cid,
-                        );
-                    }
-                }
-                Timer::KeyDiscard => {
-                    self.zero_rtt_crypto = None;
-                    self.prev_crypto = None;
-                }
-                Timer::PathValidation(path_id) => {
-                    let Some(path) = self.paths.get_mut(path_id) else {
-                        continue;
-                    };
-                    debug!("path validation failed");
-                    if let Some((_, prev)) = path.prev.take() {
-                        path.data = PathDataState::Active(prev);
-                    } else {
-                        self.events.push_back(Event::Path(PathEvent::LocallyClosed {
-                            id: path_id,
-                            error: PathError::ValidationFailed,
-                        }));
-                    }
-                    if let PathDataState::Active(data) = &mut path.data {
-                        data.challenge = None;
-                        data.challenge_pending = false;
-                    }
-
-                    if path_id != PathId::INITIAL {
-                        let _ = self.close_path_inner(
-                            now,
-                            path_id,
-                            TransportErrorCode::PATH_UNSTABLE_OR_POOR,
-                        );
-                    }
-                }
-                Timer::Pacing => trace!("pacing timer expired"),
-                Timer::PushNewCid(path_id) => {
-                    // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
-                    if let Some(path) = self.paths.get_mut(path_id) {
-                        let num_new_cid = path.local_cid.on_cid_timeout().into();
-                        if !self.state.is_closed() {
-                            trace!(
-                                "push a new cid to peer for path ID {} RETIRE_PRIOR_TO field {}",
-                                path_id,
-                                path.local_cid.retire_prior_to()
-                            );
-                            self.endpoint_events
-                                .push_back(EndpointEventInner::NeedIdentifiers(
+                            if let Some(data) = self
+                                .paths
+                                .get_mut(path_id)
+                                .and_then(|path| path.data.active_mut())
+                            {
+                                self.config.qlog_sink.emit_recovery_metrics(
+                                    data.pto_count,
+                                    data,
                                     now,
-                                    path_id,
-                                    num_new_cid,
-                                ));
-                        }
-                    } else {
-                        warn!("no CidState for path ID {}", path_id);
-                    }
-                }
-                Timer::MaxAckDelay(path_id) => {
-                    trace!("max ack delay reached on path {path_id}");
-                    // This timer is only armed in the Data space
-                    if let Some(pns) = self.paths.get_mut(path_id).map(|p| p.pns_mut(Epoch::Data)) {
-                        pns.pending_acks.on_max_ack_delay_timeout();
-                    }
-                }
-                Timer::BlackHoleDetection(path_id) => {
-                    let max_datagram_size = self.datagrams().max_size(Some(path_id));
-                    if let Some(path) = self.paths.get_mut(path_id) {
-                        if let Some(active) = path.data.active_mut() {
-                            if active.mtud.confirm_black_hole(now) {
-                                active.congestion.on_mtu_update(active.mtud.current_mtu());
-                                if let Some(max_datagram_size) = max_datagram_size {
-                                    self.datagrams.drop_oversized(max_datagram_size);
-                                }
-                                path.stats.black_holes_detected += 1;
+                                    self.orig_rem_cid,
+                                );
                             }
                         }
+                        PathTimer::PathValidation => {
+                            let Some(path) = self.paths.get_mut(path_id) else {
+                                continue;
+                            };
+                            debug!("path validation failed");
+                            if let Some((_, prev)) = path.prev.take() {
+                                path.data = PathDataState::Active(prev);
+                            } else {
+                                self.events.push_back(Event::Path(PathEvent::LocallyClosed {
+                                    id: path_id,
+                                    error: PathError::ValidationFailed,
+                                }));
+                            }
+                            if let PathDataState::Active(data) = &mut path.data {
+                                data.challenge = None;
+                                data.challenge_pending = false;
+                            }
+
+                            if path_id != PathId::INITIAL {
+                                let _ = self.close_path_inner(
+                                    now,
+                                    path_id,
+                                    TransportErrorCode::PATH_UNSTABLE_OR_POOR,
+                                );
+                            }
+                        }
+                        PathTimer::Pacing => trace!("pacing timer expired"),
+                        PathTimer::PushNewCid => {
+                            // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
+                            if let Some(path) = self.paths.get_mut(path_id) {
+                                let num_new_cid = path.local_cid.on_cid_timeout().into();
+                                if !self.state.is_closed() {
+                                    trace!(
+                                        "push a new cid to peer for path ID {} RETIRE_PRIOR_TO field {}",
+                                        path_id,
+                                        path.local_cid.retire_prior_to()
+                                    );
+                                    self.endpoint_events.push_back(
+                                        EndpointEventInner::NeedIdentifiers(
+                                            now,
+                                            path_id,
+                                            num_new_cid,
+                                        ),
+                                    );
+                                }
+                            } else {
+                                warn!("no CidState for path ID {}", path_id);
+                            }
+                        }
+                        PathTimer::MaxAckDelay => {
+                            trace!("max ack delay reached on path {path_id}");
+                            // This timer is only armed in the Data space
+                            if let Some(pns) =
+                                self.paths.get_mut(path_id).map(|p| p.pns_mut(Epoch::Data))
+                            {
+                                pns.pending_acks.on_max_ack_delay_timeout();
+                            }
+                        }
+                        PathTimer::BlackHoleDetection => {
+                            let max_datagram_size = self.datagrams().max_size(Some(path_id));
+                            if let Some(path) = self.paths.get_mut(path_id) {
+                                if let Some(active) = path.data.active_mut() {
+                                    if active.mtud.confirm_black_hole(now) {
+                                        active.congestion.on_mtu_update(active.mtud.current_mtu());
+                                        if let Some(max_datagram_size) = max_datagram_size {
+                                            self.datagrams.drop_oversized(max_datagram_size);
+                                        }
+                                        path.stats.black_holes_detected += 1;
+                                    }
+                                }
+                            }
+                        }
+                        PathTimer::Abandon => {
+                            trace!("Path Id {path_id} abandoned");
+                            self.drop_path_state(path_id, now);
+                        }
+                        PathTimer::AbandonConfirm => {
+                            trace!(
+                                "Path ID {path_id} did not receive the required PATH_ABANDON frame to confirm the closure"
+                            );
+                            let reason = Close::Connection(frame::ConnectionClose {
+                                error_code: TransportErrorCode::PROTOCOL_VIOLATION,
+                                frame_type: Some(FrameType::PATH_ABANDON),
+                                reason: Bytes::from_static(
+                                    b"peer never confirmed path abandonment",
+                                ),
+                            });
+                            self.close_inner(now, reason.clone());
+                            self.error = Some(reason.into());
+                        }
                     }
-                }
-                Timer::PathAbandon(path_id) => {
-                    trace!("Path Id {path_id} abandoned");
-                    self.drop_path_state(path_id, now);
-                }
-                Timer::PathNotAbandon(path_id) => {
-                    trace!(
-                        "Path ID {path_id} did not receive the required PATH_ABANDON frame to confirm the closure"
-                    );
-                    let reason = Close::Connection(frame::ConnectionClose {
-                        error_code: TransportErrorCode::PROTOCOL_VIOLATION,
-                        frame_type: Some(FrameType::PATH_ABANDON),
-                        reason: Bytes::from_static(b"peer never confirmed path abandonment"),
-                    });
-                    self.close_inner(now, reason.clone());
-                    self.error = Some(reason.into());
                 }
             }
         }
@@ -2078,7 +2094,7 @@ impl Connection {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
         let new_largest = {
-            if pns.largest_acked_packet.map_or(true, |pn| ack.largest > pn) {
+            if pns.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
                 pns.largest_acked_packet = Some(ack.largest);
                 if let Some(info) = pns.sent_packets.get(&ack.largest) {
                     // This should always succeed, but a misbehaving peer might ACK a packet we
@@ -2352,10 +2368,24 @@ impl Connection {
         // "When this specification is used, endpoints SHOULD wait for at least
         // three times the largest Probe Timeout (PTO)"
         // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-2.5-3
-        self.timers
-            .set(Timer::KeyDiscard, start + self.pto_max_path(epoch) * 3);
+        self.timers.set(
+            Timer::Conn(ConnTimer::KeyDiscard),
+            start + self.pto_max_path(epoch) * 3,
+        );
     }
 
+    /// Handle a [`PathTimer::LossDetection`] timeout.
+    ///
+    /// This timer expires for two reasons:
+    /// - An ACK-eliciting packet we sent should be considered lost.
+    /// - The PTO may have expired and a tail-loss probe needs to be scheduled.
+    ///
+    /// The former needs us to schedule re-transmission of the lost data.
+    ///
+    /// The latter means we have not received an ACK for an ack-eliciting packet we sent
+    /// within the PTO time-window. We need to schedule a tail-loss probe, an ack-eliciting
+    /// packet, to try and elicit new acknowledgements. These new acknowledgements will
+    /// indicate whether the previously sent packets were lost or not.
     fn on_loss_detection_timeout(&mut self, now: Instant, path_id: PathId) {
         if let Some((_, epoch)) = self.loss_time_and_space(path_id) {
             // Time threshold loss Detection
@@ -2479,6 +2509,22 @@ impl Connection {
         }
     }
 
+    /// Detect any lost packets
+    ///
+    /// There are two cases in which we detect lost packets:
+    ///
+    /// - We received an ACK packet.
+    /// - The [`PathTimer::LossDetection`] timer expired. So there is an un-acknowledged packet
+    ///   that was followed by an acknowleged packet. The loss timer for this
+    ///   un-acknowledged packet expired and we need to detect that packet as lost.
+    ///
+    /// Packets are lost if they are both (See RFC9002 §6.1):
+    ///
+    /// - Unacknowledged, in flight and sent prior to an acknowledged packet.
+    /// - Old enough by either:
+    ///   - Having a packet number [`TransportConfig::packet_threshold`] lower then the last
+    ///     acknowledged packet.
+    ///   - Being sent [`TransportConfig::time_threshold`] * RTT in the past.
     fn detect_lost_packets(
         &mut self,
         now: Instant,
@@ -2568,6 +2614,12 @@ impl Connection {
         );
     }
 
+    /// Returns the earliest time packets should be declared lost for all live spaces on
+    /// a path.
+    ///
+    /// If a path has an acknowledged packet with any prior un-acknowledged packets, the
+    /// earliest un-acknowledged packet can be declared lost after a timeout has elapsed.
+    /// The time returned is when this packet should be declared lost.
     fn loss_time_and_space(&self, path_id: PathId) -> Option<(Instant, Epoch)> {
         let path = self.paths.get(path_id)?;
         path.iter_spaces()
@@ -2575,6 +2627,7 @@ impl Connection {
             .min_by_key(|&(time, _)| time)
     }
 
+    /// Returns the earliest next PTO should fire for all live spaces on a path.
     fn pto_time_and_space(&self, now: Instant, path_id: PathId) -> Option<(Instant, Epoch)> {
         let path = self.paths.get(path_id)?;
         let data = path.data.active()?;
@@ -2636,6 +2689,13 @@ impl Connection {
                 && self.spaces[Epoch::Handshake].crypto.is_none())
     }
 
+    /// Resets the the [`PathTimer::LossDetection`] timer to the next instant it may be needed
+    ///
+    /// The timer must fire if either:
+    /// - An ack-eliciting packet we sent needs to be declared lost.
+    /// - A tail-loss probe needs to be sent.
+    ///
+    /// See [`Connection::on_loss_detection_timeout`] for details.
     fn set_loss_detection_timer(&mut self, now: Instant, path_id: PathId) {
         if self.state.is_closed() {
             // No loss detection takes place on closed connections, and `close_common` already
@@ -2646,14 +2706,16 @@ impl Connection {
 
         if let Some((loss_time, _)) = self.loss_time_and_space(path_id) {
             // Time threshold loss detection.
-            self.timers.set(Timer::LossDetection(path_id), loss_time);
+            self.timers
+                .set(Timer::PerPath(path_id, PathTimer::LossDetection), loss_time);
             return;
         }
 
         let path_data = self.path_data(path_id);
         if path_data.anti_amplification_blocked(1) {
             // We wouldn't be able to send anything, so don't bother.
-            self.timers.stop(Timer::LossDetection(path_id));
+            self.timers
+                .stop(Timer::PerPath(path_id, PathTimer::LossDetection));
             return;
         }
 
@@ -2661,16 +2723,19 @@ impl Connection {
         {
             // There is nothing to detect lost, so no timer is set. However, the client needs to arm
             // the timer if the server might be blocked by the anti-amplification limit.
-            self.timers.stop(Timer::LossDetection(path_id));
+            self.timers
+                .stop(Timer::PerPath(path_id, PathTimer::LossDetection));
             return;
         }
 
         // Determine which PN space to arm PTO for.
         // Calculate PTO duration
         if let Some((timeout, _)) = self.pto_time_and_space(now, path_id) {
-            self.timers.set(Timer::LossDetection(path_id), timeout);
+            self.timers
+                .set(Timer::PerPath(path_id, PathTimer::LossDetection), timeout);
         } else {
-            self.timers.stop(Timer::LossDetection(path_id));
+            self.timers
+                .stop(Timer::PerPath(path_id, PathTimer::LossDetection));
         }
     }
 
@@ -2746,7 +2811,7 @@ impl Connection {
             }));
         }
 
-        self.timers.clear_path(path_id);
+        self.timers.stop_per_path(path_id);
 
         self.endpoint_events
             .push_back(EndpointEventInner::ClosePath(path_id));
@@ -2825,11 +2890,11 @@ impl Connection {
             Some(dur) => dur,
         };
         if self.state.is_closed() {
-            self.timers.stop(Timer::Idle);
+            self.timers.stop(Timer::Conn(ConnTimer::Idle));
             return;
         }
         let dt = cmp::max(timeout, 3 * self.pto_max_path(epoch));
-        self.timers.set(Timer::Idle, now + dt);
+        self.timers.set(Timer::Conn(ConnTimer::Idle), now + dt);
     }
 
     fn reset_keep_alive(&mut self, now: Instant) {
@@ -2837,7 +2902,8 @@ impl Connection {
             Some(x) if self.state.is_established() => x,
             _ => return,
         };
-        self.timers.set(Timer::KeepAlive, now + interval);
+        self.timers
+            .set(Timer::Conn(ConnTimer::KeepAlive), now + interval);
     }
 
     /// Reset the CID retirement timer for a specific path
@@ -2856,7 +2922,8 @@ impl Connection {
             .local_cid
             .next_timeout()
         {
-            self.timers.set(Timer::PushNewCid(path_id), t);
+            self.timers
+                .set(Timer::PerPath(path_id, PathTimer::PushNewCid), t);
         }
     }
 
@@ -3348,7 +3415,7 @@ impl Connection {
             self.endpoint_events.push_back(EndpointEventInner::Drained);
             // Close timer may have been started previously, e.g. if we sent a close and got a
             // stateless reset in response
-            self.timers.stop(Timer::Close);
+            self.timers.stop(Timer::Conn(ConnTimer::Close));
         }
 
         // Transmit CONNECTION_CLOSE if necessary
@@ -3920,7 +3987,8 @@ impl Connection {
                         };
                         if data.challenge == Some(token) && remote == data.addresses.remote {
                             trace!("new path validated");
-                            self.timers.stop(Timer::PathValidation(path_id));
+                            self.timers
+                                .stop(Timer::PerPath(path_id, PathTimer::PathValidation));
                             data.challenge = None;
                             data.validated = true;
                             if let Some((_, ref mut prev_path)) = path.prev {
@@ -4172,7 +4240,8 @@ impl Connection {
                             .pending_acks
                             .max_ack_delay_timeout(self.ack_frequency.max_ack_delay)
                         {
-                            self.timers.set(Timer::MaxAckDelay(path_id), timeout);
+                            self.timers
+                                .set(Timer::PerPath(path_id, PathTimer::MaxAckDelay), timeout);
                         }
                     }
                 }
@@ -4225,10 +4294,11 @@ impl Connection {
                         }
                     }
                     self.timers.set(
-                        Timer::PathAbandon(id),
+                        Timer::PerPath(id, PathTimer::Abandon),
                         now + 3 * self.pto(Epoch::Data, path_id),
                     );
-                    self.timers.stop(Timer::PathNotAbandon(id));
+                    self.timers
+                        .stop(Timer::PerPath(id, PathTimer::AbandonConfirm));
                 }
                 Frame::PathStatus(status) => {
                     let status_type = status.to_type();
@@ -4345,7 +4415,7 @@ impl Connection {
                 pns.pending_acks.set_immediate_ack_required();
             } else {
                 self.timers.set(
-                    Timer::MaxAckDelay(path_id),
+                    Timer::PerPath(path_id, PathTimer::MaxAckDelay),
                     now + self.ack_frequency.max_ack_delay,
                 );
             }
@@ -4458,7 +4528,7 @@ impl Connection {
         }
 
         self.timers.set(
-            Timer::PathValidation(path_id),
+            Timer::PerPath(path_id, PathTimer::PathValidation),
             now + 3 * cmp::max(self.pto(Epoch::Data, path_id), prev_pto),
         );
     }
@@ -4626,8 +4696,8 @@ impl Connection {
                 .insert(path_id, error_code);
             self.stats.frame_tx.path_abandon += 1;
 
-            self.timers.reset(
-                Timer::PathNotAbandon(path_id),
+            self.timers.set(
+                Timer::PerPath(path_id, PathTimer::AbandonConfirm),
                 now + 3 * self.pto_max_path(Epoch::Data),
             );
             self.spaces[epoch].pending.path_abandons.remove(&path_id);
@@ -5131,7 +5201,7 @@ impl Connection {
 
     fn set_close_timer(&mut self, now: Instant) {
         self.timers.set(
-            Timer::Close,
+            Timer::Conn(ConnTimer::Close),
             now + 3 * self.pto_max_path(self.highest_epoch),
         );
     }
@@ -5368,33 +5438,6 @@ impl Connection {
         }
     }
 
-    /// Whether there is anything to send in the path's space
-    ///
-    /// For the data space [`Connection::can_send_1rtt`] also needs to be consulted.
-    ///
-    /// [`Connection::can_send_1rtt`]: Connection::can_send_1rtt
-    fn can_send(
-        &self,
-        path_id: PathId,
-        epoch: Epoch,
-        pns: &PacketNumberSpace,
-        is_backup: bool,
-    ) -> SendableFrames {
-        let acks = self
-            .paths
-            .values()
-            .any(|p| p.pns(epoch).pending_acks.can_send());
-
-        let path_exclusive = pns.ping_pending.contains(&path_id) || pns.immediate_ack_pending;
-
-        SendableFrames {
-            acks,
-            other: !is_backup && !self.spaces[epoch].pending.is_empty(&self.streams)
-                || path_exclusive,
-            path_exclusive,
-        }
-    }
-
     /// Send an IMMEDIATE_ACK frame to the remote endpoint
     ///
     /// According to the spec, this will result in an error if the remote endpoint does not support
@@ -5469,17 +5512,20 @@ impl Connection {
     /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        self.timers
+        let current_timers = self.timers.values();
+        current_timers
             .into_iter()
-            .filter(|(&t, _)| {
+            .filter(|(timer, _)| {
                 !matches!(
-                    t,
-                    Timer::KeepAlive | Timer::PushNewCid(_) | Timer::KeyDiscard
+                    timer,
+                    Timer::Conn(ConnTimer::KeepAlive)
+                        // | Timer::PerPath(_, PathTimer::PathKeepAlive)
+                        | Timer::PerPath(_, PathTimer::PushNewCid)
+                        | Timer::Conn(ConnTimer::KeyDiscard)
                 )
             })
-            .map(|(&t, &time)| (t, time))
-            .min_by_key(|&(_, time)| time)
-            .map_or(true, |(timer, _)| timer == Timer::Idle)
+            .min_by_key(|(_, time)| *time)
+            .is_none_or(|(timer, _)| timer == Timer::Conn(ConnTimer::Idle))
     }
 
     /// Whether explicit congestion notification is in use on outgoing packets.
@@ -5665,10 +5711,10 @@ impl Connection {
             .get(path_id)
             .and_then(|p| p.data.active())
             .and_then(|p| p.mtud.black_hole_detection_timeout());
-        match timeout {
-            Some(t) => self.timers.set(Timer::BlackHoleDetection(path_id), t),
-            None => self.timers.stop(Timer::BlackHoleDetection(path_id)),
-        }
+        self.timers.set_or_stop(
+            Timer::PerPath(path_id, PathTimer::BlackHoleDetection),
+            timeout,
+        );
     }
 }
 

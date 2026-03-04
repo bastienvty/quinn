@@ -26,7 +26,7 @@ use crate::connection::ack_recv_timestamp::AckTimestampBuilder;
 use crate::connection::cid_state::CidState;
 
 /// A unique identifier for a network path.
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PathId(pub u32);
 
 impl PathId {
@@ -62,6 +62,18 @@ impl std::fmt::Display for PathId {
         write!(f, "{}", self.0)
     }
 }
+
+/// Manual `Hash` impl that writes exactly one integer value, satisfying the
+/// [`IdentityHashable`](identity_hash::IdentityHashable) contract. This allows `PathId` to be
+/// used as a key in [`IntMap`](identity_hash::IntMap), where the raw `u32` is used directly as
+/// the hash (no hashing computation).
+impl std::hash::Hash for PathId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(self.0);
+    }
+}
+
+impl identity_hash::IdentityHashable for PathId {}
 
 impl coding::Codec for PathId {
     fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {

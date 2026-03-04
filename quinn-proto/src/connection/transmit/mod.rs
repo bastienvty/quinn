@@ -23,7 +23,8 @@ use crate::coding::BufMutExt;
 use crate::connection::paths::{PathError, PathEvent, PathId, PathStatusType};
 use crate::connection::{
     Connection, Event, MIN_PACKET_SPACE, PacketBuilder, PadDatagram, PathBlocked, SendableFrames,
-    SentFrames, State, state, timer::Timer,
+    SentFrames, State, state,
+    timer::{PathTimer, Timer},
 };
 use crate::frame::{ConnectionClose, FrameStruct, FrameType};
 use crate::packet::Epoch;
@@ -1193,7 +1194,9 @@ impl<'a> Transmitter<'a> {
                 .pns_mut(epoch)
                 .pending_acks
                 .acks_sent();
-            self.conn.timers.stop(Timer::MaxAckDelay(*path_id));
+            self.conn
+                .timers
+                .stop(Timer::PerPath(*path_id, PathTimer::MaxAckDelay));
         }
 
         sent_frames
