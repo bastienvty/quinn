@@ -2129,13 +2129,21 @@ impl Connection {
         #[cfg(feature = "recv-ts")]
         let mut next_ts = timestamps.next();
 
-        // TODO(@bastienvty): ensure that the vec allocation is small and not too costly
-        let infos: Vec<(u64, SentPacket)> = newly_acked
-            .elts()
-            .filter_map(|packet| pns.take(packet).map(|info| (packet, info)))
-            .collect();
+        // Take sent_packets temporarily to break the borrow conflict without heap-allocating a Vec
+        let mut sent_packets = mem::take(&mut pns.sent_packets);
 
-        for (packet, info) in infos {
+        for packet in newly_acked.elts() {
+            let Some(info) = sent_packets.remove(&packet) else {
+                continue;
+            };
+            // Inline the side-effect from PacketNumberSpace::take()
+            {
+                let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
+                if !info.ack_eliciting && packet > pns.largest_ack_eliciting_sent {
+                    pns.unacked_non_ack_eliciting_tail =
+                        pns.unacked_non_ack_eliciting_tail.checked_sub(1).unwrap();
+                }
+            }
             for (acked_path_id, acked_pn) in info.largest_acked.iter() {
                 // Assume ACKs for all packets below the largest acknowledged in `packet` have
                 // been received. This can cause the peer to spuriously retransmit if some of
@@ -2196,7 +2204,11 @@ impl Connection {
             );
         }
 
-        let pns = self.paths.get(path_id).unwrap().pns(epoch);
+        // Restore sent_packets
+        let path = self.paths.get_mut(path_id).unwrap();
+        let pns = path.pns_mut(epoch);
+        pns.sent_packets = sent_packets;
+
         let largest_acked = pns.largest_acked_packet;
         let largest_acked_packet_sent = pns.largest_acked_packet_sent;
         let next_pn = pns.next_packet_number;
@@ -4763,23 +4775,37 @@ impl Connection {
 
         // ACK
         if !path_exclusive_only {
-            for path_id in self
-                .paths
-                .iter()
-                .filter_map(|(path_id, path)| {
-                    path.pns(epoch).pending_acks.can_send().then_some(path_id)
-                })
-                .collect::<Vec<_>>()
-            {
-                self.populate_acks(
-                    now,
-                    path_id,
-                    &mut sent,
-                    epoch,
-                    #[cfg(feature = "recv-ts")]
-                    short_header,
-                    buf,
-                );
+            if multipath {
+                for path_id in self
+                    .paths
+                    .iter()
+                    .filter_map(|(path_id, path)| {
+                        path.pns(epoch).pending_acks.can_send().then_some(path_id)
+                    })
+                    .collect::<TinyVec<[PathId; 4]>>()
+                {
+                    self.populate_acks(
+                        now,
+                        path_id,
+                        &mut sent,
+                        epoch,
+                        #[cfg(feature = "recv-ts")]
+                        short_header,
+                        buf,
+                    );
+                }
+            } else {
+                if pns.pending_acks.can_send() {
+                    self.populate_acks(
+                        now,
+                        path_id,
+                        &mut sent,
+                        epoch,
+                        #[cfg(feature = "recv-ts")]
+                        short_header,
+                        buf,
+                    );
+                }
             }
         }
         let rtt = self
