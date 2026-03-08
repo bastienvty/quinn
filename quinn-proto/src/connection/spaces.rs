@@ -9,6 +9,7 @@ use std::{
     mem,
     ops::{Bound, Index, IndexMut},
 };
+use tinyvec::TinyVec;
 use tracing::trace;
 
 use super::assembler::Assembler;
@@ -349,7 +350,7 @@ pub(super) struct SentPacket {
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
     /// The largest packet number acknowledged by this packet
-    pub(super) largest_acked: FxHashMap<PathId, u64>,
+    pub(super) largest_acked: TinyVec<[(PathId, u64); 2]>,
     /// Data which needs to be retransmitted in case the packet is lost.
     /// The data is boxed to minimize `SentPacket` size for the typical case of
     /// packets only containing ACKs and STREAM frames.

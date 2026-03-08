@@ -7,7 +7,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use frame::StreamMetaVec;
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use rustc_hash::FxHashMap;
+use tinyvec::TinyVec;
 
 use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
@@ -5156,7 +5156,7 @@ impl Connection {
         };
 
         if let Some(max) = ranges.max() {
-            sent.largest_acked.insert(path_id, max);
+            sent.largest_acked.push((path_id, max));
         }
         let delay_micros = pns.pending_acks.ack_delay(now).as_micros() as u64;
 
@@ -6004,7 +6004,7 @@ const KEY_UPDATE_MARGIN: u64 = 10_000;
 #[derive(Default)]
 pub(super) struct SentFrames {
     retransmits: ThinRetransmits,
-    largest_acked: FxHashMap<PathId, u64>,
+    largest_acked: TinyVec<[(PathId, u64); 2]>,
     stream_frames: StreamMetaVec,
     /// Whether the packet contains non-retransmittable frames (like datagrams)
     non_retransmits: bool,
