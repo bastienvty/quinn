@@ -154,10 +154,6 @@ pub struct Connection {
     /// The CID the peer initially chose, for use during the handshake
     rem_handshake_cid: ConnectionId,
     paths: PathMap<PathState>,
-    /// Incremented every time we see a new path
-    ///
-    /// Stored separately from `path.generation` to account for aborted migrations
-    path_migration_counter: FxHashMap<PathId, u64>,
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     state: State,
@@ -178,12 +174,6 @@ pub struct Connection {
     /// The value that the server included in the Source Connection ID field of a Retry packet, if
     /// one was received
     retry_src_cid: Option<ConnectionId>,
-    /// Reset tokens per-path for stateless reset detection
-    ///
-    /// Only one token is stored per path ID as only one active CID is supported per path.
-    /// As soon as a new CID becomes active through rotation or retirement, the previously used
-    /// CID is automatically retired.
-    stateless_reset_tokens: FxHashMap<PathId, ResetToken>,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
     /// Whether the spin bit is in use for this connection
@@ -317,8 +307,7 @@ impl Connection {
             handshake_cid: loc_cid,
             rem_handshake_cid: rem_cid,
 
-            paths: PathMap::from_iter([(initial_path_id, initial_path)]),
-            path_migration_counter: FxHashMap::from_iter([(initial_path_id, 0)]),
+            paths: PathMap::Single(initial_path),
             allow_mtud,
             state,
             side: connection_side,
@@ -336,7 +325,6 @@ impl Connection {
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
             retry_src_cid: None,
-            stateless_reset_tokens: FxHashMap::default(),
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
@@ -438,42 +426,40 @@ impl Connection {
         now: Instant,
         pn: Option<u64>,
     ) {
-        match self.paths.get(path_id) {
-            Some(path) if path.data.active().is_some() => {
-                // Path is already active, nothing to do
-                return;
+        if let Some(path) = self
+            .paths
+            .get_mut(path_id)
+            .and_then(|p| matches!(&p.data, PathDataState::Pending).then_some(p))
+        {
+            // Path already exists but is pending, update addresses and other info
+            let peer_max_udp_payload_size =
+                u16::try_from(self.peer_params.max_udp_payload_size.into_inner())
+                    .unwrap_or(u16::MAX);
+            let mut data = PathData::new(
+                FourTuple { remote, local },
+                self.allow_mtud,
+                Some(peer_max_udp_payload_size),
+                path.migration_counter,
+                now,
+                &self.config,
+                path_id,
+            );
+            data.challenge = Some(self.rng.random());
+            data.challenge_pending = true;
+
+            // safe: we know the path exists but is pending
+            let path = self.paths.get_mut(path_id).unwrap();
+            path.data = PathDataState::Active(data);
+
+            if let Some(pn) = pn {
+                path.pns_mut(Epoch::Data).dedup.insert(pn);
             }
-            Some(_) => {}
-            None => return,
+
+            self.timers.set(
+                Timer::PerPath(path_id, PathTimer::PathValidation),
+                now + 3 * self.pto(Epoch::Data, path_id),
+            );
         }
-
-        let peer_max_udp_payload_size =
-            u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
-        let generation = *self.path_migration_counter.entry(path_id).or_default();
-        let mut data = PathData::new(
-            FourTuple { remote, local },
-            self.allow_mtud,
-            Some(peer_max_udp_payload_size),
-            generation,
-            now,
-            &self.config,
-            path_id,
-        );
-        data.challenge = Some(self.rng.random());
-        data.challenge_pending = true;
-
-        // safe: we know the path exists but is pending
-        let path = self.paths.get_mut(path_id).unwrap();
-        path.data = PathDataState::Active(data);
-
-        if let Some(pn) = pn {
-            path.pns_mut(Epoch::Data).dedup.insert(pn);
-        }
-
-        self.timers.set(
-            Timer::PerPath(path_id, PathTimer::PathValidation),
-            now + 3 * self.pto(Epoch::Data, path_id),
-        );
     }
 
     /// Returns the current [`PathStatusType`] of a path
@@ -3221,7 +3207,7 @@ impl Connection {
             partial_decode,
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
-            self.stateless_reset_tokens.get(&path_id).copied(),
+            self.paths.get(path_id).and_then(|p| p.token()),
         ) {
             self.handle_packet(
                 now,
@@ -4474,13 +4460,8 @@ impl Connection {
             .paths
             .get_mut(path_id)
             .expect("migration on unknown path");
+        let generation = path.new_migration();
         let data = path.data.active_mut().expect("migration on pending path");
-        let generation = self
-            .path_migration_counter
-            .get(&path_id)
-            .expect("migration counter for path must exist")
-            .wrapping_add(1);
-        self.path_migration_counter.insert(path_id, generation);
         let local = data.addresses.local;
         let mut new_path = if remote.is_ipv4() && remote.ip() == data.addresses.remote.ip() {
             PathData::from_previous(remote, data, generation, now)
@@ -4579,7 +4560,9 @@ impl Connection {
         self.endpoint_events
             .push_back(EndpointEventInner::ResetToken(path_id, remote, reset_token));
 
-        self.stateless_reset_tokens.insert(path_id, reset_token);
+        if let Some(path) = self.paths.get_mut(path_id) {
+            path.new_token(reset_token);
+        }
     }
 
     /// Issue an initial set of connection IDs to the peer upon connection
@@ -5279,11 +5262,11 @@ impl Connection {
             self.rem_max_path_id = peer_max_path_id;
             trace!(local_max_path_id = %self.local_max_path_id, rem_max_path_id = %self.rem_max_path_id, "negotiated multipath parameters");
 
-            self.paths.reserve(self.local_max_path_id);
+            self.paths.promote(self.local_max_path_id);
         }
 
         if let Some(token) = params.stateless_reset_token {
-            self.stateless_reset_tokens.insert(path_id, token);
+            self.paths.get_mut(path_id).unwrap().new_token(token);
         }
 
         self.peer_params = params;
@@ -5469,7 +5452,7 @@ impl Connection {
             first_decode.clone(),
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
-            self.stateless_reset_tokens.get(path_id).copied(),
+            self.paths.get(*path_id).and_then(|p| p.token()),
         )?;
 
         let mut packet = decrypted_header.packet?;

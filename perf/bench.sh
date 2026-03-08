@@ -146,12 +146,13 @@ if tool_enabled callgrind; then
 fi
 
 # Check sysctl settings
+sysctl_errors=()
 check_sysctl() {
     local key="$1" expected="$2"
     local actual
     actual="$(sysctl -n "$key" 2>/dev/null || true)"
     if [[ "$actual" != "$expected" ]]; then
-        die "sysctl $key = $actual (expected $expected). Fix with: sudo sysctl -w $key=$expected"
+        sysctl_errors+=("  $key = $actual (expected $expected) → sudo sysctl -w $key=$expected")
     fi
 }
 check_sysctl net.core.rmem_max 8388608
@@ -159,6 +160,11 @@ check_sysctl net.core.wmem_max 8388608
 if tool_enabled stat || tool_enabled record; then
     check_sysctl kernel.perf_event_paranoid -1
     check_sysctl kernel.kptr_restrict 0
+fi
+if (( ${#sysctl_errors[@]} )); then
+    printf '%b\n' "${RED}✗ sysctl: ${#sysctl_errors[@]} setting(s) misconfigured:${RESET}"
+    printf '%s\n' "${sysctl_errors[@]}"
+    exit 1
 fi
 ok "sysctl"
 
@@ -575,6 +581,24 @@ run_profile() {
         ok "Ir: ${cg_ir:-N/A}"
 
         log "  callgrind_annotate..."
+        # Use a per-branch source snapshot so annotations map to the correct source.
+        # The callgrind output contains absolute paths rooted at REPO_ROOT; we export
+        # the branch's source tree into a temp dir and rewrite those paths in a copy
+        # of the callgrind output so callgrind_annotate picks up the right files.
+        # local cg_out="${prefix}_callgrind.out"
+        # local src_snapshot=""
+        # if git rev-parse --verify "$branch" &>/dev/null; then
+        #     src_snapshot="$(mktemp -d)"
+        #     git -C "$REPO_ROOT" archive "$branch" | tar -x -C "$src_snapshot"
+        #     local cg_out_patched
+        #     cg_out_patched="$(mktemp)"
+        #     sed "s|${REPO_ROOT}|${src_snapshot}|g" "$cg_out" > "$cg_out_patched"
+        #     callgrind_annotate "$cg_out_patched" > "${prefix}_callgrind_annotate.txt" 2>/dev/null || true
+        #     rm -f "$cg_out_patched"
+        #     rm -rf "$src_snapshot"
+        # else
+        #     callgrind_annotate "$cg_out" > "${prefix}_callgrind_annotate.txt" 2>/dev/null || true
+        # fi
         callgrind_annotate "${prefix}_callgrind.out" > "${prefix}_callgrind_annotate.txt" 2>/dev/null || true
         if [[ -s "${prefix}_callgrind_annotate.txt" ]]; then
             ok "Annotate: ${prefix}_callgrind_annotate.txt"

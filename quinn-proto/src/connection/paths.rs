@@ -1,8 +1,13 @@
 use rand::Rng;
-use std::fmt;
-use std::ops::{Deref, DerefMut};
-use std::{cmp, mem, net::SocketAddr};
+use std::{
+    cmp, fmt,
+    iter::once,
+    mem,
+    net::SocketAddr,
+    ops::{Deref, DerefMut},
+};
 
+use either::Either;
 use thiserror::Error;
 use tracing::trace;
 
@@ -15,7 +20,7 @@ use super::{
 use crate::{
     ConnectionError, ConnectionId, Duration, FourTuple, Instant, PathStats, RateSampler,
     TIMER_GRANULARITY, TransportConfig, TransportErrorCode, VarInt, cid_queue::CidQueue, coding,
-    congestion, frame::PathStatus, packet::Epoch,
+    congestion, frame::PathStatus, packet::Epoch, token::ResetToken,
 };
 
 #[cfg(feature = "qlog")]
@@ -107,6 +112,16 @@ pub(super) struct PathState {
     space: PathSpace,
     pub(super) data: PathDataState,
     pub(super) prev: Option<(ConnectionId, PathData)>,
+    /// Incremented every time we see a new path
+    ///
+    /// Stored separately from `path.generation` to account for aborted migrations
+    pub(super) migration_counter: u64,
+    /// Reset tokens per-path for stateless reset detection
+    ///
+    /// Only one token is stored per path ID as only one active CID is supported per path.
+    /// As soon as a new CID becomes active through rotation or retirement, the previously used
+    /// CID is automatically retired.
+    stateless_reset_token: Option<ResetToken>,
     pub(super) stats: PathStats,
 }
 
@@ -126,6 +141,8 @@ impl PathState {
                 None => PathDataState::Pending,
             },
             prev: None,
+            migration_counter: 0,
+            stateless_reset_token: None,
             stats: PathStats::default(),
         }
     }
@@ -172,6 +189,19 @@ impl PathState {
 
     pub(super) fn is_active(&self) -> bool {
         matches!(self.data, PathDataState::Active(_))
+    }
+
+    pub(super) fn new_migration(&mut self) -> u64 {
+        self.migration_counter = self.migration_counter.wrapping_add(1);
+        self.migration_counter
+    }
+
+    pub(super) fn token(&self) -> Option<ResetToken> {
+        self.stateless_reset_token
+    }
+
+    pub(super) fn new_token(&mut self, token: ResetToken) {
+        self.stateless_reset_token = Some(token);
     }
 }
 
@@ -529,38 +559,57 @@ impl PathData {
     }
 }
 
-pub(super) struct PathMap<T> {
-    inner: Vec<Option<T>>,
-    len: usize,
+pub(super) enum PathMap<T> {
+    Single(T),
+    Multi { inner: Vec<Option<T>>, len: usize },
 }
 
 impl<T> PathMap<T> {
     pub(super) fn new(max_path_id: PathId) -> Self {
-        Self {
+        Self::Multi {
             inner: Vec::with_capacity(max_path_id.0 as usize + 1),
             len: 0,
         }
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
+    // pub(super) fn len(&self) -> usize {
+    //     self.len
+    // }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
+    // pub(super) fn is_empty(&self) -> bool {
+    //     self.len == 0
+    // }
 
     pub(super) fn get(&self, id: PathId) -> Option<&T> {
-        self.inner.get(id.0 as usize)?.as_ref()
+        match self {
+            Self::Single(value) => {
+                if id == PathId::INITIAL {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Self::Multi { inner, .. } => inner.get(id.0 as usize)?.as_ref(),
+        }
     }
 
     pub(super) fn get_mut(&mut self, id: PathId) -> Option<&mut T> {
-        self.inner.get_mut(id.0 as usize)?.as_mut()
+        match self {
+            Self::Single(value) => {
+                if id == PathId::INITIAL {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Self::Multi { inner, .. } => inner.get_mut(id.0 as usize)?.as_mut(),
+        }
     }
 
     pub(super) fn reserve(&mut self, max_path_id: PathId) {
-        self.inner
-            .reserve_exact(max_path_id.0 as usize + 1 - self.inner.len());
+        if let Self::Multi { inner, .. } = self {
+            inner.reserve_exact(max_path_id.0 as usize + 1 - inner.len());
+        }
     }
 
     // pub(super) fn add(&mut self, value: T) -> PathId {
@@ -571,24 +620,30 @@ impl<T> PathMap<T> {
     // }
 
     pub(super) fn insert(&mut self, id: PathId, value: T) {
-        let idx = id.0 as usize;
-        if idx > self.inner.len() {
-            self.inner.resize_with(idx + 1, || None);
+        if let Self::Multi { inner, len } = self {
+            let idx = id.0 as usize;
+            if idx > inner.len() {
+                inner.resize_with(idx + 1, || None);
+            }
+            inner.insert(idx, Some(value));
+            *len += 1;
         }
-        self.inner.insert(idx, Some(value));
-        self.len += 1;
     }
 
     pub(super) fn remove(&mut self, id: PathId) -> Option<T> {
-        let idx = id.0 as usize;
-        if idx >= self.inner.len() {
-            return None;
+        if let Self::Multi { inner, len } = self {
+            let idx = id.0 as usize;
+            if idx >= inner.len() {
+                return None;
+            }
+            let removed = inner[idx].take();
+            if removed.is_some() {
+                *len -= 1;
+            }
+            removed
+        } else {
+            None
         }
-        let removed = self.inner[idx].take();
-        if removed.is_some() {
-            self.len -= 1;
-        }
-        removed
     }
 
     pub(super) fn contains_key(&self, id: PathId) -> bool {
@@ -596,43 +651,82 @@ impl<T> PathMap<T> {
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = PathId> + '_ {
-        self.inner
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, value)| value.as_ref().map(|_| PathId(idx as u32)))
+        match self {
+            Self::Single(_) => Either::Left(once(PathId::INITIAL)),
+            Self::Multi { inner, .. } => Either::Right(
+                inner
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, value)| value.as_ref().map(|_| PathId(idx as u32))),
+            ),
+        }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (PathId, &T)> {
-        self.inner
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, value)| value.as_ref().map(|v| (PathId(idx as u32), v)))
+        match self {
+            Self::Single(t) => Either::Left(once((PathId::INITIAL, t))),
+            Self::Multi { inner, .. } => Either::Right(
+                inner
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, value)| value.as_ref().map(|v| (PathId(idx as u32), v))),
+            ),
+        }
     }
 
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (PathId, &mut T)> {
-        self.inner
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(idx, value)| value.as_mut().map(|v| (PathId(idx as u32), v)))
+        match self {
+            Self::Single(t) => Either::Left(once((PathId::INITIAL, t))),
+            Self::Multi { inner, .. } => Either::Right(
+                inner
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(idx, value)| value.as_mut().map(|v| (PathId(idx as u32), v))),
+            ),
+        }
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &T> {
-        self.inner.iter().filter_map(|value| value.as_ref())
+        match self {
+            Self::Single(t) => Either::Left(once(t)),
+            Self::Multi { inner, .. } => Either::Right(inner.iter().filter_map(|v| v.as_ref())),
+        }
     }
 
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.inner.iter_mut().filter_map(|value| value.as_mut())
+        match self {
+            Self::Single(t) => Either::Left(once(t)),
+            Self::Multi { inner, .. } => Either::Right(inner.iter_mut().filter_map(|v| v.as_mut())),
+        }
     }
 
     pub(super) fn first(&self) -> Option<(PathId, &T)> {
         self.iter().next()
     }
 
-    pub(super) fn first_value<F, R>(&self, f: F) -> Option<R>
-    where
-        F: FnOnce(&T) -> Option<R>,
-    {
-        self.values().next().and_then(f)
+    // pub(super) fn first_value<F, R>(&self, f: F) -> Option<R>
+    // where
+    //     F: FnOnce(&T) -> Option<R>,
+    // {
+    //     self.values().next().and_then(f)
+    // }
+
+    pub(super) fn promote(&mut self, max_path_id: PathId) {
+        if let Self::Single(_) = self {
+            let Self::Single(value) = mem::replace(
+                self,
+                Self::Multi {
+                    inner: Vec::with_capacity(max_path_id.0 as usize + 1),
+                    len: 0,
+                },
+            ) else {
+                return;
+            };
+            if let Self::Multi { inner, len } = self {
+                inner.push(Some(value));
+                *len = 1;
+            }
+        }
     }
 }
 
