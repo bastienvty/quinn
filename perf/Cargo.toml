@@ -17,6 +17,9 @@ default = ["json-output", "qlog"]
 json-output = ["serde", "serde_json"]
 # Enable qlog support
 qlog = ["quinn/qlog"]
+# Enable hotpath profiling
+hotpath = ["quinn-proto/hotpath", "hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "quinn-proto/hotpath-alloc", "hotpath/hotpath-alloc"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -34,3 +37,4 @@ socket2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "signal", "net"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+hotpath = { workspace = true }

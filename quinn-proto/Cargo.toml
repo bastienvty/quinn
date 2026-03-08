@@ -38,6 +38,9 @@ qlog = ["dep:qlog"]
 
 # Enable support for receive timestamps
 recv-ts = []
+# Enable hotpath profiling
+hotpath = ["hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 
 [dependencies]
 arbitrary = { workspace = true, optional = true }
@@ -57,6 +60,8 @@ tinyvec = { workspace = true, features = ["alloc"] }
 tracing = { workspace = true }
 identity-hash = "0.1.0"
 either = "1.15.0"
+hotpath = { workspace = true }
+
 
 # Feature flags & dependencies for wasm
 # wasm-bindgen is assumed for a wasm*-*-unknown target

@@ -70,6 +70,7 @@ impl<'a> Transmitter<'a> {
         }
     }
 
+    #[hotpath::measure]
     fn priority_path(&self) -> Option<PathId> {
         if !self.conn.multipath_enabled() {
             return Some(PathId::INITIAL);
@@ -104,6 +105,7 @@ impl<'a> Transmitter<'a> {
     }
 
     /// Schedule a path for packet transmission using the configured packet scheduler
+    #[hotpath::measure]
     fn schedule_path(&mut self, max_size: u64) -> Option<PathId> {
         // First handle priority paths (those with pending challenges or ACKs)
         if let Some(priority_path) = self.priority_path() {
@@ -162,6 +164,7 @@ impl<'a> Transmitter<'a> {
         scheduler.schedule(&paths_to_schedule, &self.conn.streams)
     }
 
+    #[hotpath::measure]
     fn handshake(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         // Only the initial path is used during handshake phase
         let path_id = PathId::INITIAL;
@@ -347,6 +350,7 @@ impl<'a> Transmitter<'a> {
         })
     }
 
+    #[hotpath::measure]
     fn established_with_gso(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         debug_assert!(
             self.conn.state.is_established(),
@@ -627,6 +631,7 @@ impl<'a> Transmitter<'a> {
         })
     }
 
+    #[hotpath::measure]
     fn _established(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         debug_assert!(
             self.conn.state.is_established(),
@@ -901,6 +906,7 @@ impl<'a> Transmitter<'a> {
         })
     }
 
+    #[hotpath::measure]
     fn closing(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         match self.conn.state {
             State::Drained => {
@@ -1145,6 +1151,7 @@ impl<'a> Transmitter<'a> {
     /// Populates a packet with frames and tracks ACKs sent.
     ///
     /// Returns the frames that will be sent in the packet.
+    #[hotpath::measure]
     fn populate_packet(
         &mut self,
         epoch: Epoch,
@@ -1203,6 +1210,7 @@ impl<'a> Transmitter<'a> {
     }
 
     /// Queues an ACK_FREQUENCY frame if the peer supports it and RTT warrants update.
+    #[hotpath::measure]
     fn check_ack_frequency(&mut self) {
         if let Some(config) = &self.conn.config.ack_frequency_config {
             // Use minimum RTT across all active paths
@@ -1226,6 +1234,7 @@ impl<'a> Transmitter<'a> {
     /// Finishes a packet with appropriate padding and GSO handling.
     ///
     /// Returns whether the datagram is done, clipped, or truncated.
+    #[hotpath::measure]
     fn finish_packet(
         &mut self,
         coalesce: bool,
@@ -1279,6 +1288,7 @@ impl<'a> Transmitter<'a> {
     }
 
     /// Updates the congestion controller after sending and marks app-limited if needed
+    #[hotpath::measure]
     fn finalize_transmit(
         &mut self,
         path_id: PathId,
@@ -1323,6 +1333,7 @@ impl<'a> Transmitter<'a> {
     }
 
     /// Produces the next `Transmit` if available
+    #[hotpath::measure]
     pub fn poll_transmit(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         if self.done {
             return None;

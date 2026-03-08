@@ -79,6 +79,7 @@ windows-sys = { version = ">=0.52, <=0.60", features = [
     "Win32_Networking_WinSock",
 ] }
 cfg_aliases = "0.2"
+hotpath = { version = "0.14" }
 
 [profile.bench]
 debug = true

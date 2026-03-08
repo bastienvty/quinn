@@ -718,6 +718,7 @@ impl Connection {
     // If you want to use multipath, use `poll_transmit_iter` instead.
     #[doc(hidden)]
     #[deprecated]
+    #[hotpath::measure]
     pub fn poll_transmit(
         &mut self,
         now: Instant,
@@ -1323,6 +1324,7 @@ impl Connection {
     }
 
     /// Checks if creating a new datagram would be blocked by congestion control
+    #[hotpath::measure]
     fn path_congestion_check(
         &mut self,
         epoch: Epoch,
@@ -1487,6 +1489,7 @@ impl Connection {
     /// Will execute protocol logic upon receipt of a connection event, in turn preparing signals
     /// (including application `Event`s, `EndpointEvent`s and outgoing datagrams) that should be
     /// extracted through the relevant methods.
+    #[hotpath::measure]
     pub fn handle_event(&mut self, event: ConnectionEvent) {
         use ConnectionEventInner::*;
         match event.0 {
@@ -1599,6 +1602,7 @@ impl Connection {
     /// It is most efficient to call this immediately after the system clock reaches the latest
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
+    #[hotpath::measure]
     pub fn handle_timeout(&mut self, now: Instant) {
         while let Some((timer, _time)) = self.timers.expire_before(now) {
             trace!(?timer, at=?now, "timeout");
@@ -2054,6 +2058,7 @@ impl Connection {
         }
     }
 
+    #[hotpath::measure]
     fn on_ack_received(
         &mut self,
         now: Instant,
@@ -2511,6 +2516,7 @@ impl Connection {
     ///   - Having a packet number [`TransportConfig::packet_threshold`] lower then the last
     ///     acknowledged packet.
     ///   - Being sent [`TransportConfig::time_threshold`] * RTT in the past.
+    #[hotpath::measure]
     fn detect_lost_packets(
         &mut self,
         now: Instant,
@@ -3195,6 +3201,7 @@ impl Connection {
         }
     }
 
+    #[hotpath::measure]
     fn handle_decode(
         &mut self,
         now: Instant,
@@ -3798,6 +3805,7 @@ impl Connection {
         Ok(())
     }
 
+    #[hotpath::measure]
     fn process_payload(
         &mut self,
         now: Instant,
@@ -4637,6 +4645,7 @@ impl Connection {
     /// *path_exclusive_only* means to only build frames which can only be sent on this
     /// path. This is used in multipath for backup paths while there is still an active
     /// path.
+    #[hotpath::measure]
     fn populate_packet(
         &mut self,
         now: Instant,
@@ -5102,6 +5111,7 @@ impl Connection {
     ///
     /// This method assumes ACKs are pending, and should only be called if
     /// `!PendingAcks::ranges().is_empty()` returns `true` and that `pns(path_id)` returns `Some`.
+    #[hotpath::measure]
     pub(super) fn populate_acks(
         &mut self,
         now: Instant,
@@ -5376,6 +5386,7 @@ impl Connection {
     /// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
     /// in-flight data either, we're probably a client guarding against a handshake
     /// anti-amplification deadlock and we just make something up.
+    #[hotpath::measure]
     fn maybe_queue_probe(&mut self, path_id: PathId, epoch: Epoch, request_immediate_ack: bool) {
         let Some(path) = self.paths.get_mut(path_id) else {
             return;
@@ -5577,6 +5588,7 @@ impl Connection {
     ///
     /// See also [`PacketSpace::can_send`] which keeps track of all other frame types that
     /// may need to be sent.
+    #[hotpath::measure]
     fn can_send_1rtt(&self, path_id: PathId, max_size: usize, is_backup: bool) -> SendableFrames {
         let path_exclusive = self.paths.get(path_id).is_some_and(|path| {
             path.data.active().is_some_and(|d| {

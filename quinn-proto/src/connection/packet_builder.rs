@@ -200,6 +200,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         self.buf.limit(self.frame_space_remaining())
     }
 
+    #[hotpath::measure]
     pub(super) fn finish_and_track(
         mut self,
         now: Instant,
