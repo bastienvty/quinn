@@ -1,8 +1,10 @@
 //! Connection statistics
 
+use rustc_hash::FxHashMap;
+
 use crate::{
     Dir, Duration,
-    connection::{PathDataState, PathState},
+    connection::{PathDataState, PathId, PathState},
     frame::Frame,
 };
 
@@ -261,6 +263,8 @@ pub struct ConnectionStats {
     pub frame_tx: FrameStats,
     /// Statistics about frames received on a connection
     pub frame_rx: FrameStats,
+    /// Statistics of all paths, pending and active, on the connection
+    pub paths: FxHashMap<PathId, PathStats>,
     /// Statistics about currently queued datagrams
     pub queued_datagrams: usize,
     /// Statistics about currently queued datagrams bytes

@@ -1779,6 +1779,10 @@ impl Connection {
         self.stats.queued_datagrams = self.datagrams.outgoing.len();
         self.stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
 
+        for (path_id, path) in self.paths.iter() {
+            self.stats.paths.insert(path_id, PathStats::from(path));
+        }
+
         (self.stats.queued_streams, self.stats.queued_streams_bytes) =
             self.streams.queued_streams_stats();
 
