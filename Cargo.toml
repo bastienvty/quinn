@@ -32,11 +32,14 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc = "3"
 directories-next = "2"
+either = "1.15.0"
 fastbloom = "0.14"
 futures-io = "0.3.19"
 getrandom = { version = "0.3", default-features = false }
 hdrhistogram = { version = "7.2", default-features = false }
 hex-literal = "1"
+hotpath = { version = "0.14" }
+identity-hash = "0.1.0"
 lru-slab = "0.1.2"
 lazy_static = "1"
 log = "0.4"
@@ -56,6 +59,7 @@ serde_json = "1"
 slab = "0.4.6"
 smol = "2"
 socket2 = ">=0.5, <0.7"
+sorted-index-buffer = "0.2.1"
 thiserror = "2.0.3"
 tinyvec = { version = "1.1", features = ["alloc"] }
 tokio = { version = "1.28.1", features = ["sync"] }
@@ -79,7 +83,6 @@ windows-sys = { version = ">=0.52, <=0.60", features = [
     "Win32_Networking_WinSock",
 ] }
 cfg_aliases = "0.2"
-hotpath = { version = "0.14" }
 
 [profile.bench]
 debug = true

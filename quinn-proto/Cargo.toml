@@ -14,7 +14,11 @@ workspace = ".."
 # NOTE: Please keep this in sync with the feature list in `.github/workflows/codecov.yml`, see
 # comment in that file for more information.
 default = ["rustls-ring", "log", "bloom"]
-aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "aws-lc-rs?/prebuilt-nasm"]
+aws-lc-rs = [
+    "dep:aws-lc-rs",
+    "aws-lc-rs?/aws-lc-sys",
+    "aws-lc-rs?/prebuilt-nasm",
+]
 aws-lc-rs-fips = ["aws-lc-rs", "aws-lc-rs?/fips"]
 # Enables BloomTokenLog, and uses it by default
 bloom = ["dep:fastbloom"]
@@ -46,7 +50,10 @@ hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 arbitrary = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 bytes = { workspace = true }
+either = { workspace = true }
 fastbloom = { workspace = true, optional = true }
+hotpath = { workspace = true }
+identity-hash = { workspace = true }
 lru-slab = { workspace = true }
 qlog = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
@@ -55,12 +62,10 @@ ring = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
 slab = { workspace = true }
+sorted-index-buffer = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { workspace = true, features = ["alloc"] }
 tracing = { workspace = true }
-identity-hash = "0.1.0"
-either = "1.15.0"
-hotpath = { workspace = true }
 
 
 # Feature flags & dependencies for wasm
@@ -68,12 +73,14 @@ hotpath = { workspace = true }
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 ring = { workspace = true, features = ["wasm32_unknown_unknown_js"] }
 getrandom = { workspace = true, features = ["wasm_js"] }
-rustls-pki-types = { workspace = true, features = ["web"] } # only added as dependency to enforce the `web` feature for this target
+rustls-pki-types = { workspace = true, features = [
+    "web",
+] } # only added as dependency to enforce the `web` feature for this target
 web-time = { workspace = true }
 
 [dev-dependencies]
 assert_matches = { workspace = true }
-hex-literal = { workspace = true  }
+hex-literal = { workspace = true }
 rand_pcg = "0.9"
 rcgen = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -86,4 +93,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [package.metadata.docs.rs]
 # all non-default features except fips (cannot build on docs.rs environment)
-features = ["rustls-aws-lc-rs", "rustls-ring", "platform-verifier", "log", "rustls-log"]
+features = [
+    "rustls-aws-lc-rs",
+    "rustls-ring",
+    "platform-verifier",
+    "log",
+    "rustls-log",
+]
