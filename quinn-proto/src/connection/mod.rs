@@ -2127,7 +2127,7 @@ impl Connection {
 
         let mut ack_eliciting_acked = false;
         #[cfg(feature = "recv-ts")]
-        let mut timestamps = ack.timestamps().collect::<Vec<_>>().into_iter().rev();
+        let mut timestamps = ack.timestamps().iter().rev();
         #[cfg(feature = "recv-ts")]
         let mut next_ts = timestamps.next();
 

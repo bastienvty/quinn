@@ -16,6 +16,9 @@ use crate::{
     shared::{ConnectionId, EcnCodepoint},
 };
 
+#[cfg(feature = "recv-ts")]
+use crate::connection::ack_recv_timestamp::AckTimestampValues;
+
 #[cfg(feature = "arbitrary")]
 use arbitrary::Arbitrary;
 
@@ -348,7 +351,7 @@ pub(crate) struct Ack {
     pub ranges: ArrayRangeSet,
     pub ecn: Option<EcnCounts>,
     #[cfg(feature = "recv-ts")]
-    pub timestamps: Bytes, // TODO(@bastienvty): ArrayRangeSet?
+    pub timestamps: Vec<(u64, u64)>,
 }
 
 impl Ack {
@@ -373,9 +376,7 @@ impl Ack {
         delay: u64,
         ranges: &'a ArrayRangeSet,
         ecn: Option<&'a EcnCounts>,
-        #[cfg(feature = "recv-ts")] timestamps: Option<
-            crate::connection::ack_recv_timestamp::AckTimestampValues,
-        >,
+        #[cfg(feature = "recv-ts")] timestamps: Option<AckTimestampValues>,
     ) -> AckEncoder<'a> {
         AckEncoder {
             path_id,
@@ -392,8 +393,8 @@ impl Ack {
     }
 
     #[cfg(feature = "recv-ts")]
-    pub(crate) fn timestamps(&self) -> AckTimestampIter<'_> {
-        AckTimestampIter::new(self.largest, &self.timestamps[..])
+    pub(crate) fn timestamps(&self) -> &[(u64, u64)] {
+        &self.timestamps
     }
 }
 
@@ -405,7 +406,7 @@ pub(crate) struct AckEncoder<'a> {
     pub(crate) ranges: &'a ArrayRangeSet,
     pub(crate) ecn: Option<&'a EcnCounts>,
     #[cfg(feature = "recv-ts")]
-    pub timestamps: Option<crate::connection::ack_recv_timestamp::AckTimestampValues>,
+    pub timestamps: Option<AckTimestampValues>,
 }
 
 impl<'a> AckEncoder<'a> {
@@ -465,18 +466,18 @@ impl<'a> Encodable for AckEncoder<'a> {
         }
 
         #[cfg(feature = "recv-ts")]
-        if let Some(timestamps_ranges) = self.timestamps {
+        if let Some(timestamps_ranges) = &self.timestamps {
             buf.write_var(timestamps_ranges.len() as u64);
 
             for (packet_number, timestamps) in timestamps_ranges {
                 assert!(
-                    largest >= packet_number,
+                    largest >= *packet_number,
                     "largest {largest} >= packet_number {packet_number}"
                 );
                 buf.write_var(largest - packet_number);
-                buf.write_var(self.timestamps.len() as u64);
-                for ts in self.timestamps {
-                    buf.write_var(ts);
+                buf.write_var(timestamps.len() as u64);
+                for ts in timestamps {
+                    buf.write_var(*ts);
                 }
             }
         }
@@ -1420,12 +1421,9 @@ impl Iter {
 
                 #[cfg(feature = "recv-ts")]
                 let timestamps = if self.ack_has_timestamps {
-                    let range_count = self.bytes.get_var()? as usize;
-                    let n = scan_ack_timestamps_blocks(&self.bytes, largest, range_count);
-
-                    self.bytes.split_to(n?)
+                    read_ack_timestamps(&mut self.bytes, largest)?
                 } else {
-                    Bytes::new()
+                    Vec::new()
                 };
 
                 Frame::Ack(Ack {
@@ -1660,36 +1658,35 @@ fn read_ack_blocks(buf: &mut Bytes, mut largest: u64) -> Result<ArrayRangeSet, I
     Ok(out)
 }
 
-/// Validate exactly `n` ACK ranges in `buf` and return the number of bytes they cover
-// fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: usize) -> Result<usize, IterErr> {
-//     let total_len = buf.remaining();
-//     let first_block = buf.get_var()?;
-//     let mut smallest = largest.checked_sub(first_block).ok_or(IterErr::Malformed)?;
-//     for _ in 0..n {
-//         let gap = buf.get_var()?;
-//         smallest = smallest.checked_sub(gap + 2).ok_or(IterErr::Malformed)?;
-//         let block = buf.get_var()?;
-//         smallest = smallest.checked_sub(block).ok_or(IterErr::Malformed)?;
-//     }
-//     Ok(total_len - buf.remaining())
-// }
-
 #[cfg(feature = "recv-ts")]
-fn scan_ack_timestamps_blocks(mut buf: &[u8], largest: u64, n: usize) -> Result<usize, IterErr> {
-    let total_len = buf.remaining();
-    // let first_block = buf.get_var()?;
-    // let mut smallest = largest.checked_sub(first_block).ok_or(IterErr::Malformed)?;
-    for _ in 0..n {
+fn read_ack_timestamps(buf: &mut Bytes, largest: u64) -> Result<Vec<(u64, u64)>, IterErr> {
+    let mut out = Vec::new();
+    let range_count = buf.get_var()? as usize;
+    let mut last_timestamp = None;
+
+    for _ in 0..range_count {
         let delta_largest = buf.get_var()?;
-        largest
+        let mut packet_number = largest
             .checked_sub(delta_largest)
             .ok_or(IterErr::Malformed)?;
-        let count = buf.get_var()?;
-        for _ in 0..count {
-            buf.get_var()?;
+
+        let count = buf.get_var()? as usize;
+        for i in 0..count {
+            let mut ts = buf.get_var()?;
+            if let Some(prev) = last_timestamp {
+                ts = prev - ts;
+            }
+            // First timestamp corresponds to packet_number,
+            // subsequent to consecutive lower packets
+            if i > 0 {
+                packet_number = packet_number.checked_sub(1).ok_or(IterErr::Malformed)?;
+            }
+            out.push((packet_number, ts));
+            last_timestamp = Some(ts);
         }
     }
-    Ok(total_len - buf.remaining())
+
+    Ok(out)
 }
 
 enum IterErr {
@@ -1712,97 +1709,6 @@ impl IterErr {
 impl From<UnexpectedEnd> for IterErr {
     fn from(_: UnexpectedEnd) -> Self {
         Self::UnexpectedEnd
-    }
-}
-
-// #[derive(Debug, Clone)]
-// pub struct AckIter<'a> {
-//     largest: u64,
-//     data: &'a [u8],
-// }
-
-// impl<'a> AckIter<'a> {
-//     fn new(largest: u64, data: &'a [u8]) -> Self {
-//         Self { largest, data }
-//     }
-// }
-
-// impl Iterator for AckIter<'_> {
-//     type Item = RangeInclusive<u64>;
-//     fn next(&mut self) -> Option<RangeInclusive<u64>> {
-//         if !self.data.has_remaining() {
-//             return None;
-//         }
-//         let block = self.data.get_var().unwrap();
-//         let largest = self.largest;
-//         if let Ok(gap) = self.data.get_var() {
-//             self.largest -= block + gap + 2;
-//         }
-//         Some(largest - block..=largest)
-//     }
-// }
-
-#[cfg(feature = "recv-ts")]
-pub struct AckTimestampIter<'a> {
-    data: &'a [u8],
-    remaining_in_range: usize,
-    largest: u64,
-    packet_number: u64,
-    last_timestamp: Option<u64>,
-}
-
-#[cfg(feature = "recv-ts")]
-impl<'a> AckTimestampIter<'a> {
-    fn new(largest: u64, data: &'a [u8]) -> Self {
-        Self {
-            largest,
-            packet_number: 0,
-            data,
-            remaining_in_range: 0,
-            last_timestamp: None,
-        }
-    }
-}
-
-#[cfg(feature = "recv-ts")]
-impl Iterator for AckTimestampIter<'_> {
-    type Item = (u64, u64);
-
-    // Format already checked when parsing Ack
-    // Maybe replace let OK(..) data.get_var by unwrap
-    fn next(&mut self) -> Option<Self::Item> {
-        if !self.data.has_remaining() {
-            return None;
-        }
-
-        if self.remaining_in_range == 0 {
-            let Ok(delta) = self.data.get_var() else {
-                unreachable!("packet structure is checked before (read delta)");
-            };
-
-            let Ok(count) = self.data.get_var() else {
-                unreachable!("packet structure is checked before (read count)");
-            };
-
-            self.remaining_in_range = count as usize;
-            self.packet_number = self.largest - delta;
-        } else {
-            self.packet_number -= 1;
-        }
-
-        let Ok(mut timestamp) = self.data.get_var() else {
-            unreachable!("packet structure is checked before (read timestamp)");
-        };
-
-        if let Some(prev_ts) = self.last_timestamp {
-            timestamp = prev_ts - timestamp;
-        }
-
-        let result = (self.packet_number, timestamp);
-        self.last_timestamp = Some(timestamp);
-        self.remaining_in_range -= 1;
-
-        Some(result)
     }
 }
 
@@ -1893,7 +1799,7 @@ mod test {
 
                 #[cfg(feature = "recv-ts")]
                 {
-                    let ts: Vec<_> = ack.timestamps().collect();
+                    let ts = ack.timestamps();
                     assert_eq!(ts.len(), 2);
                     assert_eq!(ts[0], (14, 1000));
                     assert_eq!(ts[1], (13, 950));
@@ -1977,7 +1883,7 @@ mod test {
 
                 #[cfg(feature = "recv-ts")]
                 {
-                    let ts: Vec<_> = ack.timestamps().collect();
+                    let ts = ack.timestamps();
                     assert_eq!(ts.len(), 2);
                     assert_eq!(ts[0], (14, 1000));
                     assert_eq!(ts[1], (13, 950));
@@ -2045,5 +1951,74 @@ mod test {
         assert_matches!(&frames[5], Frame::MaxPathId { .. });
         assert_matches!(&frames[6], Frame::PathsBlocked { .. });
         assert_matches!(&frames[7], Frame::PathCidsBlocked { .. });
+    }
+
+    // Test based on the example from
+    // https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html#section-7
+    #[cfg(feature = "recv-ts")]
+    #[test]
+    fn ack_timestamp_coding() {
+        use tinyvec::TinyVec;
+
+        // Packets in two contiguous ranges: 96-100 and 87-91
+        let mut ranges = ArrayRangeSet::new();
+        for pkt in 87..=91 {
+            ranges.insert(pkt..pkt + 1);
+        }
+        for pkt in 96..=100 {
+            ranges.insert(pkt..pkt + 1);
+        }
+
+        // Build timestamp values matching the spec example.
+        // First delta of first range: absolute from basis.
+        // All other deltas: difference from previous resolved timestamp.
+        let mut ts_ranges: AckTimestampValues = TinyVec::new();
+
+        // Range 1: packets 100,99,98,97,96
+        let mut r1 = TinyVec::new();
+        r1.push(380); // pkt 100: absolute = 380
+        r1.push(10); // pkt 99: 380 - 10 = 370
+        r1.push(10); // pkt 98: 370 - 10 = 360
+        r1.push(5); // pkt 97: 360 - 5  = 355
+        r1.push(5); // pkt 96: 355 - 5  = 350
+        ts_ranges.push((100, r1));
+
+        // Range 2: packets 91,90,89,88,87
+        let mut r2 = TinyVec::new();
+        r2.push(20); // pkt 91: 350 - 20 = 330 (chains from previous range)
+        r2.push(10); // pkt 90: 330 - 10 = 320
+        r2.push(10); // pkt 89: 320 - 10 = 310
+        r2.push(5); // pkt 88: 310 - 5  = 305
+        r2.push(5); // pkt 87: 305 - 5  = 300
+        ts_ranges.push((91, r2));
+
+        // Encode
+        let mut buf = Vec::new();
+        Ack::encoder(None, 42, &ranges, None, Some(ts_ranges)).encode(&mut buf);
+
+        // Decode
+        let frames = frames(buf);
+        assert_eq!(frames.len(), 1);
+        match &frames[0] {
+            Frame::Ack(ack) => {
+                let ts = ack.timestamps();
+                assert_eq!(ts.len(), 10);
+
+                // Range 1: packets 100..=96 descending
+                assert_eq!(ts[0], (100, 380));
+                assert_eq!(ts[1], (99, 370));
+                assert_eq!(ts[2], (98, 360));
+                assert_eq!(ts[3], (97, 355));
+                assert_eq!(ts[4], (96, 350));
+
+                // Range 2: packets 91..=87 descending (chains from range 1)
+                assert_eq!(ts[5], (91, 330));
+                assert_eq!(ts[6], (90, 320));
+                assert_eq!(ts[7], (89, 310));
+                assert_eq!(ts[8], (88, 305));
+                assert_eq!(ts[9], (87, 300));
+            }
+            x => panic!("incorrect frame {x:?}"),
+        }
     }
 }
