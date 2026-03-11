@@ -6,7 +6,7 @@ use super::{Connection, SentFrames, spaces::SentPacket};
 use crate::{
     ConnectionId, Instant, MIN_INITIAL_SIZE, TransportError, TransportErrorCode,
     connection::{ConnectionSide, PathId, TransmitBuf},
-    frame::{self, Close},
+    frame::{self, Close, MaybeFrame},
     packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
 };
 
@@ -73,7 +73,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                     now,
                     Close::Connection(frame::ConnectionClose {
                         error_code: TransportErrorCode::AEAD_LIMIT_REACHED,
-                        frame_type: None,
+                        frame_type: MaybeFrame::None,
                         reason: Bytes::from_static(b"confidentiality limit reached"),
                     }),
                 )

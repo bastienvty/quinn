@@ -30,7 +30,7 @@ use crate::{
 };
 use proto::{
     ClosePathError, ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent,
-    PathError, PathEvent, PathId, Side, StreamEvent, StreamId, TransportErrorCode,
+    MaybeFrame, PathError, PathEvent, PathId, Side, StreamEvent, StreamId, TransportErrorCode,
     congestion::Controller,
 };
 
@@ -1609,7 +1609,7 @@ impl State {
                 Poll::Ready(None) => {
                     return Err(ConnectionError::TransportError(proto::TransportError {
                         code: proto::TransportErrorCode::INTERNAL_ERROR,
-                        frame: None,
+                        frame: MaybeFrame::None,
                         reason: "endpoint driver future was dropped".to_string(),
                     }));
                 }

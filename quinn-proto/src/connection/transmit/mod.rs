@@ -15,20 +15,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::INITIAL_MTU;
-use crate::MIN_INITIAL_SIZE;
-use crate::Transmit;
-use crate::TransportErrorCode;
-use crate::coding::BufMutExt;
-use crate::connection::paths::{PathError, PathEvent, PathId, PathStatusType};
-use crate::connection::{
-    Connection, Event, MIN_PACKET_SPACE, PacketBuilder, PadDatagram, PathBlocked, SendableFrames,
-    SentFrames, State, state,
-    timer::{PathTimer, Timer},
+use crate::{
+    INITIAL_MTU, MIN_INITIAL_SIZE, Transmit, TransportErrorCode,
+    coding::{BufMutExt, Encodable},
+    frame::{ConnectionClose, FrameStruct, MaybeFrame},
+    packet::Epoch,
+    shared::{ConnectionId, EcnCodepoint},
 };
-use crate::frame::{ConnectionClose, FrameStruct, FrameType};
-use crate::packet::Epoch;
-use crate::shared::{ConnectionId, EcnCodepoint};
+use crate::{
+    connection::{
+        Connection, Event, MIN_PACKET_SPACE, PacketBuilder, PadDatagram, PathBlocked,
+        SendableFrames, SentFrames, State,
+        paths::{PathError, PathEvent, PathId, PathStatusType},
+        state,
+        timer::{PathTimer, Timer},
+    },
+    frame,
+};
 
 pub(super) mod buffer;
 pub(super) use buffer::TransmitBuf;
@@ -498,8 +501,7 @@ impl<'a> Transmitter<'a> {
                     //    CID as the current active one for the path.  Though see also
                     //    https://github.com/quinn-rs/quinn/issues/2184
                     trace!("PATH_RESPONSE {:08x} (off-path)", token);
-                    builder.frame_space_mut().write(FrameType::PATH_RESPONSE);
-                    builder.frame_space_mut().write(token);
+                    builder.frame_space_mut().write(frame::PathResponse(token));
                     self.conn.stats.frame_tx.path_response += 1;
                     builder.pad_to(MIN_INITIAL_SIZE);
                     builder.finish_and_track(
@@ -577,13 +579,13 @@ impl<'a> Transmitter<'a> {
 
             // We implement MTU probes as ping packets padded up to the probe size
             trace!(?probe_size, "writing MTUD probe via PING");
-            builder.frame_space_mut().write(FrameType::PING);
+            builder.frame_space_mut().write(frame::Ping);
             self.conn.stats.frame_tx.ping += 1;
 
             // If supported by the peer, we want no delays to the probe's ACK
             if self.conn.peer_supports_ack_frequency() {
                 trace!("IMMEDIATE_ACK");
-                builder.frame_space_mut().write(FrameType::IMMEDIATE_ACK);
+                builder.frame_space_mut().write(frame::ImmediateAck);
                 self.conn.stats.frame_tx.immediate_ack += 1;
             }
 
@@ -773,8 +775,7 @@ impl<'a> Transmitter<'a> {
                     //    CID as the current active one for the path.  Though see also
                     //    https://github.com/quinn-rs/quinn/issues/2184
                     trace!("PATH_RESPONSE {:08x} (off-path)", token);
-                    builder.frame_space_mut().write(FrameType::PATH_RESPONSE);
-                    builder.frame_space_mut().write(token);
+                    builder.frame_space_mut().write(frame::PathResponse(token));
                     self.conn.stats.frame_tx.path_response += 1;
                     builder.pad_to(MIN_INITIAL_SIZE);
                     builder.finish_and_track(
@@ -852,13 +853,13 @@ impl<'a> Transmitter<'a> {
 
             // We implement MTU probes as ping packets padded up to the probe size
             trace!(?probe_size, "writing MTUD probe via PING");
-            builder.frame_space_mut().write(FrameType::PING);
+            builder.frame_space_mut().write(frame::Ping);
             self.conn.stats.frame_tx.ping += 1;
 
             // If supported by the peer, we want no delays to the probe's ACK
             if self.conn.peer_supports_ack_frequency() {
                 trace!("IMMEDIATE_ACK");
-                builder.frame_space_mut().write(FrameType::IMMEDIATE_ACK);
+                builder.frame_space_mut().write(frame::ImmediateAck);
                 self.conn.stats.frame_tx.immediate_ack += 1;
             }
 
@@ -1007,14 +1008,16 @@ impl<'a> Transmitter<'a> {
                 match self.conn.state {
                     State::Closed(state::Closed { ref reason }) => {
                         if epoch == Epoch::Data || reason.is_transport_layer() {
-                            reason.encode(&mut builder.frame_space_mut(), max_frame_size)
+                            reason
+                                .encoder(max_frame_size)
+                                .encode(&mut builder.frame_space_mut())
                         } else {
                             // If the reason is an application error but we are in Initial or Handshake
                             // epoch (which cannot carry application-layer frames), we encode a generic
                             // CONNECTION_CLOSE frame with APPLICATION_ERROR error code and no reason.
                             ConnectionClose {
                                 error_code: TransportErrorCode::APPLICATION_ERROR,
-                                frame_type: None,
+                                frame_type: MaybeFrame::None,
                                 reason: Bytes::new(),
                             }
                             .encode(&mut builder.frame_space_mut(), max_frame_size)
@@ -1022,7 +1025,7 @@ impl<'a> Transmitter<'a> {
                     }
                     State::Draining => ConnectionClose {
                         error_code: TransportErrorCode::NO_ERROR,
-                        frame_type: None,
+                        frame_type: MaybeFrame::None,
                         reason: Bytes::new(),
                     }
                     .encode(&mut builder.frame_space_mut(), max_frame_size),

@@ -228,10 +228,7 @@ impl PacketNumberSpace {
         pn
     }
 
-    pub(super) fn check_ack(
-        &self,
-        range: std::ops::RangeInclusive<u64>,
-    ) -> Result<(), TransportError> {
+    pub(super) fn check_ack(&self, range: std::ops::Range<u64>) -> Result<(), TransportError> {
         if let Some(pn_filter) = &self.pn_filter {
             if pn_filter
                 .prev_skipped_packet_number

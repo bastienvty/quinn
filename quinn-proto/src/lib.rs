@@ -64,7 +64,7 @@ pub mod crypto;
 
 mod frame;
 use crate::frame::Frame;
-pub use crate::frame::{ApplicationClose, ConnectionClose, Datagram, FrameType};
+pub use crate::frame::{ApplicationClose, ConnectionClose, Datagram, FrameType, MaybeFrame};
 
 mod endpoint;
 pub use crate::endpoint::{
@@ -291,12 +291,15 @@ impl From<StreamId> for u64 {
     }
 }
 
-impl coding::Codec for StreamId {
-    fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {
-        VarInt::decode(buf).map(|x| Self(x.into_inner()))
-    }
+impl coding::Encodable for StreamId {
     fn encode<B: bytes::BufMut>(&self, buf: &mut B) {
         VarInt::from_u64(self.0).unwrap().encode(buf);
+    }
+}
+
+impl coding::Decodable for StreamId {
+    fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {
+        VarInt::decode(buf).map(|x| Self(x.into_inner()))
     }
 }
 

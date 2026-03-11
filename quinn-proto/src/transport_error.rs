@@ -4,7 +4,7 @@ use bytes::{Buf, BufMut};
 
 use crate::{
     coding::{self, BufExt, BufMutExt},
-    frame,
+    frame::MaybeFrame,
 };
 
 /// Transport-level errors occur when a peer violates the protocol specification
@@ -13,16 +13,27 @@ pub struct Error {
     /// Type of error
     pub code: Code,
     /// Frame type that triggered the error
-    pub frame: Option<frame::FrameType>,
+    pub frame: MaybeFrame,
     /// Human-readable explanation of the reason
     pub reason: String,
+}
+
+impl Error {
+    /// Construct an error with a code and a reason
+    pub fn new(code: Code, reason: String) -> Self {
+        Self {
+            code,
+            frame: MaybeFrame::None,
+            reason,
+        }
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.code.fmt(f)?;
-        if let Some(frame) = self.frame {
-            write!(f, " in {frame}")?;
+        if self.frame != MaybeFrame::None {
+            write!(f, " in {}", self.frame)?;
         }
         if !self.reason.is_empty() {
             write!(f, ": {}", self.reason)?;
@@ -37,7 +48,7 @@ impl From<Code> for Error {
     fn from(x: Code) -> Self {
         Self {
             code: x,
-            frame: None,
+            frame: MaybeFrame::None,
             reason: "".to_string(),
         }
     }
@@ -54,12 +65,15 @@ impl Code {
     }
 }
 
-impl coding::Codec for Code {
-    fn decode<B: Buf>(buf: &mut B) -> coding::Result<Self> {
-        Ok(Self(buf.get_var()?))
-    }
+impl coding::Encodable for Code {
     fn encode<B: BufMut>(&self, buf: &mut B) {
         buf.write_var(self.0)
+    }
+}
+
+impl coding::Decodable for Code {
+    fn decode<B: Buf>(buf: &mut B) -> coding::Result<Self> {
+        Ok(Self(buf.get_var()?))
     }
 }
 
@@ -75,11 +89,7 @@ macro_rules! errors {
         impl Error {
             $(
             pub(crate) fn $name<T>(reason: T) -> Self where T: Into<String> {
-                Self {
-                    code: Code::$name,
-                    frame: None,
-                    reason: reason.into(),
-                }
+                Self::new(Code::$name, reason.into())
             }
             )*
         }

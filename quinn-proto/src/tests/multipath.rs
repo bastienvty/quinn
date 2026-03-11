@@ -681,7 +681,7 @@ fn path_abandon_unconfirmed() {
         Event::ConnectionLost {
             reason: ConnectionError::ConnectionClosed(ConnectionClose {
                 error_code: TransportErrorCode::PROTOCOL_VIOLATION,
-                frame_type: Some(FrameType::PATH_ABANDON),
+                frame_type: frame::MaybeFrame::Known(FrameType::PathAbandon),
                 ..
             })
         }

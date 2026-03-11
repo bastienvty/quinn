@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     Dir, Duration,
     connection::{PathDataState, PathId, PathState},
-    frame::Frame,
+    frame::{self, Frame},
 };
 
 /// Statistics about UDP datagrams transmitted or received on a connection
@@ -88,7 +88,7 @@ impl FrameStats {
             Frame::NewToken(_) => self.new_token += 1,
             Frame::MaxData(_) => self.max_data += 1,
             Frame::MaxStreamData { .. } => self.max_stream_data += 1,
-            Frame::MaxStreams { dir, .. } => {
+            Frame::MaxStreams(frame::MaxStreams { dir, .. }) => {
                 if *dir == Dir::Bi {
                     self.max_streams_bidi += 1;
                 } else {
@@ -98,7 +98,7 @@ impl FrameStats {
             Frame::DataBlocked { .. } => self.data_blocked += 1,
             Frame::Stream(_) => self.stream += 1,
             Frame::StreamDataBlocked { .. } => self.stream_data_blocked += 1,
-            Frame::StreamsBlocked { dir, .. } => {
+            Frame::StreamsBlocked(frame::StreamsBlocked { dir, .. }) => {
                 if *dir == Dir::Bi {
                     self.streams_blocked_bidi += 1;
                 } else {

@@ -18,14 +18,14 @@ use crate::{
     TransportError, TransportErrorCode, VarInt,
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
-    coding::BufMutExt,
+    coding::{BufMutExt, Encodable},
     config::{ServerConfig, TransportConfig},
     congestion::Controller,
     connection::packet_builder::PadDatagram,
     crypto::{self, KeyPair, Keys, PacketKey},
     frame::{
-        self, Ack, AckFrequency, ApplicationClose, Close, ConnectionClose, Crypto, Datagram,
-        FrameStruct, NewConnectionId, NewToken, PathAbandon, PathStatus, RetireConnectionId,
+        self, Ack, ApplicationClose, Close, ConnectionClose, Crypto, FrameStruct, MaybeFrame,
+        PathStatus,
     },
     packet::{
         Epoch, FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType,
@@ -978,14 +978,16 @@ impl Connection {
                     match self.state {
                         State::Closed(state::Closed { ref reason }) => {
                             if epoch == Epoch::Data || reason.is_transport_layer() {
-                                reason.encode(&mut builder.frame_space_mut(), max_frame_size)
+                                reason
+                                    .encoder(max_frame_size)
+                                    .encode(&mut builder.frame_space_mut())
                             } else {
                                 // If the reason is an application error but we are in Initial or Handshake
                                 // epoch (which cannot carry application-layer frames), we encode a generic
                                 // CONNECTION_CLOSE frame with APPLICATION_ERROR error code and no reason.
                                 ConnectionClose {
                                     error_code: TransportErrorCode::APPLICATION_ERROR,
-                                    frame_type: None,
+                                    frame_type: MaybeFrame::None,
                                     reason: Bytes::new(),
                                 }
                                 .encode(&mut builder.frame_space_mut(), max_frame_size)
@@ -993,7 +995,7 @@ impl Connection {
                         }
                         State::Draining => ConnectionClose {
                             error_code: TransportErrorCode::NO_ERROR,
-                            frame_type: None,
+                            frame_type: MaybeFrame::None,
                             reason: Bytes::new(),
                         }
                         .encode(&mut builder.frame_space_mut(), max_frame_size),
@@ -1032,8 +1034,7 @@ impl Connection {
                     // `unwrap` guaranteed to succeed because `builder_storage` was populated just
                     // above.
                     trace!("PATH_RESPONSE {:08x} (off-path)", token);
-                    builder.frame_space_mut().write(FrameType::PATH_RESPONSE);
-                    builder.frame_space_mut().write(token);
+                    builder.frame_space_mut().write(frame::PathResponse(token));
                     self.stats.frame_tx.path_response += 1;
                     builder.pad_to(MIN_INITIAL_SIZE);
                     builder.finish_and_track(
@@ -1216,13 +1217,13 @@ impl Connection {
 
             // We implement MTU probes as ping packets padded up to the probe size
             trace!(?probe_size, "writing MTUD probe via PING");
-            builder.frame_space_mut().write(FrameType::PING);
+            builder.frame_space_mut().write(frame::Ping);
             self.stats.frame_tx.ping += 1;
 
             // If supported by the peer, we want no delays to the probe's ACK
             if self.peer_supports_ack_frequency() {
                 trace!("IMMEDIATE_ACK");
-                builder.frame_space_mut().write(FrameType::IMMEDIATE_ACK);
+                builder.frame_space_mut().write(frame::ImmediateAck);
                 self.stats.frame_tx.immediate_ack += 1;
             }
 
@@ -1414,10 +1415,7 @@ impl Connection {
         let mut builder =
             PacketBuilder::new(now, Epoch::Data, path_id, *prev_cid, buf, false, self)?;
         trace!("validating previous path with PATH_CHALLENGE {:08x}", token);
-        builder
-            .frame_space_mut()
-            .write(frame::FrameType::PATH_CHALLENGE);
-        builder.frame_space_mut().write(token);
+        builder.frame_space_mut().write(frame::PathChallenge(token));
         self.stats.frame_tx.path_challenge += 1;
 
         // An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
@@ -1727,7 +1725,7 @@ impl Connection {
                             );
                             let reason = Close::Connection(frame::ConnectionClose {
                                 error_code: TransportErrorCode::PROTOCOL_VIOLATION,
-                                frame_type: Some(FrameType::PATH_ABANDON),
+                                frame_type: MaybeFrame::Known(FrameType::PathAbandon),
                                 reason: Bytes::from_static(
                                     b"peer never confirmed path abandonment",
                                 ),
@@ -3471,10 +3469,12 @@ impl Connection {
                 #[cfg(feature = "recv-ts")]
                 let ack_has_timestamps = packet.header.is_1rtt()
                     && self.peer_params.max_receive_timestamps_per_ack.is_some();
-                #[cfg(not(feature = "recv-ts"))]
-                let ack_has_timestamps = false;
 
-                for result in frame::Iter::new(packet.payload.freeze(), ack_has_timestamps)? {
+                for result in frame::Iter::new(
+                    packet.payload.freeze(),
+                    #[cfg(feature = "recv-ts")]
+                    ack_has_timestamps,
+                )? {
                     let frame = match result {
                         Ok(frame) => frame,
                         Err(err) => {
@@ -3630,7 +3630,7 @@ impl Connection {
                             .transport_parameters()?
                             .ok_or_else(|| TransportError {
                                 code: TransportErrorCode::crypto(0x6d),
-                                frame: None,
+                                frame: MaybeFrame::None,
                                 reason: "transport parameters missing".into(),
                             })?;
 
@@ -3730,7 +3730,7 @@ impl Connection {
                             .transport_parameters()?
                             .ok_or_else(|| TransportError {
                                 code: TransportErrorCode::crypto(0x6d),
-                                frame: None,
+                                frame: MaybeFrame::None,
                                 reason: "transport parameters missing".into(),
                             })?;
                     self.handle_peer_params(params, loc_cid, rem_cid)?;
@@ -3778,7 +3778,11 @@ impl Connection {
         debug_assert_ne!(packet.header.epoch(), Epoch::Data);
         let payload_len = packet.payload.len();
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(packet.payload.freeze(), false)? {
+        for result in frame::Iter::new(
+            packet.payload.freeze(),
+            #[cfg(feature = "recv-ts")]
+            false,
+        )? {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -3807,7 +3811,7 @@ impl Connection {
                 _ => {
                     let mut err =
                         TransportError::PROTOCOL_VIOLATION("illegal frame type in handshake");
-                    err.frame = Some(frame.ty());
+                    err.frame = MaybeFrame::Known(frame.ty());
                     return Err(err);
                 }
             }
@@ -3850,12 +3854,14 @@ impl Connection {
         #[cfg(feature = "recv-ts")]
         let ack_has_timestamps =
             self.peer_params.max_receive_timestamps_per_ack.is_some() && packet.header.is_1rtt();
-        #[cfg(not(feature = "recv-ts"))]
-        let ack_has_timestamps = false;
 
         let local = addresses.local;
         let remote = addresses.remote;
-        for result in frame::Iter::new(payload, ack_has_timestamps)? {
+        for result in frame::Iter::new(
+            payload,
+            #[cfg(feature = "recv-ts")]
+            ack_has_timestamps,
+        )? {
             let mut is_multipath_frame = false;
             let frame = result?;
             let span = match frame {
@@ -3951,7 +3957,7 @@ impl Connection {
                 Frame::Close(reason) => {
                     close = Some(reason);
                 }
-                Frame::PathChallenge(token) => {
+                Frame::PathChallenge(challenge) => {
                     let (local, needs_probe) = if let Some(path) = self.paths.get_mut(path_id) {
                         let data = match path.data.active_mut() {
                             Some(data) => data,
@@ -3961,7 +3967,7 @@ impl Connection {
                             }
                         };
                         let local = data.addresses.local;
-                        data.path_responses.push(number, token, remote);
+                        data.path_responses.push(number, challenge.0, remote);
                         let needs_probe = remote == data.addresses.remote && data.validated;
 
                         path.pns_mut(Epoch::Data)
@@ -3990,7 +3996,7 @@ impl Connection {
                         }));
                     }
                 }
-                Frame::PathResponse(token) => {
+                Frame::PathResponse(response) => {
                     // Should always be `Some` as we ensured the path exists at `handle_packet`
                     if let Some(path) = self.paths.get_mut(path_id) {
                         let data = match path.data.active_mut() {
@@ -4000,7 +4006,7 @@ impl Connection {
                                 continue;
                             }
                         };
-                        if data.challenge == Some(token) && remote == data.addresses.remote {
+                        if data.challenge == Some(response.0) && remote == data.addresses.remote {
                             trace!("new path validated");
                             self.timers
                                 .stop(Timer::PerPath(path_id, PathTimer::PathValidation));
@@ -4017,17 +4023,20 @@ impl Connection {
                                 .pending_acks
                                 .set_immediate_ack_required();
                         } else {
-                            warn!(token, "ignoring invalid PATH_RESPONSE for path {}", path_id);
+                            warn!(
+                                %response,
+                                "ignoring invalid PATH_RESPONSE for path {}", path_id
+                            );
                         }
                     }
                 }
-                Frame::MaxData(bytes) => {
+                Frame::MaxData(frame::MaxData(bytes)) => {
                     self.streams.received_max_data(bytes);
                 }
-                Frame::MaxStreamData { id, offset } => {
+                Frame::MaxStreamData(frame::MaxStreamData { id, offset }) => {
                     self.streams.received_max_stream_data(id, offset)?;
                 }
-                Frame::MaxStreams { dir, count } => {
+                Frame::MaxStreams(frame::MaxStreams { dir, count }) => {
                     self.streams.received_max_streams(dir, count)?;
                 }
                 Frame::ResetStream(frame) => {
@@ -4035,10 +4044,10 @@ impl Connection {
                         self.spaces[Epoch::Data].pending.max_data = true;
                     }
                 }
-                Frame::DataBlocked { offset } => {
+                Frame::DataBlocked(frame::DataBlocked(offset)) => {
                     debug!(offset, "peer claims to be blocked at connection level");
                 }
-                Frame::StreamDataBlocked { id, offset } => {
+                Frame::StreamDataBlocked(frame::StreamDataBlocked { id, offset }) => {
                     if id.initiator() == self.side.side() && id.dir() == Dir::Uni {
                         debug!("got STREAM_DATA_BLOCKED on send-only {}", id);
                         return Err(TransportError::STREAM_STATE_ERROR(
@@ -4050,7 +4059,7 @@ impl Connection {
                         offset, "peer claims to be blocked at stream level"
                     );
                 }
-                Frame::StreamsBlocked { dir, limit } => {
+                Frame::StreamsBlocked(frame::StreamsBlocked { dir, limit }) => {
                     if limit > MAX_STREAM_COUNT {
                         return Err(TransportError::FRAME_ENCODING_ERROR(
                             "unrepresentable stream limit",
@@ -4206,7 +4215,7 @@ impl Connection {
                         self.update_rem_cid(path_id);
                     }
                 }
-                Frame::NewToken(NewToken { token }) => {
+                Frame::NewToken(frame::NewToken { token }) => {
                     let ConnectionSide::Client {
                         token_store,
                         server_name,
@@ -4301,7 +4310,7 @@ impl Connection {
                             trace!("cannot abandon last remaining path, closing connection");
                             let reason = Close::Connection(frame::ConnectionClose {
                                 error_code: TransportErrorCode::PROTOCOL_VIOLATION,
-                                frame_type: Some(FrameType::PATH_ABANDON),
+                                frame_type: MaybeFrame::Known(FrameType::PathAbandon),
                                 reason: Bytes::from_static(b"cannot abandon last remaining path"),
                             });
                             self.close_inner(now, reason.clone());
@@ -4347,7 +4356,7 @@ impl Connection {
                         status: status_type,
                     }));
                 }
-                Frame::MaxPathId { max_path_id } => {
+                Frame::MaxPathId(frame::MaxPathId(max_path_id)) => {
                     let old_max = self.rem_max_path_id;
                     self.rem_max_path_id = self.rem_max_path_id.max(max_path_id);
                     if self.rem_max_path_id > old_max {
@@ -4362,7 +4371,7 @@ impl Connection {
                         ));
                     }
                 }
-                Frame::PathsBlocked { max_path_id } => {
+                Frame::PathsBlocked(frame::PathsBlocked(max_path_id)) => {
                     if max_path_id > self.local_max_path_id {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "PATHS_BLOCKED with path ID larger than announced max path ID",
@@ -4373,10 +4382,10 @@ impl Connection {
                         max_path_id: max_path_id,
                     }));
                 }
-                Frame::PathCidsBlocked {
+                Frame::PathCidsBlocked(frame::PathCidsBlocked {
                     path_id,
                     next_sequence,
-                } => {
+                }) => {
                     if path_id > self.local_max_path_id {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "PATH_CIDS_BLOCKED with path ID larger than announced max path ID",
@@ -4682,7 +4691,10 @@ impl Connection {
         let path_id_size_bound = if multipath { frame::MP_SIZE_BOUND } else { 0 };
 
         // PATH_ABANDON
-        while !path_exclusive_only && multipath && buf.remaining_mut() > PathAbandon::SIZE_BOUND {
+        while !path_exclusive_only
+            && multipath
+            && buf.remaining_mut() > frame::PathAbandon::SIZE_BOUND
+        {
             let (path_id, error_code) = match self.spaces[epoch].pending.path_abandons.iter().next()
             {
                 Some((&to_be_abandoned_path_id, &error_code))
@@ -4698,11 +4710,11 @@ impl Connection {
                 "PATH_ABANDON for path ID {} with error code {:?}",
                 path_id, error_code
             );
-            let abandon = PathAbandon {
+            frame::PathAbandon {
                 path_id,
                 error_code,
-            };
-            abandon.encode(buf);
+            }
+            .encode(buf);
             sent.retransmits
                 .get_or_create()
                 .path_abandons
@@ -4731,7 +4743,7 @@ impl Connection {
             && !path_exclusive_only
             && mem::replace(&mut space.pending.handshake_done, false)
         {
-            buf.write(FrameType::HANDSHAKE_DONE);
+            frame::HandshakeDone.encode(buf);
             sent.retransmits.get_or_create().handshake_done = true;
             // This is just a u8 counter and the frame is typically just sent once
             self.stats.frame_tx.handshake_done =
@@ -4739,19 +4751,18 @@ impl Connection {
         }
 
         // PATH_RESPONSE
-        if buf.remaining_mut() > 9 && epoch == Epoch::Data {
+        if buf.remaining_mut() > frame::PathResponse::SIZE_BOUND && epoch == Epoch::Data {
             if let Some(token) = data.path_responses.pop_on_path(data.addresses.remote) {
                 sent.non_retransmits = true;
                 sent.requires_padding = true;
                 trace!("PATH_RESPONSE {:08x}", token);
-                buf.write(FrameType::PATH_RESPONSE);
-                buf.write(token);
+                frame::PathResponse(token).encode(buf);
                 self.stats.frame_tx.path_response += 1;
             }
         }
 
         // PATH_CHALLENGE
-        if buf.remaining_mut() > 9 && epoch == Epoch::Data {
+        if buf.remaining_mut() > frame::PathChallenge::SIZE_BOUND && epoch == Epoch::Data {
             // Transmit challenges with every outgoing frame on an unvalidated path
             if let Some(token) = data.challenge {
                 // But only send a packet solely for that purpose at most once
@@ -4759,8 +4770,7 @@ impl Connection {
                 sent.non_retransmits = true;
                 sent.requires_padding = true;
                 trace!("PATH_CHALLENGE {:08x}", token);
-                buf.write(FrameType::PATH_CHALLENGE);
-                buf.write(token);
+                frame::PathChallenge(token).encode(buf);
                 self.stats.frame_tx.path_challenge += 1;
             }
         }
@@ -4768,7 +4778,7 @@ impl Connection {
         // PING
         if let Some(_) = pns.ping_pending.get(&path_id) {
             trace!("PING");
-            buf.write(FrameType::PING);
+            frame::Ping.encode(buf);
             sent.non_retransmits = true;
             self.stats.frame_tx.ping += 1;
             pns.ping_pending.remove(&path_id);
@@ -4777,7 +4787,7 @@ impl Connection {
         // IMMEDIATE_ACK
         if mem::replace(&mut pns.immediate_ack_pending, false) {
             trace!("IMMEDIATE_ACK");
-            buf.write(FrameType::IMMEDIATE_ACK);
+            frame::ImmediateAck.encode(buf);
             sent.non_retransmits = true;
             self.stats.frame_tx.immediate_ack += 1;
         }
@@ -4838,7 +4848,7 @@ impl Connection {
 
             trace!(?max_ack_delay, "ACK_FREQUENCY");
 
-            AckFrequency {
+            frame::AckFrequency {
                 sequence: sequence_number,
                 ack_eliciting_threshold: config.ack_eliciting_threshold,
                 request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
@@ -4947,8 +4957,7 @@ impl Connection {
                 space.pending.max_path_id = false;
                 trace!(val = %self.local_max_path_id, "MAX_PATH_ID");
 
-                buf.write(FrameType::MAX_PATH_ID);
-                buf.write(self.local_max_path_id);
+                frame::MaxPathId(self.local_max_path_id).encode(buf);
                 sent.retransmits.get_or_create().max_path_id = true;
                 self.stats.frame_tx.max_path_id += 1;
             }
@@ -4958,8 +4967,7 @@ impl Connection {
                 space.pending.paths_blocked = false;
                 trace!(val = %self.rem_max_path_id, "PATHS_BLOCKED");
 
-                buf.write(FrameType::PATHS_BLOCKED);
-                buf.write(self.rem_max_path_id);
+                frame::PathsBlocked(self.rem_max_path_id).encode(buf);
                 sent.retransmits.get_or_create().paths_blocked = true;
                 self.stats.frame_tx.paths_blocked += 1;
             }
@@ -4981,9 +4989,11 @@ impl Connection {
                     next_sequence = next_sequence,
                     "PATH_CIDS_BLOCKED"
                 );
-                buf.write(FrameType::PATH_CIDS_BLOCKED);
-                buf.write(blocked_path_id);
-                buf.write_var(next_sequence);
+                frame::PathCidsBlocked {
+                    path_id: blocked_path_id,
+                    next_sequence,
+                }
+                .encode(buf);
                 sent.retransmits
                     .get_or_create()
                     .path_cids_blocked
@@ -4994,7 +5004,7 @@ impl Connection {
 
         // NEW_CONNECTION_ID or PATH_NEW_CONNECTION_ID if multipath is enabled
         while !path_exclusive_only
-            && buf.remaining_mut() > path_id_size_bound + NewConnectionId::SIZE_BOUND
+            && buf.remaining_mut() > path_id_size_bound + frame::NewConnectionId::SIZE_BOUND
         {
             let issued = match space.pending.new_cids.pop() {
                 Some(x) => x,
@@ -5020,7 +5030,7 @@ impl Connection {
                 // A NEW_CONNECTION_ID was issued for a path with no CID state, ignore it
                 continue;
             };
-            NewConnectionId {
+            frame::NewConnectionId {
                 path_id: multipath.then_some(issued.path_id),
                 sequence: issued.sequence,
                 retire_prior_to,
@@ -5038,7 +5048,7 @@ impl Connection {
 
         // RETIRE_CONNECTION_ID or PATH_RETIRE_CONNECTION_ID if multipath is enabled
         while !path_exclusive_only
-            && buf.remaining_mut() > path_id_size_bound + RetireConnectionId::SIZE_BOUND
+            && buf.remaining_mut() > path_id_size_bound + frame::RetireConnectionId::SIZE_BOUND
         {
             let ret = match space.pending.retire_cids.pop() {
                 Some(x) => x,
@@ -5050,7 +5060,7 @@ impl Connection {
                 "RETIRE_CONNECTION_ID"
             };
             trace!(path_id = %ret.0, sequence = ret.1, frame_name);
-            RetireConnectionId {
+            frame::RetireConnectionId {
                 path_id: multipath.then_some(ret.0),
                 sequence: ret.1,
             }
@@ -5066,7 +5076,7 @@ impl Connection {
         // DATAGRAM
         let mut sent_datagrams = false;
         while !path_exclusive_only
-            && buf.remaining_mut() > Datagram::SIZE_BOUND
+            && buf.remaining_mut() > frame::Datagram::SIZE_BOUND
             && epoch == Epoch::Data
         {
             match self.datagrams.write(buf) {
@@ -5113,7 +5123,7 @@ impl Connection {
                     },
                     &mut self.rng,
                 );
-                let new_token = NewToken {
+                let new_token = frame::NewToken {
                     token: token.encode(&*server_config.token_key).into(),
                 };
 
@@ -5205,15 +5215,15 @@ impl Connection {
             delay_micros
         );
 
-        frame::Ack::encode(
+        Ack::encoder(
             multipath.then_some(path_id),
             delay as _,
             pns.pending_acks.ranges(),
             ecn,
             #[cfg(feature = "recv-ts")]
             recv_timestamps,
-            buf,
-        );
+        )
+        .encode(buf);
 
         if multipath {
             self.stats.frame_tx.path_acks += 1;
@@ -5276,7 +5286,7 @@ impl Connection {
         trace!("negotiated max idle timeout {:?}", self.idle_timeout);
         let path_id = PathId::INITIAL;
         if let Some(ref info) = params.preferred_address {
-            self.paths.get_mut(path_id).expect("no initial path to set params").rem_cid.insert(NewConnectionId {
+            self.paths.get_mut(path_id).expect("no initial path to set params").rem_cid.insert(frame::NewConnectionId {
                 path_id: Some(path_id), // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-2.2-3
                 sequence: 1,
                 id: info.connection_id,

@@ -2685,7 +2685,8 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
     assert_eq!(pair.client.captured_packets.len(), 1);
     let mut frames = frame::Iter::new(
         pair.client.captured_packets.remove(0).into(),
-        cfg!(feature = "recv-ts"),
+        #[cfg(feature = "recv-ts")]
+        true,
     )
     .unwrap()
     .collect::<Result<Vec<_>, _>>()
