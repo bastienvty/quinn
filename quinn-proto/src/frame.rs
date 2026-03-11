@@ -323,6 +323,36 @@ impl Frame {
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(*self, Self::Ack(_) | Self::Padding | Self::Close(_))
     }
+
+    pub(crate) fn is_probing(&self) -> bool {
+        matches!(
+            *self,
+            Self::Padding
+                | Self::PathChallenge(_)
+                | Self::PathResponse(_)
+                | Self::NewConnectionId(_)
+        )
+    }
+
+    pub(crate) fn is_multipath(&self) -> bool {
+        matches!(
+            *self,
+            Self::Ack(Ack {
+                path_id: Some(_),
+                ..
+            }) | Self::NewConnectionId(NewConnectionId {
+                path_id: Some(_),
+                ..
+            }) | Self::RetireConnectionId(RetireConnectionId {
+                path_id: Some(_),
+                ..
+            }) | Self::PathAbandon { .. }
+                | Self::PathStatus { .. }
+                | Self::MaxPathId { .. }
+                | Self::PathsBlocked { .. }
+                | Self::PathCidsBlocked { .. }
+        )
+    }
 }
 
 #[derive(derive_more::Display)]

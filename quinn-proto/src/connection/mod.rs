@@ -2186,8 +2186,8 @@ impl Connection {
                 .rate_sampler
                 .update(now, packet, &info);
 
-            #[cfg(feature = "recv-ts")]
             // skip timestamps that are not for newly acked packet
+            #[cfg(feature = "recv-ts")]
             let recv_ts = loop {
                 let Some((pn, ts)) = &next_ts else {
                     break None;
@@ -3803,6 +3803,12 @@ impl Connection {
             let _guard = span.as_ref().map(|x| x.enter());
             ack_eliciting |= frame.is_ack_eliciting();
 
+            if frame.is_multipath() && packet.header.epoch() != Epoch::Data {
+                return Err(TransportError::PROTOCOL_VIOLATION(
+                    "Multipath-specific frames MUST only be sent in 1-RTT packets",
+                ));
+            }
+
             // Process frames
             match frame {
                 Frame::Padding | Frame::Ping => {}
@@ -3849,9 +3855,11 @@ impl Connection {
         packet: Packet,
     ) -> Result<(), TransportError> {
         let payload = packet.payload.freeze();
-        let mut is_probing_packet = true;
+        let mut is_non_probing = false;
+        let mut ack_eliciting = false;
         let mut close = None;
         let payload_len = payload.len();
+
         let stats = &mut self
             .paths
             .get_mut(path_id)
@@ -3859,7 +3867,7 @@ impl Connection {
             .stats;
         stats.received_packets += 1;
         stats.received_bytes += payload_len as u64;
-        let mut ack_eliciting = false;
+
         #[cfg(feature = "recv-ts")]
         let ack_has_timestamps =
             self.peer_params.max_receive_timestamps_per_ack.is_some() && packet.header.is_1rtt();
@@ -3871,7 +3879,6 @@ impl Connection {
             #[cfg(feature = "recv-ts")]
             ack_has_timestamps,
         )? {
-            let mut is_multipath_frame = false;
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -3909,32 +3916,9 @@ impl Connection {
             }
             ack_eliciting |= frame.is_ack_eliciting();
 
-            // Check whether this could be a probing packet
-            match frame {
-                Frame::Padding
-                | Frame::PathChallenge(_)
-                | Frame::PathResponse(_)
-                | Frame::NewConnectionId(_) => {}
-                _ => {
-                    is_probing_packet = false;
-                }
-            }
-
-            match frame {
-                Frame::Ack(ref ack) if ack.path_id.is_some() => is_multipath_frame = true,
-                Frame::NewConnectionId(ref new_cid) if new_cid.path_id.is_some() => {
-                    is_multipath_frame = true
-                }
-                Frame::RetireConnectionId(ref retire_cid) if retire_cid.path_id.is_some() => {
-                    is_multipath_frame = true
-                }
-                Frame::PathAbandon(_)
-                | Frame::PathStatus(_)
-                | Frame::MaxPathId { .. }
-                | Frame::PathsBlocked { .. }
-                | Frame::PathCidsBlocked { .. } => is_multipath_frame = true,
-                _ => {}
-            }
+            // Check whether this could be a probing packet and multipath frame
+            is_non_probing |= !frame.is_probing();
+            let is_multipath_frame = frame.is_multipath();
 
             if is_multipath_frame && packet.header.is_0rtt() {
                 return Err(TransportError::PROTOCOL_VIOLATION(
@@ -4470,7 +4454,7 @@ impl Connection {
         let path = self.paths.get_mut(path_id).unwrap();
         let addresses = path.data.active().unwrap().addresses;
         let pns = path.pns_mut(Epoch::Data);
-        if remote != addresses.remote && !is_probing_packet && number == pns.rx_packet {
+        if remote != addresses.remote && is_non_probing && number == pns.rx_packet {
             let ConnectionSide::Server { ref server_config } = self.side else {
                 panic!("packets from unknown remote should be dropped by clients");
             };
@@ -4483,7 +4467,7 @@ impl Connection {
             self.update_rem_cid(path_id);
             self.spin = false;
         } else if local != addresses.local
-            && !is_probing_packet
+            && is_non_probing
             && number == pns.rx_packet
             && self.side.is_client()
         {
