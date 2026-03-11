@@ -781,10 +781,17 @@ fn decode_recv(
         _ => unreachable!(),
     };
 
+    let dscp = if ecn_bits >> 2 != 0 {
+        Some(ecn_bits >> 2)
+    } else {
+        None
+    };
+
     RecvMeta {
         len,
         stride,
         addr,
+        dscp,
         ecn: EcnCodepoint::from_bits(ecn_bits),
         dst_ip,
     }
