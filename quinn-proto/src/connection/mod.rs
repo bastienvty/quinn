@@ -444,6 +444,15 @@ impl Connection {
                 &self.config,
                 path_id,
             );
+            #[cfg(feature = "recv-ts")]
+            if let Some(max) = self.peer_params.max_receive_timestamps_per_ack {
+                data.ack_timestamp_builder.get_or_insert_with(|| {
+                    let shift = TransportParameters::default()
+                        .receive_timestamps_exponent
+                        .into_inner();
+                    ack_recv_timestamp::AckTimestampBuilder::new(shift, max.into_inner())
+                });
+            }
             data.challenge = Some(self.rng.random());
             data.challenge_pending = true;
 
