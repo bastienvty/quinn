@@ -211,8 +211,6 @@ pub struct Connection {
     //
     // Congestion Control
     //
-    /// Whether the most recently received packet had an ECN codepoint set
-    receiving_ecn: bool,
     /// Number of packets authenticated
     total_authed_packets: u64,
     /// Whether the connection is in a state where no application data can be sent
@@ -349,7 +347,6 @@ impl Connection {
             )),
 
             app_limited: false,
-            receiving_ecn: false,
             total_authed_packets: 0,
 
             streams: StreamsState::new(
@@ -2844,8 +2841,10 @@ impl Connection {
         self.reset_keep_alive(now);
         self.reset_idle_timeout(now, epoch);
         self.permit_idle_reset = true;
-        self.receiving_ecn |= ecn.is_some();
-        let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
+        // safe: we know for sure the path exists if we're processing a packet for it
+        let path = self.paths.get_mut(path_id).unwrap();
+        path.receiving_ecn |= ecn.is_some();
+        let pns = path.pns_mut(epoch);
         if let Some(x) = ecn {
             pns.ecn_counters += x;
 
@@ -5041,11 +5040,11 @@ impl Connection {
                 }
             });
 
-        let pns = self
+        let path = self
             .paths
             .get(path_id)
-            .expect("populate_acks called with nonexistent path")
-            .pns(epoch);
+            .expect("populate_acks called with nonexistent path");
+        let pns = path.pns(epoch);
         let ranges = pns.pending_acks.ranges();
         debug_assert!(!ranges.is_empty());
 
@@ -5054,7 +5053,7 @@ impl Connection {
             self.spaces[epoch].crypto.is_some(),
             "tried to send ACK in 0-RTT"
         );
-        let ecn = if self.receiving_ecn {
+        let ecn = if path.receiving_ecn {
             Some(&pns.ecn_counters)
         } else {
             None

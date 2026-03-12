@@ -118,6 +118,8 @@ pub(super) struct PathState {
     space: PathSpace,
     pub(super) data: PathDataState,
     pub(super) prev: Option<(ConnectionId, PathData)>,
+    /// Whether the most recently received packet had an ECN codepoint set for this path
+    pub(super) receiving_ecn: bool,
     /// Incremented every time we see a new path
     ///
     /// Stored separately from `path.generation` to account for aborted migrations
@@ -147,6 +149,7 @@ impl PathState {
                 None => PathDataState::Pending,
             },
             prev: None,
+            receiving_ecn: false,
             migration_counter: 0,
             stateless_reset_token: None,
             stats: PathStats::default(),

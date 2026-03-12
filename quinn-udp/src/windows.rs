@@ -377,7 +377,10 @@ fn send(socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
         }
     }
 
-    // TODO: add support for dscp
+    // TODO: add support for DSCP. Seems that IP_TOS is no longer supported
+    // https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options
+    // Would need to use QOS API instead, overkill/possible?
+
     // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
     let ecn = transmit.ecn.map_or(0, |x| x as c_int);
     // True for IPv4 or IPv4-Mapped IPv6

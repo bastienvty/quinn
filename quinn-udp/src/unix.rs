@@ -812,6 +812,7 @@ fn decode_recv(
         _ => unreachable!(),
     };
 
+    #[cfg(test)]
     let dscp = if ecn_bits >> 2 != 0 {
         Some(ecn_bits >> 2)
     } else {
@@ -822,6 +823,7 @@ fn decode_recv(
         len,
         stride,
         addr,
+        #[cfg(test)]
         dscp,
         ecn: EcnCodepoint::from_bits(ecn_bits),
         dst: dst_ip.map(|ip| SocketAddr::new(ip, local_port)),
@@ -1102,5 +1104,64 @@ const OPTION_ON: libc::c_int = 1;
 mod gro {
     pub(super) fn gro_segments() -> usize {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::IoSliceMut,
+        net::{Ipv4Addr, Ipv6Addr, UdpSocket},
+        slice,
+    };
+
+    use socket2::Socket;
+
+    use super::*;
+
+    fn test_dscp_send_recv(send: &Socket, recv: &Socket) {
+        let send_state = UdpSocketState::new(send.into()).unwrap();
+        let recv_state = UdpSocketState::new(recv.into()).unwrap();
+        recv.set_nonblocking(false).unwrap();
+
+        for dscp in 1..0x3fu8 {
+            let transmit = Transmit {
+                destination: recv.local_addr().unwrap().as_socket().unwrap(),
+                dscp: Some(dscp),
+                ecn: None,
+                contents: b"hello",
+                segment_size: None,
+                src_ip: None,
+            };
+
+            send_state.try_send(send.into(), &transmit).unwrap();
+
+            let mut buf = [0u8; 1024];
+            let mut meta = RecvMeta::default();
+            let n = recv_state
+                .recv(
+                    recv.into(),
+                    &mut [IoSliceMut::new(&mut buf)],
+                    slice::from_mut(&mut meta),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(&buf[..meta.len], b"hello");
+            assert_eq!(meta.dscp, transmit.dscp);
+        }
+    }
+
+    #[test]
+    fn dscp_v4() {
+        let send = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let recv = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        test_dscp_send_recv(&send, &recv);
+    }
+
+    #[test]
+    fn dscp_v6() {
+        let send = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+        let recv = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+        test_dscp_send_recv(&send, &recv);
     }
 }

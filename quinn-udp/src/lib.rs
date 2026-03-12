@@ -109,6 +109,7 @@ pub struct RecvMeta {
     /// [`len`]: RecvMeta::len
     pub stride: usize,
     /// The DSCP for the datagram(s) in the buffer
+    #[cfg(test)]
     pub dscp: Option<u8>,
     /// The Explicit Congestion Notification bits for the datagram(s) in the buffer
     pub ecn: Option<EcnCodepoint>,
@@ -126,6 +127,7 @@ impl Default for RecvMeta {
             addr: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
             len: 0,
             stride: 0,
+            #[cfg(test)]
             dscp: None,
             ecn: None,
             dst: None,
