@@ -341,7 +341,7 @@ impl<'a> Transmitter<'a> {
         Some(Transmit {
             source: path_data.addresses.local,
             destination,
-            dscp,
+            dscp: path_data.dscp.or(dscp),
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
             size: transmit.len(),
             segment_size: match transmit.num_datagrams() {
@@ -492,6 +492,7 @@ impl<'a> Transmitter<'a> {
             if builder.buf.num_datagrams() == 1 {
                 let path_data = self.conn.path_data_mut(path_id);
                 let local = path_data.addresses.local;
+                let dscp = path_data.dscp;
                 if let Some((token, remote)) = path_data
                     .path_responses
                     .pop_off_path(path_data.addresses.remote)
@@ -507,7 +508,7 @@ impl<'a> Transmitter<'a> {
                     return Some(Transmit {
                         source: local,
                         destination: remote,
-                        dscp: self.conn.dscp,
+                        dscp: dscp.or(self.conn.dscp),
                         ecn: None,
                         size: buf.len(),
                         segment_size: None,
@@ -601,7 +602,7 @@ impl<'a> Transmitter<'a> {
         Some(Transmit {
             source: path_data.addresses.local,
             destination,
-            dscp,
+            dscp: path_data.dscp.or(dscp),
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
             size: transmit.len(),
             segment_size: match transmit.num_datagrams() {
@@ -746,6 +747,7 @@ impl<'a> Transmitter<'a> {
             if builder.buf.num_datagrams() == 1 {
                 let path_data = self.conn.path_data_mut(path_id);
                 let local = path_data.addresses.local;
+                let dscp = path_data.dscp;
                 if let Some((token, remote)) = path_data
                     .path_responses
                     .pop_off_path(path_data.addresses.remote)
@@ -761,7 +763,7 @@ impl<'a> Transmitter<'a> {
                     return Some(Transmit {
                         source: local,
                         destination: remote,
-                        dscp: self.conn.dscp,
+                        dscp: dscp.or(self.conn.dscp),
                         ecn: None,
                         size: buf.len(),
                         segment_size: None,
@@ -855,7 +857,7 @@ impl<'a> Transmitter<'a> {
         Some(Transmit {
             source: path_data.addresses.local,
             destination,
-            dscp,
+            dscp: path_data.dscp.or(dscp),
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
             size: transmit.len(),
             segment_size: match transmit.num_datagrams() {
@@ -1014,7 +1016,7 @@ impl<'a> Transmitter<'a> {
         Some(Transmit {
             source: path_data.addresses.local,
             destination: path_data.addresses.remote,
-            dscp,
+            dscp: path_data.dscp.or(dscp),
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
             size: transmit.len(),
             segment_size: None,

@@ -470,164 +470,10 @@ impl Connection {
         }
     }
 
-    /// Returns the current [`PathStatusType`] of a path
-    pub fn path_status(&self, path_id: PathId) -> Result<PathStatusType, ClosePathError> {
-        self.path(path_id)
-            .map(|path| path.path_status.local_status())
-            .ok_or(ClosePathError::AlreadyClosed)
-    }
-
-    /// Sets the current [`PathStatusType`] of a path
-    ///
-    /// Should never be called if multipath is not enabled.
-    /// Returns the previous status on success.
-    pub fn set_path_status(
-        &mut self,
-        path_id: PathId,
-        status: PathStatusType,
-    ) -> Result<PathStatusType, ClosePathError> {
-        match self
-            .path_mut(path_id)
-            .map(|path| path.path_status.set_local_status(status))
-        {
-            Some(prev_status) => {
-                self.spaces[Epoch::Data]
-                    .pending
-                    .path_status_updates
-                    .insert(path_id);
-                Ok(prev_status)
-            }
-            None => Err(ClosePathError::AlreadyClosed),
-        }
-    }
-
-    /// Returns the current remote [`PathStatusType`] of a path
-    pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatusType> {
-        self.path(path_id)
-            .map(|path| path.path_status.remote_status())?
-    }
-
-    /// Opens a new path
-    pub fn open_path(
-        &mut self,
-        local: SocketAddr,
-        remote: SocketAddr,
-        now: Instant,
-    ) -> Result<PathId, PathError> {
-        if !self.multipath_enabled() {
-            return Err(PathError::MultipathNotNegotiated);
-        }
-        if self.side.is_server() {
-            return Err(PathError::ServerNotAllowed);
-        }
-
-        // Find the first Pending path (CIDs allocated but not yet opened)
-        let path_id = self
-            .paths
-            .iter()
-            .find_map(|(id, p)| matches!(p.data, PathDataState::Pending).then_some(id));
-
-        let path_id = match path_id {
-            Some(id) if Some(id) <= self.negotiated_max_path_id() => id,
-            id => {
-                let next = id
-                    .or_else(|| self.paths.keys().last().map(|id| id.next()))
-                    .ok_or(PathError::NotFound)?;
-                let err =
-                    MaxPathIdError::compare(next, self.local_max_path_id, self.rem_max_path_id);
-                if matches!(err, MaxPathIdError::Both | MaxPathIdError::Remote) {
-                    self.spaces[Epoch::Data].pending.paths_blocked = true;
-                }
-                return Err(PathError::MaxPathIdReached(err));
-            }
-        };
-
-        if self
-            .paths
-            .get(path_id)
-            .and_then(|p| p.rem_cid.active())
-            .is_none()
-        {
-            self.spaces[Epoch::Data]
-                .pending
-                .path_cids_blocked
-                .insert(path_id);
-            return Err(PathError::RemoteCidsExhausted);
-        }
-
-        self.ensure_path(path_id, local, remote, now, None);
-
-        Ok(path_id)
-    }
-
-    /// Sets the local address of a path
-    pub fn set_path_local_address(
-        &mut self,
-        path_id: PathId,
-        local: SocketAddr,
-    ) -> Result<(), PathError> {
-        if !self.multipath_enabled() {
-            return Err(PathError::MultipathNotNegotiated);
-        }
-        // TODO(@bastienvty): handle conversion errors better
-        let path = self.paths.get_mut(path_id).ok_or(PathError::NotFound)?;
-        path.data
-            .active_mut()
-            .ok_or(PathError::NotFound)?
-            .addresses
-            .local = local;
-        Ok(())
-    }
-
     fn active_paths(&self) -> impl Iterator<Item = (PathId, &PathData)> {
         self.paths
             .iter()
             .filter_map(|(id, p)| Some((id, p.data.active()?)))
-    }
-
-    /// List of currently active paths
-    pub fn paths(&self) -> Vec<PathId> {
-        self.active_paths().map(|(id, _)| id).collect()
-    }
-
-    /// Closes a path
-    ///
-    /// Should never be called if multipath is not enabled or it will simply return `Ok(())`.
-    pub fn close_path(&mut self, now: Instant, path_id: PathId) -> Result<(), ClosePathError> {
-        self.close_path_inner(now, path_id, TransportErrorCode::APPLICATION_ABANDON_PATH)
-    }
-
-    fn close_path_inner(
-        &mut self,
-        now: Instant,
-        path_id: PathId,
-        error_code: TransportErrorCode,
-    ) -> Result<(), ClosePathError> {
-        if !self.multipath_enabled() {
-            return Ok(());
-        }
-
-        if self.abandoned_paths.contains(&path_id) || Some(path_id) > self.negotiated_max_path_id()
-        {
-            return Err(ClosePathError::AlreadyClosed);
-        }
-
-        if self.active_paths().count() < 2 && self.path(path_id).is_some() {
-            return Err(ClosePathError::LastPath);
-        }
-
-        self.spaces[Epoch::Data]
-            .pending
-            .path_abandons
-            .insert(path_id, error_code);
-        self.abandoned_paths.push(path_id);
-
-        self.timers.set(
-            Timer::PerPath(path_id, PathTimer::AbandonConfirm),
-            now + 3 * self.pto_max_path(Epoch::Data),
-        );
-
-        Ok(())
     }
 
     /// Returns the next time at which `handle_timeout` should be called
@@ -1021,6 +867,7 @@ impl Connection {
             if epoch == Epoch::Data && builder.buf.num_datagrams() == 1 {
                 let path_data = self.path_data_mut(path_id);
                 let local = path_data.addresses.local;
+                let dscp = path_data.dscp;
                 if let Some((token, remote)) = path_data
                     .path_responses
                     .pop_off_path(path_data.addresses.remote)
@@ -1041,7 +888,7 @@ impl Connection {
                     return Some(Transmit {
                         source: local,
                         destination: remote,
-                        dscp: self.dscp,
+                        dscp: dscp.or(self.dscp),
                         ecn: None,
                         size: buf.len(),
                         segment_size: None,
@@ -1238,7 +1085,7 @@ impl Connection {
         Some(Transmit {
             source: path_data.addresses.local,
             destination,
-            dscp,
+            dscp: path_data.dscp.or(dscp),
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
             size: transmit.len(),
             segment_size: match transmit.num_datagrams() {
@@ -1370,6 +1217,7 @@ impl Connection {
             .expect("previous path challenge pending without token");
         let destination = prev_path.addresses.remote;
         let source = prev_path.addresses.local;
+        let dscp = prev_path.dscp;
         debug_assert_eq!(
             self.highest_epoch,
             Epoch::Data,
@@ -1403,7 +1251,7 @@ impl Connection {
         Some(Transmit {
             source,
             destination,
-            dscp: self.dscp,
+            dscp: dscp.or(self.dscp),
             ecn: None,
             size: buf.len(),
             segment_size: None,
@@ -1880,19 +1728,191 @@ impl Connection {
             .then(|| self.local_max_path_id.min(self.rem_max_path_id))
     }
 
+    /// Returns the current [`PathStatusType`] of a path
+    pub fn path_status(&self, path_id: PathId) -> Result<PathStatusType, ClosePathError> {
+        self.path(path_id)
+            .map(|path| path.path_status.local_status())
+            .ok_or(ClosePathError::AlreadyClosed)
+    }
+
+    /// Sets the current [`PathStatusType`] of a path
+    ///
+    /// Should never be called if multipath is not enabled.
+    /// Returns the previous status on success.
+    pub fn set_path_status(
+        &mut self,
+        path_id: PathId,
+        status: PathStatusType,
+    ) -> Result<PathStatusType, ClosePathError> {
+        match self
+            .path_mut(path_id)
+            .map(|path| path.path_status.set_local_status(status))
+        {
+            Some(prev_status) => {
+                self.spaces[Epoch::Data]
+                    .pending
+                    .path_status_updates
+                    .insert(path_id);
+                Ok(prev_status)
+            }
+            None => Err(ClosePathError::AlreadyClosed),
+        }
+    }
+
+    /// Returns the current remote [`PathStatusType`] of a path
+    pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatusType> {
+        self.path(path_id)
+            .map(|path| path.path_status.remote_status())?
+    }
+
+    /// Sets the DSCP value of a path.
+    pub fn set_path_dscp(&mut self, path_id: PathId, dscp: u8) -> Result<(), PathError> {
+        let path = self.paths.get_mut(path_id).ok_or(PathError::NotFound)?;
+        let data = path.data.active_mut().ok_or(PathError::Pending)?;
+        data.dscp = Some(dscp);
+        Ok(())
+    }
+
+    /// Returns the DSCP value of a path.
+    ///
+    /// If the path doesn't have a DSCP value, returns the connection-level DSCP value.
+    pub fn path_dscp(&self, path_id: PathId) -> Option<u8> {
+        self.path(path_id)?.dscp.or(self.dscp)
+    }
+
+    /// Opens a new path
+    pub fn open_path(
+        &mut self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        now: Instant,
+    ) -> Result<PathId, PathError> {
+        if !self.multipath_enabled() {
+            return Err(PathError::MultipathNotNegotiated);
+        }
+        if self.side.is_server() {
+            return Err(PathError::ServerNotAllowed);
+        }
+
+        // Find the first Pending path (CIDs allocated but not yet opened)
+        let path_id = self
+            .paths
+            .iter()
+            .find_map(|(id, p)| matches!(p.data, PathDataState::Pending).then_some(id));
+
+        let path_id = match path_id {
+            Some(id) if Some(id) <= self.negotiated_max_path_id() => id,
+            id => {
+                let next = id
+                    .or_else(|| self.paths.keys().last().map(|id| id.next()))
+                    .ok_or(PathError::NotFound)?;
+                let err =
+                    MaxPathIdError::compare(next, self.local_max_path_id, self.rem_max_path_id);
+                if matches!(err, MaxPathIdError::Both | MaxPathIdError::Remote) {
+                    self.spaces[Epoch::Data].pending.paths_blocked = true;
+                }
+                return Err(PathError::MaxPathIdReached(err));
+            }
+        };
+
+        if self
+            .paths
+            .get(path_id)
+            .and_then(|p| p.rem_cid.active())
+            .is_none()
+        {
+            self.spaces[Epoch::Data]
+                .pending
+                .path_cids_blocked
+                .insert(path_id);
+            return Err(PathError::RemoteCidsExhausted);
+        }
+
+        self.ensure_path(path_id, local, remote, now, None);
+
+        Ok(path_id)
+    }
+
+    /// Closes a path
+    ///
+    /// Should never be called if multipath is not enabled or it will simply return `Ok(())`.
+    pub fn close_path(&mut self, now: Instant, path_id: PathId) -> Result<(), ClosePathError> {
+        self.close_path_inner(now, path_id, TransportErrorCode::APPLICATION_ABANDON_PATH)
+    }
+
+    fn close_path_inner(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        error_code: TransportErrorCode,
+    ) -> Result<(), ClosePathError> {
+        if !self.multipath_enabled() {
+            return Ok(());
+        }
+
+        if self.abandoned_paths.contains(&path_id) || Some(path_id) > self.negotiated_max_path_id()
+        {
+            return Err(ClosePathError::AlreadyClosed);
+        }
+
+        if self.active_paths().count() < 2 && self.path(path_id).is_some() {
+            return Err(ClosePathError::LastPath);
+        }
+
+        self.spaces[Epoch::Data]
+            .pending
+            .path_abandons
+            .insert(path_id, error_code);
+        self.abandoned_paths.push(path_id);
+
+        self.timers.set(
+            Timer::PerPath(path_id, PathTimer::AbandonConfirm),
+            now + 3 * self.pto_max_path(Epoch::Data),
+        );
+
+        Ok(())
+    }
+
+    /// Sets the local address of a path
+    pub fn set_path_local_address(
+        &mut self,
+        path_id: PathId,
+        local: SocketAddr,
+    ) -> Result<(), PathError> {
+        if !self.multipath_enabled() {
+            return Err(PathError::MultipathNotNegotiated);
+        }
+        // TODO(@bastienvty): handle conversion errors better
+        let path = self.paths.get_mut(path_id).ok_or(PathError::NotFound)?;
+        path.data
+            .active_mut()
+            .ok_or(PathError::Pending)?
+            .addresses
+            .local = local;
+        Ok(())
+    }
+
+    /// List of currently active paths
+    pub fn paths(&self) -> Vec<PathId> {
+        self.active_paths().map(|(id, _)| id).collect()
+    }
+
     /// The remote socket address for a path, or the first available path if none specified
     ///
     /// If `path_id` is `None`, returns the remote address of the first available path.
     /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
+    /// If the path exists but is pending, returns [`Err`]`(`[`PathError::Pending`]`)`.
     pub fn remote_address(&self, path_id: Option<PathId>) -> Result<SocketAddr, PathError> {
         match path_id {
-            // TODO(@bastienvty): use a better error name than NotFound
-            Some(path) => self
-                .paths
-                .get(path)
-                .and_then(|p| p.data.active())
-                .map(|d| d.addresses.remote)
-                .ok_or(PathError::NotFound),
+            Some(id) => {
+                let path = self.paths.get(id).ok_or(PathError::NotFound)?;
+                Ok(path
+                    .data
+                    .active()
+                    .ok_or(PathError::Pending)?
+                    .addresses
+                    .remote)
+            }
             // safe: a connection always has at least one active path, otherwise it would have been closed
             None => Ok(self.active_paths().next().unwrap().1.addresses.remote),
         }
@@ -1901,15 +1921,19 @@ impl Connection {
     /// The local socket address for a path, or the first available path if none specified
     ///
     /// If `path_id` is `None`, returns the local address of the first available path.
-    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`).
+    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
+    /// If the path exists but is pending, returns [`Err`]`(`[`PathError::Pending`]`)`.
     pub fn local_address(&self, path_id: Option<PathId>) -> Result<SocketAddr, PathError> {
         match path_id {
-            Some(id) => self
-                .paths
-                .get(id)
-                .and_then(|p| p.data.active())
-                .map(|d| d.addresses.local)
-                .ok_or(PathError::NotFound),
+            Some(id) => {
+                let path = self.paths.get(id).ok_or(PathError::NotFound)?;
+                Ok(path
+                    .data
+                    .active()
+                    .ok_or(PathError::Pending)?
+                    .addresses
+                    .local)
+            }
             // Safe, there is always at least one path
             None => Ok(self.active_paths().next().unwrap().1.addresses.local),
         }
@@ -1918,15 +1942,14 @@ impl Connection {
     /// Current best estimate of this connection's latency (round-trip-time)
     ///
     /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
+    /// If the path exists but is pending, returns [`Err`]`(`[`PathError::Pending`]`)`.
     /// If `path_id` is `None`, returns the minimum RTT among all available paths.
     pub fn rtt(&self, path_id: Option<PathId>) -> Result<Duration, PathError> {
         match path_id {
-            Some(id) => self
-                .paths
-                .get(id)
-                .and_then(|p| p.data.active())
-                .map(|d| d.rtt.get())
-                .ok_or(PathError::NotFound),
+            Some(id) => {
+                let path = self.paths.get(id).ok_or(PathError::NotFound)?;
+                Ok(path.data.active().ok_or(PathError::Pending)?.rtt.get())
+            }
             None => Ok(self
                 .active_paths()
                 .map(|(_, d)| d.rtt.get())
@@ -1938,15 +1961,19 @@ impl Connection {
     /// Current state of this connection's congestion controller, for debugging purposes
     ///
     /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
+    /// If the path exists but is pending, returns [`Err`]`(`[`PathError::Pending`]`)`.
     /// If `path_id` is `None`, returns the congestion state of the first available path.
     pub fn congestion_state(&self, path_id: Option<PathId>) -> Result<&dyn Controller, PathError> {
         match path_id {
-            Some(id) => self
-                .paths
-                .get(id)
-                .and_then(|p| p.data.active())
-                .map(|d| d.congestion.as_ref())
-                .ok_or(PathError::NotFound),
+            Some(id) => {
+                let path = self.paths.get(id).ok_or(PathError::NotFound)?;
+                Ok(path
+                    .data
+                    .active()
+                    .ok_or(PathError::Pending)?
+                    .congestion
+                    .as_ref())
+            }
             // safe: a connection always has at least one active path
             None => Ok(self.active_paths().next().unwrap().1.congestion.as_ref()),
         }

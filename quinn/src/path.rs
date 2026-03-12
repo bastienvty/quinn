@@ -96,7 +96,35 @@ impl Path {
             .ping_on_path(self.id);
     }
 
-    /// Close this path.
+    /// The DSCP value of this path, if any.
+    ///
+    /// This is the value that will be used for outgoing packets on this path.
+    /// It may be `None` if the application did not specify a DSCP value or if
+    /// the path has not yet been validated.
+    ///
+    /// If no DSCP value is set for this path, the connection-level DSCP value
+    /// (if any) will be used instead.
+    pub fn dscp(&self) -> Option<u8> {
+        self.conn
+            .state
+            .lock("get_path_dscp")
+            .inner
+            .path_dscp(self.id)
+    }
+
+    /// Set the DSCP value for this path.
+    ///
+    /// This will affect the DSCP value used for outgoing packets on this path.
+    /// It will not affect the DSCP value of already-sent packets or the DSCP value used for other paths.
+    pub fn set_dscp(&self, dscp: u8) -> Result<(), PathError> {
+        self.conn
+            .state
+            .lock("set_path_dscp")
+            .inner
+            .set_path_dscp(self.id, dscp)
+    }
+
+    /// Close the path.
     pub async fn close(&self) -> Result<TransportErrorCode, ClosePathError> {
         let path_id = self.id;
         let (close_tx, close_rx) = oneshot::channel();

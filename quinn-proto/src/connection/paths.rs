@@ -349,6 +349,7 @@ impl fmt::Debug for PathDataState {
 pub(super) struct PathData {
     pub(super) addresses: FourTuple,
     pub(super) rtt: RttEstimator,
+    pub(super) dscp: Option<u8>,
     /// Whether we're enabling ECN on outgoing packets
     pub(super) sending_ecn: bool,
     /// Congestion controller state
@@ -417,6 +418,7 @@ impl PathData {
         Self {
             addresses,
             rtt: RttEstimator::new(config.initial_rtt),
+            dscp: None,
             // TODO(@bastienvty): make this configurable and true by default
             sending_ecn: true,
             congestion: CongestionType::new(config, now, path_id),
@@ -470,6 +472,7 @@ impl PathData {
                 local: prev.addresses.local,
             },
             rtt: prev.rtt,
+            dscp: prev.dscp,
             sending_ecn: prev.sending_ecn,
             congestion: prev
                 .congestion
@@ -1296,6 +1299,9 @@ pub enum PathError {
     /// The path does not exist or was closed
     #[error("not found")]
     NotFound,
+    /// The path is pending validation, or has not yet begin its opening
+    #[error("pending")]
+    Pending,
 }
 
 /// Errors triggered when the max path ID is reached
