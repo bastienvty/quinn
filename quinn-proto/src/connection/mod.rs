@@ -5008,7 +5008,7 @@ impl Connection {
             .as_mut()
             .and_then(|ack_builder| {
                 if builder.short_header {
-                    Some(builder.prepare())
+                    Some(ack_builder.prepare())
                 } else {
                     None
                 }
