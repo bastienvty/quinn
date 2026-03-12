@@ -330,6 +330,17 @@ impl Endpoint {
             .await;
         }
     }
+
+    /// Set the value of the dscp used for all new connection and packet that are not linked to a
+    /// connection yet
+    pub fn set_default_dscp(&self, dscp: Option<u8>) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .inner
+            .set_default_dscp(dscp);
+    }
 }
 
 /// Statistics on [Endpoint] activity

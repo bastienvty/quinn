@@ -308,6 +308,8 @@ impl coding::Codec for StreamId {
 pub struct Transmit {
     /// The socket this datagram should be sent to
     pub destination: SocketAddr,
+    /// DSCP
+    pub dscp: Option<u8>,
     /// Explicit congestion notification bits to set on the packet
     pub ecn: Option<EcnCodepoint>,
     /// Amount of data written to the caller-supplied buffer

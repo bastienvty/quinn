@@ -108,6 +108,8 @@ pub struct RecvMeta {
     ///
     /// [`len`]: RecvMeta::len
     pub stride: usize,
+    /// The DSCP for the datagram(s) in the buffer
+    pub dscp: Option<u8>,
     /// The Explicit Congestion Notification bits for the datagram(s) in the buffer
     pub ecn: Option<EcnCodepoint>,
     /// The destination IP address which was encoded in this datagram
@@ -124,6 +126,7 @@ impl Default for RecvMeta {
             addr: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
             len: 0,
             stride: 0,
+            dscp: None,
             ecn: None,
             dst_ip: None,
         }
@@ -135,6 +138,9 @@ impl Default for RecvMeta {
 pub struct Transmit<'a> {
     /// The socket this datagram should be sent to
     pub destination: SocketAddr,
+    /// DSCP for this packet
+    // TODO: use a wrapper type to handle edge cases and invalid values
+    pub dscp: Option<u8>,
     /// Explicit congestion notification bits to set on the packet
     pub ecn: Option<EcnCodepoint>,
     /// Contents of the datagram

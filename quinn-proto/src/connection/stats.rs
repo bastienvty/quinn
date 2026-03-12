@@ -155,6 +155,10 @@ pub struct PathStats {
     pub black_holes_detected: u64,
     /// Largest UDP payload size the path currently supports
     pub current_mtu: u16,
+    /// Current pacing rate returned by the CCA in bytes/s
+    pub pacing_rate: u64,
+    /// Current delivery rate
+    pub delivery_rate: u64,
 }
 
 /// Connection statistics
