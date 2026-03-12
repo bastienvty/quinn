@@ -3,9 +3,9 @@
 use rustc_hash::FxHashMap;
 
 use crate::{
-    Dir, Duration,
+    Duration,
     connection::{PathDataState, PathId, PathState},
-    frame::{self, Frame},
+    frame::FrameType,
 };
 
 /// Statistics about UDP datagrams transmitted or received on a connection
@@ -37,33 +37,33 @@ impl UdpStats {
 #[non_exhaustive]
 #[allow(missing_docs)]
 pub struct FrameStats {
+    pub ping: u64,
     pub acks: u64,
     pub path_acks: u64,
-    pub ack_frequency: u64,
+    pub reset_stream: u64,
+    pub stop_sending: u64,
     pub crypto: u64,
-    pub connection_close: u64,
-    pub data_blocked: u64,
-    pub datagram: u64,
-    pub handshake_done: u8,
-    pub immediate_ack: u64,
+    pub new_token: u64,
+    pub stream: u64,
     pub max_data: u64,
     pub max_stream_data: u64,
     pub max_streams_bidi: u64,
     pub max_streams_uni: u64,
-    pub new_connection_id: u64,
-    pub path_new_connection_id: u64,
-    pub new_token: u64,
-    pub path_challenge: u64,
-    pub path_response: u64,
-    pub ping: u64,
-    pub reset_stream: u64,
-    pub retire_connection_id: u64,
-    pub path_retire_connection_id: u64,
+    pub data_blocked: u64,
     pub stream_data_blocked: u64,
     pub streams_blocked_bidi: u64,
     pub streams_blocked_uni: u64,
-    pub stop_sending: u64,
-    pub stream: u64,
+    pub new_connection_id: u64,
+    pub path_new_connection_id: u64,
+    pub retire_connection_id: u64,
+    pub path_retire_connection_id: u64,
+    pub path_challenge: u64,
+    pub path_response: u64,
+    pub connection_close: u64,
+    pub handshake_done: u8,
+    pub datagram: u64,
+    pub ack_frequency: u64,
+    pub immediate_ack: u64,
     pub path_abandon: u64,
     pub path_status_available: u64,
     pub path_status_backup: u64,
@@ -73,61 +73,47 @@ pub struct FrameStats {
 }
 
 impl FrameStats {
-    pub(crate) fn record(&mut self, frame: &Frame) {
-        match frame {
-            Frame::Padding => {}
-            Frame::Ping => self.ping += 1,
-            Frame::Ack(ack) => match ack.path_id {
-                Some(_) => self.path_acks += 1,
-                None => self.acks += 1,
-            },
-            Frame::ResetStream(_) => self.reset_stream += 1,
-            Frame::StopSending(_) => self.stop_sending += 1,
-            Frame::Crypto(_) => self.crypto += 1,
-            Frame::Datagram(_) => self.datagram += 1,
-            Frame::NewToken(_) => self.new_token += 1,
-            Frame::MaxData(_) => self.max_data += 1,
-            Frame::MaxStreamData { .. } => self.max_stream_data += 1,
-            Frame::MaxStreams(frame::MaxStreams { dir, .. }) => {
-                if *dir == Dir::Bi {
-                    self.max_streams_bidi += 1;
-                } else {
-                    self.max_streams_uni += 1;
-                }
-            }
-            Frame::DataBlocked { .. } => self.data_blocked += 1,
-            Frame::Stream(_) => self.stream += 1,
-            Frame::StreamDataBlocked { .. } => self.stream_data_blocked += 1,
-            Frame::StreamsBlocked(frame::StreamsBlocked { dir, .. }) => {
-                if *dir == Dir::Bi {
-                    self.streams_blocked_bidi += 1;
-                } else {
-                    self.streams_blocked_uni += 1;
-                }
-            }
-            Frame::NewConnectionId(new_cid) => match new_cid.path_id {
-                Some(_) => self.path_new_connection_id += 1,
-                None => self.new_connection_id += 1,
-            },
-            Frame::RetireConnectionId(ret_cid) => match ret_cid.path_id {
-                Some(_) => self.path_retire_connection_id += 1,
-                None => self.retire_connection_id += 1,
-            },
-            Frame::PathChallenge(_) => self.path_challenge += 1,
-            Frame::PathResponse(_) => self.path_response += 1,
-            Frame::Close(_) => self.connection_close += 1,
-            Frame::AckFrequency(_) => self.ack_frequency += 1,
-            Frame::ImmediateAck => self.immediate_ack += 1,
-            Frame::HandshakeDone => self.handshake_done = self.handshake_done.saturating_add(1),
-            Frame::PathAbandon(_) => self.path_abandon += 1,
-            Frame::PathStatus(status) => match status {
-                crate::frame::PathStatus::Available(_) => self.path_status_available += 1,
-                crate::frame::PathStatus::Backup(_) => self.path_status_backup += 1,
-            },
-            Frame::MaxPathId { .. } => self.max_path_id += 1,
-            Frame::PathsBlocked { .. } => self.paths_blocked += 1,
-            Frame::PathCidsBlocked { .. } => self.path_cids_blocked += 1,
+    pub(crate) fn record(&mut self, ty: FrameType) {
+        use FrameType::*;
+        macro_rules! inc {
+            ($field_name: ident) => {{ self.$field_name = self.$field_name.saturating_add(1) }};
         }
+        match ty {
+            Padding => {}
+            Ping => inc!(ping),
+            Ack | AckEcn => inc!(acks),
+            PathAck | PathAckEcn => inc!(path_acks),
+            ResetStream => inc!(reset_stream),
+            StopSending => inc!(stop_sending),
+            Crypto => inc!(crypto),
+            NewToken => inc!(new_token),
+            Stream(_) => inc!(stream),
+            MaxData => inc!(max_data),
+            MaxStreamData => inc!(max_stream_data),
+            MaxStreamsBidi => inc!(max_streams_bidi),
+            MaxStreamsUni => inc!(max_streams_uni),
+            DataBlocked => inc!(data_blocked),
+            StreamDataBlocked => inc!(stream_data_blocked),
+            StreamsBlockedUni => inc!(streams_blocked_uni),
+            StreamsBlockedBidi => inc!(streams_blocked_bidi),
+            NewConnectionId => inc!(new_connection_id),
+            PathNewConnectionId => inc!(path_new_connection_id),
+            RetireConnectionId => inc!(retire_connection_id),
+            PathRetireConnectionId => inc!(path_retire_connection_id),
+            PathChallenge => inc!(path_challenge),
+            PathResponse => inc!(path_response),
+            ConnectionClose | ApplicationClose => inc!(connection_close),
+            Datagram(_) => inc!(datagram),
+            AckFrequency => inc!(ack_frequency),
+            ImmediateAck => inc!(immediate_ack),
+            HandshakeDone => inc!(handshake_done),
+            PathAbandon => inc!(path_abandon),
+            PathStatusAvailable => inc!(path_status_available),
+            PathStatusBackup => inc!(path_status_backup),
+            MaxPathId => inc!(max_path_id),
+            PathsBlocked => inc!(paths_blocked),
+            PathCidsBlocked => inc!(path_cids_blocked),
+        };
     }
 }
 

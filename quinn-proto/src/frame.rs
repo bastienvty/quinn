@@ -169,7 +169,7 @@ pub(super) enum EncodableFrame<'a> {
     StopSending(StopSending),
     Crypto(Crypto),
     NewToken(NewToken),
-    StreamMeta(StreamMetaEncoder<'a>),
+    StreamMeta(StreamMetaEncoder),
     MaxData(MaxData),
     MaxStreamData(MaxStreamData),
     MaxStreams(MaxStreams),
@@ -373,7 +373,7 @@ impl Encodable for Ping {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, derive_more::Display)]
-#[display("{} path_id: {} range: {ranges:?} largest: {largest} delay: {delay}µs", self.get_type(), DisplayOption::new("path_id", path_id.as_ref()))]
+#[display("{} {} range: {ranges:?} largest: {largest} delay: {delay}µs", self.get_type(), DisplayOption::new("path_id", path_id.as_ref()))]
 pub(crate) struct Ack {
     pub path_id: Option<PathId>,
     pub largest: u64,
@@ -429,7 +429,7 @@ impl Ack {
 }
 
 #[derive(derive_more::Display)]
-#[display("{} path_id: {} ranges: {ranges:?} delay: {delay}µs", self.get_type(), DisplayOption::new("path_id", path_id.as_ref()))]
+#[display("{} {} ranges: {ranges:?} delay: {delay}µs", self.get_type(), DisplayOption::new("path_id", path_id.as_ref()))]
 pub(crate) struct AckEncoder<'a> {
     pub(crate) path_id: Option<PathId>,
     pub(crate) delay: u64,
@@ -720,7 +720,7 @@ impl Default for StreamMeta {
 }
 
 impl StreamMeta {
-    pub(crate) fn encoder(&self, encode_length: bool) -> StreamMetaEncoder<'_> {
+    pub(crate) fn encoder(self, encode_length: bool) -> StreamMetaEncoder {
         StreamMetaEncoder {
             meta: self,
             encode_length,
@@ -730,18 +730,18 @@ impl StreamMeta {
 
 #[derive(derive_more::Display)]
 #[display("{meta}")]
-pub(crate) struct StreamMetaEncoder<'a> {
-    pub(crate) meta: &'a StreamMeta,
+pub(crate) struct StreamMetaEncoder {
+    pub(crate) meta: StreamMeta,
     encode_length: bool,
 }
 
-impl<'a> StreamMetaEncoder<'a> {
+impl StreamMetaEncoder {
     const fn get_type(&self) -> FrameType {
         FrameType::Stream(self.meta.get_type(self.encode_length))
     }
 }
 
-impl<'a> Encodable for StreamMetaEncoder<'a> {
+impl Encodable for StreamMetaEncoder {
     fn encode<B: BufMut>(&self, buf: &mut B) {
         buf.write_var(self.meta.get_type(self.encode_length).0 as u64); // 1 byte
         buf.write(self.meta.id); // <=8 bytes
@@ -758,13 +758,17 @@ impl<'a> Encodable for StreamMetaEncoder<'a> {
 pub(crate) type StreamMetaVec = TinyVec<[StreamMeta; 1]>;
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
-#[display("MAX_DATA({_0})")]
+#[display("MAX_DATA value: {_0}")]
 pub(crate) struct MaxData(pub(crate) VarInt);
 
 impl MaxData {
     const fn get_type(&self) -> FrameType {
         FrameType::MaxData
     }
+}
+
+impl FrameStruct for MaxData {
+    const SIZE_BOUND: usize = 1 + 8;
 }
 
 impl Encodable for MaxData {
@@ -785,6 +789,10 @@ impl MaxStreamData {
     const fn get_type(&self) -> FrameType {
         FrameType::MaxStreamData
     }
+}
+
+impl FrameStruct for MaxStreamData {
+    const SIZE_BOUND: usize = 1 + 8 + 8;
 }
 
 impl Encodable for MaxStreamData {
@@ -809,6 +817,10 @@ impl MaxStreams {
             Dir::Uni => FrameType::MaxStreamsUni,
         }
     }
+}
+
+impl FrameStruct for MaxStreams {
+    const SIZE_BOUND: usize = 1 + 8;
 }
 
 impl Encodable for MaxStreams {
@@ -1239,7 +1251,7 @@ impl Encodable for ImmediateAck {
 pub(crate) const MP_SIZE_BOUND: usize = 4 + 8;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("PATH_ABANDON path_id: {}", path_id)]
+#[display("PATH_ABANDON path_id: {} with error code: {:?}", path_id, error_code)]
 pub(crate) struct PathAbandon {
     pub(crate) path_id: PathId,
     /// Class of error as encoded in the specification
@@ -1265,11 +1277,9 @@ impl Encodable for PathAbandon {
 }
 
 #[derive(Clone, Debug, derive_more::Display)]
-#[display("PATH_STATUS {} path_id: {}", self.get_type(), status.path_id)]
+#[display("{} path_id: {}", self.get_type(), self.status().path_id)]
 pub(crate) enum PathStatus {
-    #[display("AVAILABLE")]
     Available(Status),
-    #[display("BACKUP")]
     Backup(Status),
 }
 
@@ -1278,6 +1288,12 @@ impl PathStatus {
         match self {
             Self::Available(_) => FrameType::PathStatusAvailable,
             Self::Backup(_) => FrameType::PathStatusBackup,
+        }
+    }
+
+    pub(crate) const fn status(&self) -> &Status {
+        match self {
+            Self::Available(s) | Self::Backup(s) => s,
         }
     }
 
@@ -1356,7 +1372,7 @@ impl Encodable for PathsBlocked {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("PATH_CIDS_BLOCKED path_id: {}", path_id)]
+#[display("PATH_CIDS_BLOCKED path_id: {path_id} next_sequence: {next_sequence}")]
 pub(crate) struct PathCidsBlocked {
     pub(crate) path_id: PathId,
     pub(crate) next_sequence: u64,

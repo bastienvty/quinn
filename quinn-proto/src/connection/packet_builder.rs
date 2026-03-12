@@ -4,9 +4,10 @@ use tracing::{debug, trace, trace_span};
 
 use super::{Connection, SentFrames, spaces::SentPacket};
 use crate::{
-    ConnectionId, Instant, MIN_INITIAL_SIZE, TransportError, TransportErrorCode,
-    connection::{ConnectionSide, PathId, TransmitBuf},
-    frame::{self, Close, MaybeFrame},
+    ConnectionId, FrameStats, Instant, MIN_INITIAL_SIZE, TransportError, TransportErrorCode,
+    coding::Encodable,
+    connection::{ConnectionSide, PathId, TransmitBuf, spaces::Retransmits},
+    frame::{self, Close, EncodableFrame, MaybeFrame},
     packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
 };
 
@@ -31,6 +32,7 @@ pub(super) struct PacketBuilder<'a, 'b> {
     pub(super) min_size: usize,
     pub(super) tag_len: usize,
     pub(super) _span: tracing::span::EnteredSpan,
+    sent_frames: SentFrames,
 }
 
 impl<'a, 'b> PacketBuilder<'a, 'b> {
@@ -176,6 +178,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             tag_len,
             ack_eliciting,
             _span: span,
+            sent_frames: SentFrames::default(),
         })
     }
 
@@ -191,6 +194,47 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         );
     }
 
+    /// Writes a frame into the underlying buffer.
+    ///
+    /// It will also:
+    /// - Track the frame so that it's registered with the path once [`Self::finish_and_track`] is
+    ///   called.
+    /// - Register the sent frame with the given [`FrameStats`].
+    /// - If the qlog feature is enabled, register the frame.
+    /// - Log the frame.
+    pub(super) fn write_frame<'c>(
+        &mut self,
+        frame: impl Into<EncodableFrame<'c>>,
+        stats: &mut FrameStats,
+    ) {
+        self.write_frame_with_log_msg(frame, stats, None);
+    }
+
+    /// Writes a frame into the underlying buffer.
+    ///
+    /// It will also:
+    /// - Track the frame so that it's registered with the path once [`Self::finish_and_track`] is
+    ///   called.
+    /// - Register the sent frame with the given [`FrameStats`].
+    /// - If the qlog feature is enabled, register the frame.
+    /// - Log the frame. If a `msg` is given, this will be added to the log.
+    pub(super) fn write_frame_with_log_msg<'c>(
+        &mut self,
+        frame: impl Into<EncodableFrame<'c>>,
+        stats: &mut FrameStats,
+        msg: Option<&'static str>,
+    ) {
+        let frame = frame.into();
+        frame.encode(&mut self.frame_space_mut());
+        stats.record(frame.get_type());
+        // self.qlog.record(&frame);
+        match msg {
+            Some(msg) => trace!(%frame, msg),
+            None => trace!(%frame),
+        }
+        self.sent_frames.record_sent_frame(frame);
+    }
+
     /// Returns a writable buffer limited to the remaining frame space
     ///
     /// The [`BufMut::remaining_mut`] call on the returned buffer indicates the amount of
@@ -200,12 +244,15 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         self.buf.limit(self.frame_space_remaining())
     }
 
+    pub(super) fn sent_frames(&self) -> &SentFrames {
+        &self.sent_frames
+    }
+
     #[hotpath::measure]
     pub(super) fn finish_and_track(
         mut self,
         now: Instant,
         conn: &mut Connection,
-        sent: SentFrames,
         pad_datagram: PadDatagram,
     ) {
         match pad_datagram {
@@ -219,7 +266,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         let exact_number = self.exact_number;
         let epoch = self.epoch;
         let path_id = self.path_id;
-        let (size, padded) = self.finish(conn, now);
+        let (size, padded, sent) = self.finish(conn, now);
 
         let size = match padded || ack_eliciting {
             true => size as u16,
@@ -279,7 +326,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     }
 
     /// Encrypt packet, returning the length of the packet and whether padding was added
-    pub(super) fn finish(self, conn: &mut Connection, now: Instant) -> (usize, bool) {
+    pub(super) fn finish(self, conn: &mut Connection, now: Instant) -> (usize, bool, SentFrames) {
         debug_assert!(
             self.buf.len() <= self.buf.datagram_max_offset() - self.tag_len,
             "packet exceeds maximum size"
@@ -328,7 +375,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             conn.orig_rem_cid,
         );
 
-        (packet_len, pad)
+        (packet_len, pad, self.sent_frames)
     }
 
     /// The number of additional bytes the current packet would take up if it was finished now
@@ -346,6 +393,31 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     pub(super) fn frame_space_remaining(&self) -> usize {
         let max_offset = self.buf.datagram_max_offset() - self.tag_len;
         max_offset.saturating_sub(self.buf.len())
+    }
+
+    pub(crate) fn require_padding(&mut self) {
+        self.sent_frames.requires_padding = true;
+    }
+
+    pub(crate) fn retransmits_mut(&mut self) -> &mut Retransmits {
+        self.sent_frames.retransmits_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simple_data_buf(buf: &'a mut TransmitBuf<'b>) -> Self {
+        Self {
+            buf,
+            epoch: Epoch::Data,
+            path_id: PathId::INITIAL,
+            partial_encode: PartialEncode::no_header(),
+            ack_eliciting: true,
+            exact_number: 0,
+            short_header: false,
+            min_size: 0,
+            tag_len: 0,
+            _span: trace_span!("test").entered(),
+            sent_frames: SentFrames::default(),
+        }
     }
 }
 

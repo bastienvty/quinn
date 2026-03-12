@@ -17,7 +17,6 @@ use std::{
 
 use crate::{
     INITIAL_MTU, MIN_INITIAL_SIZE, Transmit, TransportErrorCode,
-    coding::{BufMutExt, Encodable},
     frame::{ConnectionClose, FrameStruct, MaybeFrame},
     packet::Epoch,
     shared::{ConnectionId, EcnCodepoint},
@@ -25,7 +24,7 @@ use crate::{
 use crate::{
     connection::{
         Connection, Event, MIN_PACKET_SPACE, PacketBuilder, PadDatagram, PathBlocked,
-        SendableFrames, SentFrames, State,
+        SendableFrames, State,
         paths::{PathError, PathEvent, PathId, PathStatusType},
         state,
         timer::{PathTimer, Timer},
@@ -274,7 +273,7 @@ impl<'a> Transmitter<'a> {
                 pad_datagram |= PadDatagram::ToSegmentSize;
             }
 
-            let sent_frames = self.populate_packet(
+            self.populate_packet(
                 epoch,
                 path_id,
                 false,
@@ -282,7 +281,7 @@ impl<'a> Transmitter<'a> {
                 can_send,
                 &mut pad_datagram,
             );
-            only_sent_ack = only_sent_ack && sent_frames.is_ack_only(&self.conn.streams);
+            only_sent_ack = only_sent_ack && builder.sent_frames().is_ack_only(&self.conn.streams);
 
             // Now we need to finish the packet. Before we do so we need to know if we will
             // be coalescing the next packet into this one, or will be ending the datagram
@@ -301,7 +300,7 @@ impl<'a> Transmitter<'a> {
                     .conn
                     .next_send_space(epoch, path_id, builder.buf, false)
                     .is_some();
-            match self.finish_packet(coalesce, pad_datagram, builder, sent_frames) {
+            match self.finish_packet(coalesce, pad_datagram, builder) {
                 PacketResult::Done => {}
                 PacketResult::Clip => transmit.clip_datagram_size(),
                 PacketResult::Truncated => break,
@@ -497,22 +496,13 @@ impl<'a> Transmitter<'a> {
                     .path_responses
                     .pop_off_path(path_data.addresses.remote)
                 {
-                    // TODO(flub): We need to use the right CID!  We shouldn't use the same
-                    //    CID as the current active one for the path.  Though see also
-                    //    https://github.com/quinn-rs/quinn/issues/2184
-                    trace!("PATH_RESPONSE {:08x} (off-path)", token);
-                    builder.frame_space_mut().write(frame::PathResponse(token));
-                    self.conn.stats.frame_tx.path_response += 1;
-                    builder.pad_to(MIN_INITIAL_SIZE);
-                    builder.finish_and_track(
-                        self.now,
-                        self.conn,
-                        SentFrames {
-                            non_retransmits: true,
-                            ..SentFrames::default()
-                        },
-                        PadDatagram::ToMinMtu,
+                    builder.write_frame_with_log_msg(
+                        frame::PathResponse(token),
+                        &mut self.conn.stats.frame_tx,
+                        Some("(off-path)"),
                     );
+                    builder.pad_to(MIN_INITIAL_SIZE);
+                    builder.finish_and_track(self.now, self.conn, PadDatagram::ToMinMtu);
                     self.conn.stats.udp_tx.on_sent(1, transmit.len());
                     return Some(Transmit {
                         source: local,
@@ -526,7 +516,7 @@ impl<'a> Transmitter<'a> {
                 }
             }
 
-            let sent_frames = self.populate_packet(
+            self.populate_packet(
                 epoch,
                 path_id,
                 is_backup,
@@ -534,12 +524,12 @@ impl<'a> Transmitter<'a> {
                 can_send,
                 &mut pad_datagram,
             );
-            only_sent_ack = only_sent_ack && sent_frames.is_ack_only(&self.conn.streams);
+            only_sent_ack = only_sent_ack && builder.sent_frames().is_ack_only(&self.conn.streams);
 
             // We cannot coalesce 1-RTT packets together, we can however fill a packet with frames
             // up to its maximum size. If we need a new datagram for the next packet, this means that
             // we need to finish the current packet with/without padding.
-            match self.finish_packet(false, pad_datagram, builder, sent_frames) {
+            match self.finish_packet(false, pad_datagram, builder) {
                 PacketResult::Done => {}
                 PacketResult::Clip => transmit.clip_datagram_size(),
                 PacketResult::Truncated => break,
@@ -579,25 +569,14 @@ impl<'a> Transmitter<'a> {
 
             // We implement MTU probes as ping packets padded up to the probe size
             trace!(?probe_size, "writing MTUD probe via PING");
-            builder.frame_space_mut().write(frame::Ping);
-            self.conn.stats.frame_tx.ping += 1;
+            builder.write_frame(frame::Ping, &mut self.conn.stats.frame_tx);
 
             // If supported by the peer, we want no delays to the probe's ACK
             if self.conn.peer_supports_ack_frequency() {
-                trace!("IMMEDIATE_ACK");
-                builder.frame_space_mut().write(frame::ImmediateAck);
-                self.conn.stats.frame_tx.immediate_ack += 1;
+                builder.write_frame(frame::ImmediateAck, &mut self.conn.stats.frame_tx);
             }
 
-            builder.finish_and_track(
-                self.now,
-                self.conn,
-                SentFrames {
-                    non_retransmits: true,
-                    ..Default::default()
-                },
-                PadDatagram::ToSize(probe_size),
-            );
+            builder.finish_and_track(self.now, self.conn, PadDatagram::ToSize(probe_size));
 
             self.conn.paths.get_mut(path_id)?.stats.sent_plpmtud_probes += 1;
         }
@@ -771,22 +750,13 @@ impl<'a> Transmitter<'a> {
                     .path_responses
                     .pop_off_path(path_data.addresses.remote)
                 {
-                    // TODO(flub): We need to use the right CID!  We shouldn't use the same
-                    //    CID as the current active one for the path.  Though see also
-                    //    https://github.com/quinn-rs/quinn/issues/2184
-                    trace!("PATH_RESPONSE {:08x} (off-path)", token);
-                    builder.frame_space_mut().write(frame::PathResponse(token));
-                    self.conn.stats.frame_tx.path_response += 1;
-                    builder.pad_to(MIN_INITIAL_SIZE);
-                    builder.finish_and_track(
-                        self.now,
-                        self.conn,
-                        SentFrames {
-                            non_retransmits: true,
-                            ..SentFrames::default()
-                        },
-                        PadDatagram::ToMinMtu,
+                    builder.write_frame_with_log_msg(
+                        frame::PathResponse(token),
+                        &mut self.conn.stats.frame_tx,
+                        Some("(off-path)"),
                     );
+                    builder.pad_to(MIN_INITIAL_SIZE);
+                    builder.finish_and_track(self.now, self.conn, PadDatagram::ToMinMtu);
                     self.conn.stats.udp_tx.on_sent(1, transmit.len());
                     return Some(Transmit {
                         source: local,
@@ -800,7 +770,7 @@ impl<'a> Transmitter<'a> {
                 }
             }
 
-            let sent_frames = self.populate_packet(
+            self.populate_packet(
                 epoch,
                 path_id,
                 is_backup,
@@ -808,12 +778,12 @@ impl<'a> Transmitter<'a> {
                 can_send,
                 &mut pad_datagram,
             );
-            only_sent_ack = only_sent_ack && sent_frames.is_ack_only(&self.conn.streams);
+            only_sent_ack = only_sent_ack && builder.sent_frames().is_ack_only(&self.conn.streams);
 
             // We cannot coalesce 1-RTT packets together, we can however fill a packet with frames
             // up to its maximum size. If we need a new datagram for the next packet, this means that
             // we need to finish the current packet with/without padding.
-            match self.finish_packet(false, pad_datagram, builder, sent_frames) {
+            match self.finish_packet(false, pad_datagram, builder) {
                 PacketResult::Done => {}
                 PacketResult::Clip => transmit.clip_datagram_size(),
                 PacketResult::Truncated => break 'packet,
@@ -853,25 +823,14 @@ impl<'a> Transmitter<'a> {
 
             // We implement MTU probes as ping packets padded up to the probe size
             trace!(?probe_size, "writing MTUD probe via PING");
-            builder.frame_space_mut().write(frame::Ping);
-            self.conn.stats.frame_tx.ping += 1;
+            builder.write_frame(frame::Ping, &mut self.conn.stats.frame_tx);
 
             // If supported by the peer, we want no delays to the probe's ACK
             if self.conn.peer_supports_ack_frequency() {
-                trace!("IMMEDIATE_ACK");
-                builder.frame_space_mut().write(frame::ImmediateAck);
-                self.conn.stats.frame_tx.immediate_ack += 1;
+                builder.write_frame(frame::ImmediateAck, &mut self.conn.stats.frame_tx);
             }
 
-            builder.finish_and_track(
-                self.now,
-                self.conn,
-                SentFrames {
-                    non_retransmits: true,
-                    ..Default::default()
-                },
-                PadDatagram::ToSize(probe_size),
-            );
+            builder.finish_and_track(self.now, self.conn, PadDatagram::ToSize(probe_size));
 
             self.conn.paths.get_mut(path_id)?.stats.sent_plpmtud_probes += 1;
         }
@@ -985,15 +944,8 @@ impl<'a> Transmitter<'a> {
                 .map(|(path_id, _)| path_id)
                 .collect::<Vec<_>>()
             {
-                self.conn.populate_acks(
-                    self.now,
-                    path_id,
-                    &mut SentFrames::default(),
-                    epoch,
-                    #[cfg(feature = "recv-ts")]
-                    builder.short_header,
-                    &mut builder.frame_space_mut(),
-                );
+                self.conn
+                    .populate_acks(self.now, path_id, epoch, &mut builder);
             }
 
             // Since there only 64 ACK frames there will always be enough space
@@ -1005,34 +957,31 @@ impl<'a> Transmitter<'a> {
             );
             if ConnectionClose::SIZE_BOUND < builder.frame_space_remaining() {
                 let max_frame_size = builder.frame_space_remaining();
-                match self.conn.state {
+                let close = match self.conn.state {
                     State::Closed(state::Closed { ref reason }) => {
                         if epoch == Epoch::Data || reason.is_transport_layer() {
-                            reason
-                                .encoder(max_frame_size)
-                                .encode(&mut builder.frame_space_mut())
+                            reason.clone()
                         } else {
                             // If the reason is an application error but we are in Initial or Handshake
                             // epoch (which cannot carry application-layer frames), we encode a generic
                             // CONNECTION_CLOSE frame with APPLICATION_ERROR error code and no reason.
-                            ConnectionClose {
+                            frame::Close::Connection(ConnectionClose {
                                 error_code: TransportErrorCode::APPLICATION_ERROR,
                                 frame_type: MaybeFrame::None,
                                 reason: Bytes::new(),
-                            }
-                            .encode(&mut builder.frame_space_mut(), max_frame_size)
+                            })
                         }
                     }
-                    State::Draining => ConnectionClose {
+                    State::Draining => frame::Close::Connection(ConnectionClose {
                         error_code: TransportErrorCode::NO_ERROR,
                         frame_type: MaybeFrame::None,
                         reason: Bytes::new(),
-                    }
-                    .encode(&mut builder.frame_space_mut(), max_frame_size),
+                    }),
                     _ => unreachable!(
                         "tried to make a close packet when the connection wasn't closed"
                     ),
-                }
+                };
+                builder.write_frame(close.encoder(max_frame_size), &mut self.conn.stats.frame_tx);
             }
 
             // Finalize the connection if this is the last packet in the highest epoch
@@ -1040,19 +989,14 @@ impl<'a> Transmitter<'a> {
             if epoch == self.conn.highest_epoch {
                 // Don't send another close packet
                 self.conn.close = false;
-                builder.finish_and_track(self.now, self.conn, SentFrames::default(), pad_datagram);
+                builder.finish_and_track(self.now, self.conn, pad_datagram);
                 // `CONNECTION_CLOSE` is the final packet
                 break;
             } else {
                 // Send a close frame in every possible space for robustness, per RFC9000
                 // "Immediate Close during the Handshake". Don't bother trying to send anything
                 // else.
-                builder.finish_and_track(
-                    self.now,
-                    self.conn,
-                    SentFrames::default(),
-                    PadDatagram::No,
-                );
+                builder.finish_and_track(self.now, self.conn, PadDatagram::No);
             }
         }
 
@@ -1163,17 +1107,9 @@ impl<'a> Transmitter<'a> {
         builder: &mut PacketBuilder,
         can_send: SendableFrames,
         pad_datagram: &mut PadDatagram,
-    ) -> SentFrames {
-        let sent_frames = self.conn.populate_packet(
-            self.now,
-            epoch,
-            path_id,
-            is_backup,
-            builder.exact_number,
-            #[cfg(feature = "recv-ts")]
-            builder.short_header,
-            &mut builder.frame_space_mut(),
-        );
+    ) {
+        self.conn
+            .populate_packet(self.now, epoch, path_id, is_backup, builder);
 
         // ACK-only packets should only be sent when explicitly allowed. If we write them due to
         // any other reason, there is a bug which leads to one component announcing write
@@ -1182,7 +1118,7 @@ impl<'a> Transmitter<'a> {
         // frames aren't queued, so that lack of space in the datagram isn't the reason for just
         // writing ACKs.
         debug_assert!(
-            !(sent_frames.is_ack_only(&self.conn.streams)
+            !(builder.sent_frames().is_ack_only(&self.conn.streams)
                 && !can_send.acks
                 && can_send.other
                 && can_send.path_exclusive
@@ -1192,11 +1128,11 @@ impl<'a> Transmitter<'a> {
             "SendableFrames was {can_send:?}, but only ACKs have been written"
         );
 
-        if sent_frames.requires_padding {
+        if builder.sent_frames().requires_padding {
             *pad_datagram |= PadDatagram::ToMinMtu;
         }
 
-        for (path_id, _) in sent_frames.largest_acked.iter() {
+        for (path_id, _) in builder.sent_frames().largest_acked.iter() {
             self.conn
                 .paths
                 .get_mut(*path_id)
@@ -1208,8 +1144,6 @@ impl<'a> Transmitter<'a> {
                 .timers
                 .stop(Timer::PerPath(*path_id, PathTimer::MaxAckDelay));
         }
-
-        sent_frames
     }
 
     /// Queues an ACK_FREQUENCY frame if the peer supports it and RTT warrants update.
@@ -1243,12 +1177,11 @@ impl<'a> Transmitter<'a> {
         coalesce: bool,
         pad_datagram: PadDatagram,
         builder: PacketBuilder,
-        sent: SentFrames,
     ) -> PacketResult {
         if coalesce {
             // We can append/coalesce the next packet into the current
             // datagram. Finish the current packet without adding extra padding.
-            builder.finish_and_track(self.now, self.conn, sent, PadDatagram::No);
+            builder.finish_and_track(self.now, self.conn, PadDatagram::No);
             return PacketResult::Done;
         }
 
@@ -1270,15 +1203,15 @@ impl<'a> Transmitter<'a> {
                     "GSO truncated by demand for {} padding bytes",
                     builder.buf.datagram_remaining_mut() - builder.predict_packet_end()
                 );
-                builder.finish_and_track(self.now, self.conn, sent, PadDatagram::No);
+                builder.finish_and_track(self.now, self.conn, PadDatagram::No);
                 return PacketResult::Truncated;
             }
 
             // Pad the current datagram to GSO segment size so it can be
             // included in the GSO batch.
-            builder.finish_and_track(self.now, self.conn, sent, PadDatagram::ToSegmentSize);
+            builder.finish_and_track(self.now, self.conn, PadDatagram::ToSegmentSize);
         } else {
-            builder.finish_and_track(self.now, self.conn, sent, pad_datagram);
+            builder.finish_and_track(self.now, self.conn, pad_datagram);
         }
 
         // For the first datagram, the datagram size should be clipped

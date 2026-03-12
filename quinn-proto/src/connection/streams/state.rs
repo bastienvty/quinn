@@ -10,13 +10,12 @@ use tracing::{debug, trace};
 
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
-    StreamHalf, ThinRetransmits,
+    StreamHalf,
 };
 use crate::{
     Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
-    coding::Encodable,
-    connection::stats::FrameStats,
-    frame::{self, FrameStruct, StreamMetaVec},
+    connection::{PacketBuilder, stats::FrameStats},
+    frame::{self, FrameStruct},
     transport_parameters::TransportParameters,
 };
 
@@ -421,13 +420,12 @@ impl StreamsState {
 
     pub(in crate::connection) fn write_control_frames(
         &mut self,
-        buf: &mut impl BufMut,
+        builder: &mut PacketBuilder,
         pending: &mut Retransmits,
-        retransmits: &mut ThinRetransmits,
         stats: &mut FrameStats,
     ) {
         // RESET_STREAM
-        while buf.remaining_mut() > frame::ResetStream::SIZE_BOUND {
+        while builder.frame_space_remaining() > frame::ResetStream::SIZE_BOUND {
             let (id, error_code) = match pending.reset_stream.pop() {
                 Some(x) => x,
                 None => break,
@@ -436,22 +434,16 @@ impl StreamsState {
                 Some(x) => x,
                 None => continue,
             };
-            trace!(stream = %id, "RESET_STREAM");
-            retransmits
-                .get_or_create()
-                .reset_stream
-                .push((id, error_code));
-            frame::ResetStream {
+            let frame = frame::ResetStream {
                 id,
                 error_code,
                 final_offset: VarInt::try_from(stream.offset()).expect("impossibly large offset"),
-            }
-            .encode(buf);
-            stats.reset_stream += 1;
+            };
+            builder.write_frame(frame, stats);
         }
 
         // STOP_SENDING
-        while buf.remaining_mut() > frame::StopSending::SIZE_BOUND {
+        while builder.frame_space_remaining() > frame::StopSending::SIZE_BOUND {
             let frame = match pending.stop_sending.pop() {
                 Some(x) => x,
                 None => break,
@@ -463,14 +455,11 @@ impl StreamsState {
             // a little by dropping the frame if we specifically know the stream's been reset by the
             // peer, but we discard that information as soon as the application consumes it, so it
             // can't be relied upon regardless.
-            trace!(stream = %frame.id, "STOP_SENDING");
-            frame.encode(buf);
-            retransmits.get_or_create().stop_sending.push(frame);
-            stats.stop_sending += 1;
+            builder.write_frame(frame, stats);
         }
 
         // MAX_DATA
-        if pending.max_data && buf.remaining_mut() > 9 {
+        if pending.max_data && builder.frame_space_remaining() > frame::MaxData::SIZE_BOUND {
             pending.max_data = false;
 
             // `local_max_data` can grow bigger than `VarInt`.
@@ -478,7 +467,6 @@ impl StreamsState {
             // maximum allowed `VarInt` size.
             let max = VarInt::try_from(self.local_max_data).unwrap_or(VarInt::MAX);
 
-            trace!(value = max.into_inner(), "MAX_DATA");
             if max > self.sent_max_data {
                 // Record that a `MAX_DATA` announcing a certain window was sent. This will
                 // suppress enqueuing further `MAX_DATA` frames unless either the previous
@@ -486,13 +474,11 @@ impl StreamsState {
                 self.sent_max_data = max;
             }
 
-            retransmits.get_or_create().max_data = true;
-            frame::MaxData(max).encode(buf);
-            stats.max_data += 1;
+            builder.write_frame(frame::MaxData(max), stats);
         }
 
         // MAX_STREAM_DATA
-        while buf.remaining_mut() > 17 {
+        while builder.frame_space_remaining() > frame::MaxStreamData::SIZE_BOUND {
             let id = match pending.max_stream_data.iter().next() {
                 Some(x) => *x,
                 None => break,
@@ -510,48 +496,40 @@ impl StreamsState {
             if !rs.can_send_flow_control() {
                 continue;
             }
-            retransmits.get_or_create().max_stream_data.insert(id);
 
             let (max, _) = rs.max_stream_data(self.stream_receive_window);
             rs.record_sent_max_stream_data(max);
 
-            trace!(stream = %id, max = max, "MAX_STREAM_DATA");
-            frame::MaxStreamData { id, offset: max }.encode(buf);
-            stats.max_stream_data += 1;
+            builder.write_frame(frame::MaxStreamData { id, offset: max }, stats);
         }
 
         // MAX_STREAMS
         for dir in Dir::iter() {
-            if !pending.max_stream_id[dir as usize] || buf.remaining_mut() <= 9 {
+            if !pending.max_stream_id[dir as usize]
+                || builder.frame_space_remaining() <= frame::MaxStreams::SIZE_BOUND
+            {
                 continue;
             }
 
             pending.max_stream_id[dir as usize] = false;
-            retransmits.get_or_create().max_stream_id[dir as usize] = true;
             self.sent_max_remote[dir as usize] = self.max_remote[dir as usize];
-            trace!(
-                value = self.max_remote[dir as usize],
-                "MAX_STREAMS ({:?})", dir
+            builder.write_frame(
+                frame::MaxStreams {
+                    dir,
+                    count: self.max_remote[dir as usize],
+                },
+                stats,
             );
-            frame::MaxStreams {
-                dir,
-                count: self.max_remote[dir as usize],
-            }
-            .encode(buf);
-            match dir {
-                Dir::Uni => stats.max_streams_uni += 1,
-                Dir::Bi => stats.max_streams_bidi += 1,
-            }
         }
     }
 
-    pub(crate) fn write_stream_frames(
+    pub(in crate::connection) fn write_stream_frames(
         &mut self,
-        buf: &mut impl BufMut,
+        builder: &mut PacketBuilder,
         fair: bool,
-    ) -> StreamMetaVec {
-        let mut stream_frames = StreamMetaVec::new();
-        while buf.remaining_mut() > frame::Stream::SIZE_BOUND {
+        stats: &mut FrameStats,
+    ) {
+        while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
             // Pop the stream of the highest priority that currently has pending data
             // If the stream still has some pending data left after writing, it will be reinserted, otherwise not
             let Some(stream) = self.pending.pop() else {
@@ -575,7 +553,7 @@ impl StreamsState {
 
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
-            let max_buf_size = buf.remaining_mut() - 1 - VarInt::size(id.into());
+            let max_buf_size = builder.frame_space_remaining() - 1 - VarInt::size(id.into());
             let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
@@ -596,22 +574,29 @@ impl StreamsState {
             }
 
             let meta = frame::StreamMeta { id, offsets, fin };
-            trace!(id = %meta.id, off = meta.offsets.start, len = meta.offsets.end - meta.offsets.start, fin = meta.fin, "STREAM");
-            meta.encoder(encode_length).encode(buf);
+            let mut offsets = meta.offsets.clone();
+            builder.write_frame(meta.encoder(encode_length), stats);
 
             // The range might not be retrievable in a single `get` if it is
             // stored in noncontiguous fashion. Therefore this loop iterates
             // until the range is fully copied into the frame.
-            let mut offsets = meta.offsets.clone();
             while offsets.start != offsets.end {
                 let data = stream.pending.get(offsets.clone());
                 offsets.start += data.len() as u64;
-                buf.put_slice(data);
+                builder.buf.put_slice(data);
             }
-            stream_frames.push(meta);
         }
+    }
 
-        stream_frames
+    #[cfg(test)]
+    fn write_frames_for_test(&mut self, capacity: usize, fair: bool) -> frame::StreamMetaVec {
+        let buf = &mut Vec::with_capacity(capacity);
+        let mut tbuf = crate::connection::TransmitBuf::new(buf, std::num::NonZeroUsize::MIN, 1_200);
+        tbuf.start_new_datagram_with_size(capacity);
+        let builder = &mut PacketBuilder::simple_data_buf(&mut tbuf);
+        let stats = &mut FrameStats::default();
+        self.write_stream_frames(builder, fair, stats);
+        builder.sent_frames().stream_frames.clone()
     }
 
     /// Notify the application that new streams were opened or a stream became readable.
@@ -1396,8 +1381,7 @@ mod tests {
         high.set_priority(1).unwrap();
         high.write(b"high").unwrap();
 
-        let mut buf = Vec::with_capacity(40);
-        let meta = server.write_stream_frames(&mut buf, true);
+        let meta = server.write_frames_for_test(40, true);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
         assert_eq!(meta[2].id, id_low);
@@ -1455,10 +1439,7 @@ mod tests {
         };
         high.set_priority(-1).unwrap();
 
-        let mut buf = Vec::with_capacity(1000);
-        let mut buf_chunk = buf.limit(40);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
-        buf = buf_chunk.into_inner();
+        let meta = server.write_frames_for_test(40, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_high);
 
@@ -1466,8 +1447,7 @@ mod tests {
         assert_eq!(server.pending.len(), 2);
 
         // Send the remaining data. The initial mid priority one should go first now
-        buf_chunk = buf.limit(1000);
-        let meta = server.write_stream_frames(&mut buf_chunk, true);
+        let meta = server.write_frames_for_test(1000 - 40, true);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
@@ -1523,17 +1503,14 @@ mod tests {
             stream_c.write(&[b'c'; 100]).unwrap();
 
             let mut metas = vec![];
-            let mut buf = Vec::with_capacity(1024);
 
             // loop until all the streams are written
             loop {
-                let mut buf_chunk = buf.limit(40);
-                let meta = server.write_stream_frames(&mut buf_chunk, fair);
+                let meta = server.write_frames_for_test(40, fair);
                 if meta.is_empty() {
                     break;
                 }
                 metas.extend(meta);
-                buf = buf_chunk.into_inner();
             }
 
             assert!(!server.can_send_stream_data());
@@ -1596,14 +1573,11 @@ mod tests {
         stream_b.write(&[b'b'; 100]).unwrap();
 
         let mut metas = vec![];
-        let mut buf = Vec::with_capacity(1024);
 
         // Write the first chunk of stream_a
-        let mut buf_chunk = buf.limit(40);
-        let meta = server.write_stream_frames(&mut buf_chunk, false);
+        let meta = server.write_frames_for_test(40, false);
         assert!(!meta.is_empty());
         metas.extend(meta);
-        buf = buf_chunk.into_inner();
 
         // Queue stream_c which has higher priority
         let mut stream_c = SendStream {
@@ -1617,13 +1591,11 @@ mod tests {
 
         // loop until all the streams are written
         loop {
-            buf_chunk = buf.limit(40);
-            let meta = server.write_stream_frames(&mut buf_chunk, false);
+            let meta = server.write_frames_for_test(40, false);
             if meta.is_empty() {
                 break;
             }
             metas.extend(meta);
-            buf = buf_chunk.into_inner();
         }
 
         assert!(!server.can_send_stream_data());

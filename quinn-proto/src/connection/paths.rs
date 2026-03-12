@@ -19,8 +19,12 @@ use super::{
 };
 use crate::{
     ConnectionError, ConnectionId, Duration, FourTuple, Instant, PathStats, RateSampler,
-    TIMER_GRANULARITY, TransportConfig, TransportErrorCode, VarInt, cid_queue::CidQueue, coding,
-    congestion, frame::PathStatus, packet::Epoch, token::ResetToken,
+    TIMER_GRANULARITY, TransportConfig, TransportErrorCode, VarInt,
+    cid_queue::CidQueue,
+    coding, congestion,
+    frame::{PathStatus, Status},
+    packet::Epoch,
+    token::ResetToken,
 };
 
 #[cfg(feature = "qlog")]
@@ -1172,7 +1176,7 @@ pub enum PathStatusType {
 
 impl PathStatusType {
     pub(super) fn to_frame(&self, path_id: PathId, sequence: u64) -> PathStatus {
-        let status = crate::frame::Status {
+        let status = Status {
             path_id,
             path_status_sequence: sequence,
         };
