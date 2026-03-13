@@ -1342,7 +1342,7 @@ fn migration() {
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .remote_address(None)
+            .remote_address(PathId::INITIAL)
             .unwrap(),
         pair.client.addr
     );
@@ -2468,7 +2468,7 @@ fn migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size() {
     // Sanity check: the server saw that the client address was updated
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .remote_address(None)
+            .remote_address(PathId::INITIAL)
             .unwrap(),
         pair.client.addr
     );

@@ -187,7 +187,7 @@ impl Connecting {
 
         inner
             .inner
-            .local_address(Some(PathId::INITIAL))
+            .local_address(PathId::INITIAL)
             .ok()
             .map(|addr| addr.ip())
     }
@@ -201,7 +201,7 @@ impl Connecting {
             .state
             .lock("remote_address")
             .inner
-            .remote_address(Some(PathId::INITIAL))
+            .remote_address(PathId::INITIAL)
             .unwrap() // safe to unwrap because initial path cannot be closed during connection establishment
     }
 }
@@ -438,7 +438,7 @@ impl Connection {
         conn.close(error_code, Bytes::copy_from_slice(reason), &self.0.shared);
     }
 
-    /// Transmit `data` as an unreliable, unordered application datagram
+    /// Transmit `data` as an unreliable, unordered application datagram on the initial path
     ///
     /// Application datagrams are a low-level primitive. They may be lost or delivered out of order,
     /// and `data` must both fit inside a single QUIC packet and be smaller than the maximum
@@ -446,6 +446,9 @@ impl Connection {
     ///
     /// Previously queued datagrams which are still unsent may be discarded to make space for this
     /// datagram, in order of oldest to newest.
+    ///
+    /// For multipath connections, use [`Path::send_datagram`](crate::Path::send_datagram) to
+    /// target a specific path.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
         let conn = &mut *self.0.state.lock("send_datagram");
         if let Some(ref x) = conn.error {
@@ -462,24 +465,24 @@ impl Connection {
                 UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
                 Disabled => SendDatagramError::Disabled,
                 TooLarge => SendDatagramError::TooLarge,
+                UnsupportedByPath => SendDatagramError::UnsupportedByPath,
             }),
         }
     }
 
-    /// Transmit `data` as an unreliable, unordered application datagram
+    /// Transmit `data` as an unreliable, unordered application datagram on the initial path
     ///
     /// Unlike [`send_datagram()`], this method will wait for buffer space during congestion
     /// conditions, which effectively prioritizes old datagrams over new datagrams.
     ///
     /// See [`send_datagram()`] for details.
     ///
+    /// For multipath connections, use [`Path::send_datagram_wait`](crate::Path::send_datagram_wait)
+    /// to target a specific path.
+    ///
     /// [`send_datagram()`]: Connection::send_datagram
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
-        SendDatagram {
-            conn: &self.0,
-            data: Some(data),
-            notify: self.0.shared.datagrams_unblocked.notified(),
-        }
+        SendDatagram::new(&self.0, PathId::INITIAL, data)
     }
 
     /// Open a new path to the specified socket address
@@ -577,16 +580,6 @@ impl Connection {
         state.wake();
     }
 
-    /// Request that a PING frame be sent to the peer on a specific path
-    pub fn ping_on_path(&self, path_id: PathId) {
-        let mut state = self.0.state.lock("ping_on_path");
-        if state.error.is_some() {
-            return;
-        }
-        state.inner.ping_on_path(path_id);
-        state.wake();
-    }
-
     /// Compute the maximum size of datagrams that may be passed to [`send_datagram()`].
     ///
     /// Returns `None` if datagrams are unsupported by the peer or disabled locally.
@@ -625,56 +618,30 @@ impl Connection {
         self.0.state.lock("side").inner.side()
     }
 
-    /// The peer's UDP address
+    /// The peer's UDP address on the initial path
     ///
-    /// Returns the remote address of the first available path in the connection.
-    /// If `ServerConfig::migration` is `true`, clients may change addresses at will, e.g. when
-    /// switching to a cellular internet connection.
-    pub fn remote_address(&self) -> SocketAddr {
+    /// Returns `None` if the initial path has been closed. For multipath connections, use
+    /// [`Path::remote_address`](crate::Path::remote_address) to query a specific path.
+    pub fn remote_address(&self) -> Option<SocketAddr> {
         self.0
             .state
             .lock("remote_address")
             .inner
-            .remote_address(None)
-            .unwrap() // safe to unwrap, there is always at least one path
+            .remote_address(PathId::INITIAL)
+            .ok()
     }
 
-    /// The peer's UDP address for a specific path
+    /// The local UDP address on the initial path
     ///
-    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if no path with the given [`PathId`] exists.
-    pub fn path_remote_address(&self, path_id: PathId) -> Result<SocketAddr, PathError> {
-        self.0
-            .state
-            .lock("path_remote_address")
-            .inner
-            .remote_address(Some(path_id))
-    }
-
-    /// The local IP address
-    ///
-    /// This will be the same as the address the endpoint is bound to, even if
-    /// the endpoint is bound to a wildcard address like `0.0.0.0` or `::`.
-    ///
-    /// This will return the IP address of the first available path in the connection.
-    pub fn local_ip(&self) -> IpAddr {
+    /// Returns `None` if the initial path has been closed. For multipath connections, use
+    /// [`Path::local_address`](crate::Path::local_address) to query a specific path.
+    pub fn local_address(&self) -> Option<SocketAddr> {
         self.0
             .state
             .lock("local_ip")
             .inner
-            .local_address(None)
-            .unwrap() // safe to unwrap, there is always at least one path
-            .ip()
-    }
-
-    /// The local UDP address for a specific path
-    ///
-    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if no path with the given [`PathId`] exists.
-    pub fn path_local_address(&self, path_id: PathId) -> Result<SocketAddr, PathError> {
-        self.0
-            .state
-            .lock("path_local_address")
-            .inner
-            .local_address(Some(path_id))
+            .local_address(PathId::INITIAL)
+            .ok()
     }
 
     /// Current best estimate of this connection's latency (round-trip-time)
@@ -684,26 +651,9 @@ impl Connection {
         self.0.state.lock("rtt").inner.rtt(None).unwrap_or_default()
     }
 
-    /// Current best estimate of a specific path's latency (round-trip-time)
-    ///
-    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if no path with the given [`PathId`] exists.
-    pub fn path_rtt(&self, path_id: PathId) -> Result<Duration, PathError> {
-        self.0.state.lock("path_rtt").inner.rtt(Some(path_id))
-    }
-
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         self.0.state.lock("stats").inner.stats()
-    }
-
-    /// Returns statistics for a specific path
-    pub fn path_stats(&self, path_id: PathId) -> Result<proto::PathStats, PathError> {
-        self.0
-            .state
-            .lock("path_stats")
-            .inner
-            .path_stats(path_id)
-            .ok_or_else(|| PathError::NotFound)
     }
 
     /// Current state of the congestion control algorithm, for debugging purposes
@@ -717,18 +667,6 @@ impl Connection {
             .congestion_state(None)
             .unwrap() // safe because congestion state is always available with `None`
             .clone_box()
-    }
-
-    /// Current state of the congestion control algorithm for a specific path, for debugging purposes
-    ///
-    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if no path with the given [`PathId`] exists.
-    pub fn path_congestion_state(&self, path_id: PathId) -> Result<Box<dyn Controller>, PathError> {
-        self.0
-            .state
-            .lock("path_congestion_state")
-            .inner
-            .congestion_state(Some(path_id))
-            .map(|c| c.clone_box())
     }
 
     /// Parameters negotiated during the handshake
@@ -1137,12 +1075,24 @@ impl Future for ReadDatagram<'_> {
 }
 
 pin_project! {
-    /// Future produced by [`Connection::send_datagram_wait`]
+    /// Future produced by [`Connection::send_datagram_wait`] or [`Path::send_datagram_wait`](crate::Path::send_datagram_wait)
     pub struct SendDatagram<'a> {
         conn: &'a ConnectionRef,
+        path_id: PathId,
         data: Option<Bytes>,
         #[pin]
         notify: Notified<'a>,
+    }
+}
+
+impl<'a> SendDatagram<'a> {
+    pub(crate) fn new(conn: &'a ConnectionRef, path_id: PathId, data: Bytes) -> Self {
+        Self {
+            conn,
+            path_id,
+            data: Some(data),
+            notify: conn.shared.datagrams_unblocked.notified(),
+        }
     }
 }
 
@@ -1158,7 +1108,7 @@ impl Future for SendDatagram<'_> {
         match state
             .inner
             .datagrams()
-            .send(this.data.take().unwrap(), false)
+            .send_on_path(*this.path_id, this.data.take().unwrap(), false)
         {
             Ok(()) => {
                 state.wake();
@@ -1180,6 +1130,7 @@ impl Future for SendDatagram<'_> {
                 UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
                 Disabled => SendDatagramError::Disabled,
                 TooLarge => SendDatagramError::TooLarge,
+                UnsupportedByPath => SendDatagramError::UnsupportedByPath,
             })),
         }
     }
@@ -1910,6 +1861,9 @@ pub enum SendDatagramError {
     /// The connection was lost
     #[error("connection lost")]
     ConnectionLost(#[from] ConnectionError),
+    /// The path specified does not support datagrams or is not active
+    #[error("path does not support datagrams")]
+    UnsupportedByPath,
 }
 
 /// The maximum amount of datagrams which will be produced in a single `drive_transmit` call

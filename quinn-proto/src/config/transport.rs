@@ -48,6 +48,7 @@ pub struct TransportConfig {
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
+    // pub(crate) datagram_send_buffer_size_per_path: usize, // TODO
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
 

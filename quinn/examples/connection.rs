@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
         let conn = incoming_conn.await.unwrap();
         println!(
             "[server] connection accepted: addr={}",
-            conn.remote_address()
+            conn.remote_address().unwrap()
         );
         // Dropping all handles associated with a connection implicitly closes it
     });
@@ -33,7 +33,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
         .unwrap()
         .await
         .unwrap();
-    println!("[client] connected: addr={}", connection.remote_address());
+    println!(
+        "[client] connected: addr={}",
+        connection.remote_address().unwrap()
+    );
 
     // Waiting for a stream will complete with an error when the server closes the connection
     let _ = connection.accept_uni().await;

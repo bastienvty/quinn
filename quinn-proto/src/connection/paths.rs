@@ -643,6 +643,12 @@ pub(super) enum PathMap<T> {
     Multi { inner: Vec<Option<T>>, len: usize },
 }
 
+impl<T: Default> Default for PathMap<T> {
+    fn default() -> Self {
+        Self::Single(T::default())
+    }
+}
+
 impl<T> PathMap<T> {
     pub(super) fn new(max_path_id: PathId) -> Self {
         Self::Multi {

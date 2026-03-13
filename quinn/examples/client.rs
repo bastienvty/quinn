@@ -159,12 +159,8 @@ async fn run(options: Opt) -> Result<()> {
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let addr = socket.local_addr().unwrap();
         eprintln!("rebinding to {addr}");
-        let initial_path_id = conn.initial_path().map(|p| p.id());
         endpoint
-            .rebind(
-                socket,
-                conn.path_local_address(initial_path_id.unwrap()).ok(),
-            )
+            .rebind(socket, conn.local_address())
             .expect("rebind failed");
     }
 

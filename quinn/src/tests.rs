@@ -720,11 +720,10 @@ async fn rebind_recv() {
     info!("connected");
     connected_recv.notified().await;
 
-    use proto::PathId;
     client
         .rebind(
             UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
-            connection.path_local_address(PathId::INITIAL).ok(),
+            connection.local_address(),
         )
         .unwrap();
     info!("rebound");
@@ -1005,8 +1004,12 @@ async fn open_path() {
     )
     .unwrap();
 
-    let local = conn.path_local_address(PathId::INITIAL).unwrap();
-    let remote = server_conn.path_remote_address(PathId::INITIAL).unwrap();
+    let local = conn.path(PathId::INITIAL).unwrap().local_address().unwrap();
+    let remote = server_conn
+        .path(PathId::INITIAL)
+        .unwrap()
+        .remote_address()
+        .unwrap();
     let new_path = conn.open_path(local, remote).unwrap().await.unwrap();
     assert_eq!(u32::from(new_path.id), 1);
 }

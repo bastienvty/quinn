@@ -869,7 +869,7 @@ impl<'a> Transmitter<'a> {
                 && sendable_frames.path_exclusive
                 && builder.buf.segment_size()
                     == self.conn.path_data(path_id).current_mtu() as usize
-                && self.conn.datagrams.outgoing.is_empty()),
+                && !self.conn.datagrams.has_outgoing(path_id)),
             "SendableFrames was {sendable_frames:?}, but only ACKs have been written"
         );
 

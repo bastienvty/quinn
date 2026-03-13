@@ -460,6 +460,11 @@ impl Connection {
                 path.pns_mut(Epoch::Data).dedup.insert(pn);
             }
 
+            // Ensure a datagram outgoing queue exists for the new path
+            if self.datagrams.outgoing.get(path_id).is_none() {
+                self.datagrams.outgoing.insert(path_id, Default::default());
+            }
+
             self.timers.set(
                 Timer::PerPath(path_id, PathTimer::PathValidation),
                 now + 3 * self.pto(Epoch::Data, path_id),
@@ -1010,7 +1015,8 @@ impl Connection {
                                     if active.mtud.confirm_black_hole(now) {
                                         active.congestion.on_mtu_update(active.mtud.current_mtu());
                                         if let Some(max_datagram_size) = max_datagram_size {
-                                            self.datagrams.drop_oversized(max_datagram_size);
+                                            self.datagrams
+                                                .drop_oversized(path_id, max_datagram_size);
                                         }
                                         path.stats.black_holes_detected += 1;
                                     }
@@ -1076,7 +1082,12 @@ impl Connection {
 
     /// Returns connection statistics
     pub fn stats(&mut self) -> ConnectionStats {
-        self.stats.queued_datagrams = self.datagrams.outgoing.len();
+        self.stats.queued_datagrams = self
+            .datagrams
+            .outgoing
+            .values()
+            .map(|q| q.queue.len())
+            .sum();
         self.stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
 
         for (path_id, path) in self.paths.iter() {
@@ -1378,46 +1389,32 @@ impl Connection {
         self.active_paths().map(|(id, _)| id).collect()
     }
 
-    /// The remote socket address for a path, or the first available path if none specified
+    /// The peer's UDP address for the given path
     ///
-    /// If `path_id` is `None`, returns the remote address of the first available path.
-    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
-    /// If the path exists but is pending, returns [`Err`]`(`[`PathError::Pending`]`)`.
-    pub fn remote_address(&self, path_id: Option<PathId>) -> Result<SocketAddr, PathError> {
-        match path_id {
-            Some(id) => {
-                let path = self.paths.get(id).ok_or(PathError::NotFound)?;
-                Ok(path
-                    .data
-                    .active()
-                    .ok_or(PathError::Pending)?
-                    .addresses
-                    .remote)
-            }
-            // safe: a connection always has at least one active path, otherwise it would have been closed
-            None => Ok(self.active_paths().next().unwrap().1.addresses.remote),
-        }
+    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if the path doesn't exist or was closed.
+    /// Returns [`Err`]`(`[`PathError::Pending`]`)` if the path exists but is not yet validated.
+    pub fn remote_address(&self, path_id: PathId) -> Result<SocketAddr, PathError> {
+        let path = self.paths.get(path_id).ok_or(PathError::NotFound)?;
+        Ok(path
+            .data
+            .active()
+            .ok_or(PathError::Pending)?
+            .addresses
+            .remote)
     }
 
-    /// The local socket address for a path, or the first available path if none specified
+    /// The local UDP address used by the given path
     ///
-    /// If `path_id` is `None`, returns the local address of the first available path.
-    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
-    /// If the path exists but is pending, returns [`Err`]`(`[`PathError::Pending`]`)`.
-    pub fn local_address(&self, path_id: Option<PathId>) -> Result<SocketAddr, PathError> {
-        match path_id {
-            Some(id) => {
-                let path = self.paths.get(id).ok_or(PathError::NotFound)?;
-                Ok(path
-                    .data
-                    .active()
-                    .ok_or(PathError::Pending)?
-                    .addresses
-                    .local)
-            }
-            // Safe, there is always at least one path
-            None => Ok(self.active_paths().next().unwrap().1.addresses.local),
-        }
+    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if the path doesn't exist or was closed.
+    /// Returns [`Err`]`(`[`PathError::Pending`]`)` if the path exists but is not yet validated.
+    pub fn local_address(&self, path_id: PathId) -> Result<SocketAddr, PathError> {
+        let path = self.paths.get(path_id).ok_or(PathError::NotFound)?;
+        Ok(path
+            .data
+            .active()
+            .ok_or(PathError::Pending)?
+            .addresses
+            .local)
     }
 
     /// Current best estimate of this connection's latency (round-trip-time)
@@ -4439,7 +4436,7 @@ impl Connection {
             && builder.frame_space_remaining() > frame::Datagram::SIZE_BOUND
             && epoch == Epoch::Data
         {
-            match self.datagrams.write(builder, stats) {
+            match self.datagrams.write(path_id, builder, stats) {
                 true => {
                     sent_datagrams = true;
                 }
@@ -4651,6 +4648,7 @@ impl Connection {
             trace!(local_max_path_id = %self.local_max_path_id, rem_max_path_id = %self.rem_max_path_id, "negotiated multipath parameters");
 
             self.paths.promote(self.local_max_path_id);
+            self.datagrams.outgoing.promote(self.local_max_path_id);
         }
 
         if let Some(token) = params.stateless_reset_token {
@@ -4983,7 +4981,8 @@ impl Connection {
             || self
                 .datagrams
                 .outgoing
-                .front()
+                .get(path_id)
+                .and_then(|q| q.queue.front())
                 .is_some_and(|x| x.size(true) <= max_size);
 
         SendableFrames {

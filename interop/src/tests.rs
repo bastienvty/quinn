@@ -79,7 +79,8 @@ impl FeatureTest {
         }
     }
 
-    pub fn _description(&self) -> &'static str {
+    #[allow(dead_code)]
+    pub fn description(&self) -> &'static str {
         match self {
             FeatureTest::Handshake => "Handshake completes with enable_multipath=0x01",
             FeatureTest::PathValidation => {
@@ -302,14 +303,14 @@ impl TestSuite {
         if needs_additional_path {
             debug!("Opening additional path for tests that require it");
             let path = conn
-                .open_path("[::]:0".parse()?, conn.remote_address())?
+                .open_path("[::]:0".parse()?, conn.remote_address().unwrap())?
                 .await
                 .map_err(|e| anyhow!("Failed to open additional path: {}", e))?;
 
             info!(
                 "Additional path opened: {} -> {}",
-                conn.path_local_address(path.id()).unwrap(),
-                conn.remote_address()
+                path.local_address().unwrap(),
+                conn.remote_address().unwrap()
             );
             self.path = Some(path);
         }
@@ -458,24 +459,24 @@ impl TestSuite {
         }
         Ok(format!(
             "Handshake completed. Remote: {}",
-            conn.remote_address()
+            conn.remote_address().unwrap()
         ))
     }
 
     /// Test V: Path Validation
     async fn test_path_validation(&self, conn: &Connection) -> Result<(String, Path)> {
         let new_path = conn
-            .open_path("[::]:0".parse()?, conn.remote_address())?
+            .open_path("[::]:0".parse()?, conn.remote_address().unwrap())?
             .await
             .map_err(|e| anyhow!("Failed to validate path: {}", e))?;
 
-        conn.ping_on_path(new_path.id());
+        new_path.ping();
 
         Ok((
             format!(
                 "Path validation succeeded. Opened path from {} to {}.",
-                conn.path_local_address(new_path.id()).unwrap(),
-                conn.remote_address()
+                new_path.local_address().unwrap(),
+                conn.remote_address().unwrap()
             ),
             new_path,
         ))
@@ -496,7 +497,7 @@ impl TestSuite {
         let response = recv.read_to_end(100 * 1024 * 1024).await?;
 
         for path_id in conn.paths().iter() {
-            if let Ok(path_stats) = conn.path_stats(*path_id) {
+            if let Ok(path_stats) = conn.path(*path_id).unwrap().stats() {
                 if path_stats.received_bytes == 0 {
                     return Err(anyhow!("No data received on path {}", path_id));
                 }
@@ -622,7 +623,7 @@ impl TestSuite {
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         conn.ping();
-        conn.ping_on_path(path.id());
+        path.ping();
 
         Ok("Key update sent on all paths successfully".to_string())
     }
@@ -662,7 +663,7 @@ impl TestSuite {
         let new_socket = std::net::UdpSocket::bind("[::]:0")?;
         let new_addr = new_socket.local_addr()?;
 
-        let old_addr = conn.path_local_address(path.id()).ok();
+        let old_addr = path.local_address().ok();
         endpoint.rebind(new_socket, old_addr)?;
 
         // Wait for migration to complete
@@ -723,7 +724,7 @@ impl TestSuite {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             debug!("Attempting to open new path");
-            let res = conn.open_path("[::]:0".parse()?, conn.remote_address());
+            let res = conn.open_path("[::]:0".parse()?, conn.remote_address().unwrap());
             if let Err(err) = res {
                 match err {
                     PathError::MaxPathIdReached(MaxPathIdError::Both)

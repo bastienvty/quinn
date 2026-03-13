@@ -50,7 +50,7 @@ fn run_server(
         let connection = endpoint.accept().await.unwrap().await.unwrap();
         println!(
             "[server] incoming connection: addr={}",
-            connection.remote_address()
+            connection.remote_address().unwrap()
         );
     });
 
@@ -61,5 +61,8 @@ fn run_server(
 async fn run_client(endpoint: &Endpoint, server_addr: SocketAddr) {
     let connect = endpoint.connect(server_addr, "localhost").unwrap();
     let connection = connect.await.unwrap();
-    println!("[client] connected: addr={}", connection.remote_address());
+    println!(
+        "[client] connected: addr={}",
+        connection.remote_address().unwrap()
+    );
 }
