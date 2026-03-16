@@ -190,10 +190,26 @@ pub struct ControllerMetrics {
 }
 
 /// Constructs controllers on demand
+///
+/// Implementors must override exactly one of [`build`] or
+/// [`build_for_path`]. [`build`] is retained for backwards compatibility.
+/// New implementations should prefer [`build_for_path`].
+///
+/// [`build`]: Self::build
+/// [`build_for_path`]: Self::build_for_path
 pub trait ControllerFactory {
     /// Construct a fresh `Controller`
-    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller>;
+    ///
+    /// Kept for backwards compatibility. New implementations should override
+    /// [`build_for_path`](Self::build_for_path) instead.
+    #[allow(unused_variables)]
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        panic!("build or build_for_path must be implemented");
+    }
+
     /// Construct a fresh `Controller` for a specific path ID
+    ///
+    /// The default implementation delegates to [`build`](Self::build), ignoring `path_id`.
     #[allow(unused_variables)]
     fn build_for_path(
         self: Arc<Self>,

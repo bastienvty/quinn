@@ -108,7 +108,7 @@ impl<'a> Transmitter<'a> {
 
     /// Schedule a path for packet transmission using the configured packet scheduler
     #[hotpath::measure]
-    fn schedule_path(&mut self, max_size: u64) -> Option<PathId> {
+    fn schedule_path(&mut self) -> Option<PathId> {
         // First handle priority paths (those with pending challenges or ACKs)
         if let Some(priority_path) = self.priority_path() {
             return Some(priority_path);
@@ -136,7 +136,7 @@ impl<'a> Transmitter<'a> {
                 let cwnd = path.congestion.window();
                 let in_flight = path.in_flight.bytes;
                 let mtu = path.current_mtu() as u64;
-                let is_ready = !path.congested && cwnd > in_flight + max_size;
+                let is_ready = !path.congested && cwnd > in_flight + path.current_mtu() as u64;
 
                 let info = crate::scheduler::SchedulerPathInfo {
                     path_id,
@@ -167,7 +167,7 @@ impl<'a> Transmitter<'a> {
     }
 
     #[hotpath::measure]
-    fn handshake(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
+    fn poll_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         // Only the initial path is used during handshake phase
         let path_id = PathId::INITIAL;
         let mut epoch = Epoch::Initial;
@@ -358,20 +358,14 @@ impl<'a> Transmitter<'a> {
     }
 
     #[hotpath::measure]
-    fn established(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
+    fn poll_established(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         debug_assert!(
             self.conn.state.is_established(),
             "discrepancy between transmit phase and connection state",
         );
 
-        let max_size = self
-            .conn
-            .active_paths()
-            .map(|(_, d)| d.current_mtu())
-            .max()? as u64;
-
         // Use packet scheduler to select the best path for transmission
-        let path_id = match self.schedule_path(max_size) {
+        let path_id = match self.schedule_path() {
             Some(path_id) => path_id,
             None => self.conn.paths.first().map(|(id, _)| id)?,
         };
@@ -501,12 +495,12 @@ impl<'a> Transmitter<'a> {
             // path validation can occur while the link is saturated.
             if builder.buf.num_datagrams() == 1 {
                 let path_data = self.conn.path_data_mut(path_id);
-                let local = path_data.addresses.local;
-                let dscp = path_data.dscp;
                 if let Some((token, remote)) = path_data
                     .path_responses
                     .pop_off_path(path_data.addresses.remote)
                 {
+                    let local = path_data.addresses.local;
+                    let dscp = path_data.dscp;
                     builder.write_frame_with_log_msg(
                         frame::PathResponse(token),
                         &mut self.conn.stats.frame_tx,
@@ -624,7 +618,7 @@ impl<'a> Transmitter<'a> {
     }
 
     #[hotpath::measure]
-    fn closing(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
+    fn poll_closing(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         match self.conn.state {
             State::Drained => {
                 self.conn.app_limited = true;
@@ -1033,9 +1027,9 @@ impl<'a> Transmitter<'a> {
         }
 
         let result = match self.phase {
-            TransmitPhase::Handshake => self.handshake(buf),
-            TransmitPhase::Established => self.established(buf),
-            TransmitPhase::Closing => self.closing(buf),
+            TransmitPhase::Handshake => self.poll_handshake(buf),
+            TransmitPhase::Established => self.poll_established(buf),
+            TransmitPhase::Closing => self.poll_closing(buf),
         };
 
         if result.is_none() {

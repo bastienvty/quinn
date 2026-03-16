@@ -1,4 +1,4 @@
-use std::fmt::{self, Write};
+use std::fmt;
 use std::ops::Range;
 
 use tinyvec::TinyVec;
@@ -22,17 +22,7 @@ pub(crate) struct ArrayRangeSet(TinyVec<[Range<u64>; ARRAY_RANGE_SET_INLINE_CAPA
 
 impl fmt::Debug for ArrayRangeSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_char('[')?;
-        let mut first = true;
-        for range in self.0.iter() {
-            if !first {
-                f.write_char(',')?;
-            }
-            write!(f, "{range:?}")?;
-            first = false;
-        }
-        f.write_char(']')?;
-        Ok(())
+        f.debug_list().entries(self.0.iter()).finish()
     }
 }
 

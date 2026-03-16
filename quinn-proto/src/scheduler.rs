@@ -10,7 +10,6 @@ mod min_rtt;
 mod pats;
 mod random;
 mod round_robin;
-mod weight_rr;
 
 pub use ecf::{EcfScheduler, EcfSchedulerConfig};
 pub use lower_rtt::{LowerRTTScheduler, LowerRTTSchedulerConfig};
@@ -18,7 +17,6 @@ pub use min_rtt::{MinRTTScheduler, MinRTTSchedulerConfig};
 pub use pats::{PatsScheduler, PatsSchedulerConfig};
 pub use random::{RandomScheduler, RandomSchedulerConfig};
 pub use round_robin::{RoundRobinScheduler, RoundRobinSchedulerConfig};
-pub use weight_rr::{WeightRRScheduler, WeightRRSchedulerConfig};
 
 /// Per-path metrics for scheduling decisions
 #[derive(Debug, Clone, Copy)]

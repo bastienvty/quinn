@@ -863,12 +863,12 @@ impl Connection {
             // path validation can occur while the link is saturated.
             if epoch == Epoch::Data && builder.buf.num_datagrams() == 1 {
                 let path_data = self.path_data_mut(path_id);
-                let local = path_data.addresses.local;
-                let dscp = path_data.dscp;
                 if let Some((token, remote)) = path_data
                     .path_responses
                     .pop_off_path(path_data.addresses.remote)
                 {
+                    let local = path_data.addresses.local;
+                    let dscp = path_data.dscp;
                     // TODO(flub): We need to use the right CID!  We shouldn't use the same
                     //    CID as the current active one for the path.  Though see also
                     //    https://github.com/quinn-rs/quinn/issues/2184
