@@ -252,7 +252,7 @@ impl<'a> SendStream<'a> {
             .ok_or(WriteError::ClosedStream)?;
 
         if limit == 0 {
-            tracing::debug!(
+            trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"
             );

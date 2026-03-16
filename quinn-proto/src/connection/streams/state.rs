@@ -414,7 +414,8 @@ impl StreamsState {
         self.queued_streams_stats().1
     }
 
-    pub(crate) fn _stream_pending_bytes(&self, id: StreamId) -> Option<usize> {
+    #[allow(unused)] // TODO(@bastienvty): use when pinning
+    pub(crate) fn stream_pending_bytes(&self, id: StreamId) -> Option<usize> {
         self.send.get(&id)?.as_ref().map(|s| s.pending.len())
     }
 
@@ -777,7 +778,6 @@ impl StreamsState {
                 // If it's no longer sensible to write to a stream (even to detect an error) then don't
                 // report it.
                 if stream.is_writable() && stream.max_data > stream.offset() {
-                    // debug!(stream = ?id, "stream unblocked by connection flow control");
                     return Some(StreamEvent::Writable { id });
                 }
             }

@@ -8,7 +8,7 @@ use crate::packet::BufLen;
 /// The buffer in which to write datagrams for [`Connection::poll_transmit`]
 ///
 /// The `poll_transmit` function writes zero or more datagrams to a buffer. Multiple
-/// datagrams are possible in case GSO (Generic Segmentation Offload) is supported.
+/// datagrams are possible if GSO (Generic Segmentation Offload) is supported.
 ///
 /// This buffer tracks datagrams being written to it. There is always a "current" datagram,
 /// which is started by calling [`TransmitBuf::start_new_datagram`]. Writing to the buffer
@@ -74,6 +74,7 @@ impl<'a> TransmitBuf<'a> {
         }
     }
 
+    #[allow(unused)] // TODO(@bastienvty): how to handle with multipath?
     pub(in crate::connection) fn set_segment_size(&mut self, mtu: usize) {
         debug_assert!(
             self.datagram_start == 0 && self.buf_capacity == 0 && self.num_datagrams == 0,

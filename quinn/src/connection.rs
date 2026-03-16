@@ -1562,7 +1562,6 @@ impl State {
             }
 
             if transmits >= MAX_TRANSMIT_DATAGRAMS {
-                // tracing::debug!("transmit limit reached: {} datagrams sent", transmits);
                 // TODO: What isn't ideal here yet is that if we don't poll all
                 // datagrams that could be sent we don't go into the `app_limited`
                 // state and CWND continues to grow until we get here the next time.
@@ -1646,11 +1645,7 @@ impl State {
                 ConnectionLost { reason } => {
                     self.terminate(reason, shared);
                 }
-                Stream(StreamEvent::Writable { id }) => {
-                    tracing::debug!("waking writable stream {}", id);
-
-                    wake_stream(id, &mut self.blocked_writers)
-                }
+                Stream(StreamEvent::Writable { id }) => wake_stream(id, &mut self.blocked_writers),
                 Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
                     shared.stream_incoming[Dir::Uni as usize].notify_waiters();
                 }

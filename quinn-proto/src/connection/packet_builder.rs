@@ -33,7 +33,7 @@ pub(super) struct PacketBuilder<'a, 'b> {
     pub(super) tag_len: usize,
     pub(super) _span: tracing::span::EnteredSpan,
     sent_frames: SentFrames,
-}
+} // TODO(@bastienvty): add logic with qlog
 
 impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// Write a new packet header to `buffer` and determine the packet's properties
@@ -227,7 +227,6 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         let frame = frame.into();
         frame.encode(&mut self.frame_space_mut());
         stats.record(frame.get_type());
-        // self.qlog.record(&frame);
         match msg {
             Some(msg) => trace!(%frame, msg),
             None => trace!(%frame),
@@ -278,7 +277,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             .get_mut(path_id)
             .map(|p| p.data_and_pns_mut(epoch))
         else {
-            return; // unreachable! should never happen
+            unreachable!("packet built for non-existent path");
         };
         let in_flight = data.in_flight.bytes;
         let generation = data.generation();

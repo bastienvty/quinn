@@ -96,7 +96,7 @@ impl<'a> Transmitter<'a> {
                 let pns = path.pns(Epoch::Data);
                 if pns.immediate_ack_pending
                     || pns.pending_acks.immediate_ack_required()
-                    || pns.ping_pending.contains(&path_id)
+                    || pns.ping_pending
                     || pns.loss_probes > 0
                 {
                     return Some(path_id);
@@ -189,18 +189,18 @@ impl<'a> Transmitter<'a> {
         let rem_cid = self.active_remote_cid(path_id)?;
 
         loop {
-            let max_packet_size = if transmit.datagram_remaining_mut() > 0 {
-                transmit.datagram_remaining_mut()
-            } else {
-                transmit.segment_size()
+            let max_packet_size = match transmit.datagram_remaining_mut() {
+                0 => transmit.segment_size(),
+                v => v,
             };
 
-            let can_send = self
+            let sendable_frames = self
                 .conn
                 .space_can_send(epoch, path_id, max_packet_size, false);
             let path_should_send = {
                 let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
-                !can_send.is_empty() || self.conn.spaces[epoch].crypto.is_some() && needs_loss_probe
+                !sendable_frames.is_empty()
+                    || self.conn.spaces[epoch].crypto.is_some() && needs_loss_probe
             };
 
             if !path_should_send {
@@ -214,8 +214,13 @@ impl<'a> Transmitter<'a> {
             }
 
             let send_blocked = if path_should_send && transmit.datagram_remaining_mut() == 0 {
-                self.conn
-                    .path_congestion_check(epoch, path_id, &transmit, &can_send, self.now)
+                self.conn.path_congestion_check(
+                    epoch,
+                    path_id,
+                    &transmit,
+                    &sendable_frames,
+                    self.now,
+                )
             } else {
                 PathBlocked::No
             };
@@ -260,13 +265,13 @@ impl<'a> Transmitter<'a> {
                 path_id,
                 rem_cid,
                 &mut transmit,
-                can_send.other,
+                sendable_frames.other,
                 self.conn,
             )?;
             last_packet_number = Some(builder.exact_number);
             coalesce = coalesce && !builder.short_header;
 
-            if epoch == Epoch::Initial && (self.conn.side.is_client() || can_send.other) {
+            if epoch == Epoch::Initial && (self.conn.side.is_client() || sendable_frames.other) {
                 // https://datatracker.ietf.org/doc/html/rfc9000#section-14.1
                 pad_datagram |= PadDatagram::ToMinMtu;
             } else if epoch == Epoch::Data && self.conn.config.pad_to_mtu {
@@ -278,7 +283,7 @@ impl<'a> Transmitter<'a> {
                 path_id,
                 false,
                 &mut builder,
-                can_send,
+                sendable_frames,
                 &mut pad_datagram,
             );
             only_sent_ack = only_sent_ack && builder.sent_frames().is_ack_only(&self.conn.streams);
@@ -353,7 +358,7 @@ impl<'a> Transmitter<'a> {
     }
 
     #[hotpath::measure]
-    fn established_with_gso(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
+    fn established(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
         debug_assert!(
             self.conn.state.is_established(),
             "discrepancy between transmit phase and connection state",
@@ -427,22 +432,27 @@ impl<'a> Transmitter<'a> {
                 transmit.segment_size()
             };
 
-            let can_send = self
-                .conn
-                .space_can_send(epoch, path_id, max_packet_size, is_backup);
+            let sendable_frames =
+                self.conn
+                    .space_can_send(epoch, path_id, max_packet_size, is_backup);
             let path_should_send = {
                 let path_should_send = if is_backup {
-                    can_send.path_exclusive
+                    sendable_frames.path_exclusive
                 } else {
-                    !can_send.is_empty()
+                    !sendable_frames.is_empty()
                 };
                 let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
                 self.conn.spaces[epoch].crypto.is_some() && path_should_send || needs_loss_probe
             };
 
             let send_blocked = if path_should_send {
-                self.conn
-                    .path_congestion_check(epoch, path_id, &transmit, &can_send, self.now)
+                self.conn.path_congestion_check(
+                    epoch,
+                    path_id,
+                    &transmit,
+                    &sendable_frames,
+                    self.now,
+                )
             } else {
                 PathBlocked::No
             };
@@ -478,7 +488,7 @@ impl<'a> Transmitter<'a> {
                 path_id,
                 rem_cid,
                 &mut transmit,
-                can_send.other,
+                sendable_frames.other,
                 self.conn,
             )?;
             last_packet_number = Some(builder.exact_number);
@@ -522,7 +532,7 @@ impl<'a> Transmitter<'a> {
                 path_id,
                 is_backup,
                 &mut builder,
-                can_send,
+                sendable_frames,
                 &mut pad_datagram,
             );
             only_sent_ack = only_sent_ack && builder.sent_frames().is_ack_only(&self.conn.streams);
@@ -534,261 +544,6 @@ impl<'a> Transmitter<'a> {
                 PacketResult::Done => {}
                 PacketResult::Clip => transmit.clip_datagram_size(),
                 PacketResult::Truncated => break,
-            }
-        }
-
-        self.finalize_transmit(
-            path_id,
-            last_packet_number,
-            only_sent_ack,
-            congestion_blocked,
-            &transmit,
-        );
-
-        // Send MTU probe if necessary
-        if transmit.is_empty() {
-            let next_pn = self.conn.paths.get(path_id)?.pns(epoch).peek();
-            let probe_size = self
-                .conn
-                .path_data_mut(path_id)
-                .mtud
-                .poll_transmit(self.now, next_pn)?;
-
-            // We are definitely sending a DPLPMTUD probe.
-            debug_assert_eq!(transmit.num_datagrams(), 0);
-            transmit.start_new_datagram_with_size(probe_size as usize);
-
-            let mut builder = PacketBuilder::new(
-                self.now,
-                epoch,
-                path_id,
-                rem_cid,
-                &mut transmit,
-                true,
-                self.conn,
-            )?;
-
-            // We implement MTU probes as ping packets padded up to the probe size
-            trace!(?probe_size, "writing MTUD probe via PING");
-            builder.write_frame(frame::Ping, &mut self.conn.stats.frame_tx);
-
-            // If supported by the peer, we want no delays to the probe's ACK
-            if self.conn.peer_supports_ack_frequency() {
-                builder.write_frame(frame::ImmediateAck, &mut self.conn.stats.frame_tx);
-            }
-
-            builder.finish_and_track(self.now, self.conn, PadDatagram::ToSize(probe_size));
-
-            self.conn.paths.get_mut(path_id)?.stats.sent_plpmtud_probes += 1;
-        }
-
-        self.conn
-            .stats
-            .udp_tx
-            .on_sent(transmit.num_datagrams() as u64, transmit.len());
-        let dscp = self.conn.dscp;
-        let path_data = self.conn.path_data_mut(path_id);
-        let destination = path_data.addresses.remote;
-        trace!(
-            segment_size = transmit.segment_size(),
-            last_datagram_len = transmit.len() % transmit.segment_size(),
-            ?destination,
-            "sending {} bytes in {} datagrams",
-            transmit.len(),
-            transmit.num_datagrams()
-        );
-        path_data.total_sent = path_data.total_sent.saturating_add(transmit.len() as u64);
-
-        Some(Transmit {
-            source: path_data.addresses.local,
-            destination,
-            dscp: path_data.dscp.or(dscp),
-            ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
-            size: transmit.len(),
-            segment_size: match transmit.num_datagrams() {
-                1 => None,
-                _ => Some(transmit.segment_size()),
-            },
-            path_id,
-        })
-    }
-
-    #[hotpath::measure]
-    fn _established(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
-        debug_assert!(
-            self.conn.state.is_established(),
-            "discrepancy between transmit phase and connection state",
-        );
-
-        let max_size = self
-            .conn
-            .active_paths()
-            .map(|(_, d)| d.current_mtu())
-            .max()? as u64;
-
-        // Use packet scheduler to select the best path for transmission
-        let path_id = match self.schedule_path(max_size) {
-            Some(path_id) => path_id,
-            None => self.conn.paths.first().map(|(id, _)| id)?,
-        };
-        let epoch = Epoch::Data;
-
-        let has_available_path = self
-            .conn
-            .active_paths()
-            .any(|(_, d)| d.path_status.effective_status() == PathStatusType::Available);
-
-        let mut transmit = TransmitBuf::new(
-            buf,
-            self.max_datagrams,
-            self.conn.path_data(path_id).current_mtu().into(),
-        );
-
-        if let Some(challenge) =
-            self.conn
-                .send_prev_path_challenge(self.now, &mut transmit, path_id)
-        {
-            return Some(challenge);
-        }
-
-        self.check_ack_frequency();
-
-        // Whether only ACKs were sent in this transmit operation
-        let mut only_sent_ack = true;
-
-        // Whether congestion control stopped the next packet from being sent. Further
-        // packets could still be built, as e.g. tail-loss probes are not congestion
-        // limited.
-        let mut congestion_blocked = false;
-
-        // The packet number of the last built packet
-        let mut last_packet_number = None;
-
-        // Check if there is at least one active CID to use for sending
-        // TODO(@bastienvty): if fails, try another path
-        let rem_cid = self.active_remote_cid(path_id)?;
-
-        'packet: {
-            // Is the path backup when available paths exist?
-            let is_backup = has_available_path
-                && self.conn.path_data(path_id).path_status.effective_status()
-                    == PathStatusType::Backup;
-
-            let max_packet_size = if transmit.datagram_remaining_mut() > 0 {
-                tracing::warn!("1-RTT packet transmission should not coalesce packets");
-                break 'packet;
-            } else {
-                transmit.segment_size()
-            };
-
-            let can_send = self
-                .conn
-                .space_can_send(epoch, path_id, max_packet_size, is_backup);
-            let path_should_send = {
-                let path_should_send = if is_backup {
-                    can_send.path_exclusive
-                } else {
-                    !can_send.is_empty()
-                };
-                let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
-                self.conn.spaces[epoch].crypto.is_some() && path_should_send || needs_loss_probe
-            };
-
-            let send_blocked = if path_should_send {
-                // Only check congestion control if a new datagram is needed
-                self.conn
-                    .path_congestion_check(epoch, path_id, &transmit, &can_send, self.now)
-            } else {
-                PathBlocked::No
-            };
-            if send_blocked != PathBlocked::No {
-                trace!(?epoch, %path_id, ?send_blocked, "congestion blocked");
-                congestion_blocked = true;
-            }
-
-            if !path_should_send || send_blocked != PathBlocked::No {
-                // Nothing to do on this path
-                if self.conn.spaces[epoch].crypto.is_some() {
-                    trace!(?epoch, %path_id, "nothing to send");
-                }
-                break 'packet;
-            }
-
-            if self.start_new_datagram(epoch, path_id, &mut transmit) {
-                break 'packet;
-            }
-            let mut pad_datagram = PadDatagram::No;
-
-            //
-            // From here on, we've determined that a packet will definitely be sent.
-            //
-
-            if let Some(ref mut prev) = self.conn.prev_crypto {
-                prev.update_unacked = false;
-            }
-
-            let mut builder = PacketBuilder::new(
-                self.now,
-                epoch,
-                path_id,
-                rem_cid,
-                &mut transmit,
-                can_send.other,
-                self.conn,
-            )?;
-            last_packet_number = Some(builder.exact_number);
-
-            if self.conn.config.pad_to_mtu {
-                pad_datagram |= PadDatagram::ToSegmentSize;
-            }
-
-            // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that
-            // path validation can occur while the link is saturated.
-            if builder.buf.num_datagrams() == 1 {
-                let path_data = self.conn.path_data_mut(path_id);
-                let local = path_data.addresses.local;
-                let dscp = path_data.dscp;
-                if let Some((token, remote)) = path_data
-                    .path_responses
-                    .pop_off_path(path_data.addresses.remote)
-                {
-                    builder.write_frame_with_log_msg(
-                        frame::PathResponse(token),
-                        &mut self.conn.stats.frame_tx,
-                        Some("(off-path)"),
-                    );
-                    builder.pad_to(MIN_INITIAL_SIZE);
-                    builder.finish_and_track(self.now, self.conn, PadDatagram::ToMinMtu);
-                    self.conn.stats.udp_tx.on_sent(1, transmit.len());
-                    return Some(Transmit {
-                        source: local,
-                        destination: remote,
-                        dscp: dscp.or(self.conn.dscp),
-                        ecn: None,
-                        size: buf.len(),
-                        segment_size: None,
-                        path_id,
-                    });
-                }
-            }
-
-            self.populate_packet(
-                epoch,
-                path_id,
-                is_backup,
-                &mut builder,
-                can_send,
-                &mut pad_datagram,
-            );
-            only_sent_ack = only_sent_ack && builder.sent_frames().is_ack_only(&self.conn.streams);
-
-            // We cannot coalesce 1-RTT packets together, we can however fill a packet with frames
-            // up to its maximum size. If we need a new datagram for the next packet, this means that
-            // we need to finish the current packet with/without padding.
-            match self.finish_packet(false, pad_datagram, builder) {
-                PacketResult::Done => {}
-                PacketResult::Clip => transmit.clip_datagram_size(),
-                PacketResult::Truncated => break 'packet,
             }
         }
 
@@ -1107,7 +862,7 @@ impl<'a> Transmitter<'a> {
         path_id: PathId,
         is_backup: bool,
         builder: &mut PacketBuilder,
-        can_send: SendableFrames,
+        sendable_frames: SendableFrames,
         pad_datagram: &mut PadDatagram,
     ) {
         self.conn
@@ -1121,13 +876,13 @@ impl<'a> Transmitter<'a> {
         // writing ACKs.
         debug_assert!(
             !(builder.sent_frames().is_ack_only(&self.conn.streams)
-                && !can_send.acks
-                && can_send.other
-                && can_send.path_exclusive
+                && !sendable_frames.acks
+                && sendable_frames.other
+                && sendable_frames.path_exclusive
                 && builder.buf.segment_size()
                     == self.conn.path_data(path_id).current_mtu() as usize
                 && self.conn.datagrams.outgoing.is_empty()),
-            "SendableFrames was {can_send:?}, but only ACKs have been written"
+            "SendableFrames was {sendable_frames:?}, but only ACKs have been written"
         );
 
         if builder.sent_frames().requires_padding {
@@ -1279,7 +1034,7 @@ impl<'a> Transmitter<'a> {
 
         let result = match self.phase {
             TransmitPhase::Handshake => self.handshake(buf),
-            TransmitPhase::Established => self.established_with_gso(buf),
+            TransmitPhase::Established => self.established(buf),
             TransmitPhase::Closing => self.closing(buf),
         };
 

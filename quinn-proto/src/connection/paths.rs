@@ -624,13 +624,6 @@ impl<T> PathMap<T> {
         }
     }
 
-    // pub(super) fn add(&mut self, value: T) -> PathId {
-    //     let id = PathId(self.inner.len() as u32);
-    //     self.inner.push(Some(value));
-    //     self.len += 1;
-    //     id
-    // }
-
     pub(super) fn insert(&mut self, id: PathId, value: T) {
         if let Self::Multi { inner, len } = self {
             let idx = id.0 as usize;

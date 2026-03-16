@@ -80,8 +80,7 @@ pub(super) struct PacketNumberSpace {
     pub(super) largest_ack_eliciting_sent: u64,
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
-    /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
+    /// Transmitted but not acked packets, indexed by packet number
     pub(super) sent_packets: SortedIndexBuffer<SentPacket>,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
@@ -101,8 +100,8 @@ pub(super) struct PacketNumberSpace {
     pub(super) loss_time: Option<Instant>,
     /// Number of tail loss probes to send
     pub(super) loss_probes: u32,
-    /// Paths for which a PING frame should be sent
-    pub(super) ping_pending: FxHashSet<PathId>,
+    /// Needs to send a PING frame on this path to elicit an ACK and probe for loss
+    pub(super) ping_pending: bool,
     /// Whether an IMMEDIATE_ACK frame should be sent in the next packet
     ///
     /// When set, the next packet on this path will include an IMMEDIATE_ACK frame,
@@ -144,7 +143,7 @@ impl PacketNumberSpace {
             time_of_last_ack_eliciting_packet: None,
             loss_time: None,
             loss_probes: 0,
-            ping_pending: FxHashSet::default(),
+            ping_pending: false,
             immediate_ack_pending: false,
 
             pn_filter,
@@ -175,7 +174,7 @@ impl PacketNumberSpace {
             time_of_last_ack_eliciting_packet: None,
             loss_time: None,
             loss_probes: 0,
-            ping_pending: FxHashSet::default(),
+            ping_pending: false,
             immediate_ack_pending: false,
 
             pn_filter,
@@ -347,7 +346,7 @@ pub(super) struct SentPacket {
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
     /// The largest packet number acknowledged by this packet
-    pub(super) largest_acked: TinyVec<[(PathId, u64); 2]>,
+    pub(super) largest_acked: TinyVec<[(PathId, u64); 4]>,
     /// Data which needs to be retransmitted in case the packet is lost.
     /// The data is boxed to minimize `SentPacket` size for the typical case of
     /// packets only containing ACKs and STREAM frames.
