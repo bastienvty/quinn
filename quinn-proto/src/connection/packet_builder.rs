@@ -357,7 +357,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut self.buf.as_mut_slice()[encode_start..];
         self.partial_encode.finish(
-            conn.multipath_enabled().then_some(self.path_id),
+            (conn.multipath_enabled() && self.epoch == Epoch::Data).then_some(self.path_id),
             packet_buf,
             header_crypto,
             Some((self.exact_number, packet_crypto)),

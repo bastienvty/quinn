@@ -4683,7 +4683,8 @@ impl Connection {
         let result = packet_crypto::decrypt_packet_body(
             packet,
             &self.spaces,
-            self.multipath_enabled().then_some(path_id),
+            (self.multipath_enabled() && packet.header.epoch() == Epoch::Data)
+                .then_some(path_id),
             self.zero_rtt_crypto.as_ref(),
             self.key_phase,
             self.prev_crypto.as_ref(),
