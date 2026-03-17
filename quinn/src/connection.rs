@@ -865,7 +865,7 @@ impl Connection {
     pub fn set_max_path_id(&self, path_id: u32) {
         let mut conn = self.0.state.lock("set_max_path_id");
         let now = conn.runtime.now();
-        conn.inner.set_max_path_id(now, path_id.into());
+        conn.inner.set_max_path_id(now, path_id);
         // May need to send MAX_PATH_ID to make progress
         conn.wake();
     }
@@ -1501,7 +1501,7 @@ impl State {
             .unwrap_or(NonZeroUsize::MIN)
             .min(MAX_TRANSMIT_SEGMENTS);
 
-        let mut transmit_iter = self.inner.poll_transmit_iter(now, max_datagrams);
+        let mut transmit_iter = self.inner.poll_transmit(now, max_datagrams);
 
         loop {
             let t = match self.buffered_transmit.take() {

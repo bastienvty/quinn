@@ -235,7 +235,7 @@ fn max_path_id() {
 
     // Server increases MAX_PATH_ID
     pair.server_conn_mut(server_ch)
-        .set_max_path_id(Instant::now(), PathId(MAX_ADD_PATHS));
+        .set_max_path_id(Instant::now(), MAX_ADD_PATHS);
     pair.drive();
     let stats = pair.server_conn_mut(server_ch).stats();
 
@@ -250,7 +250,7 @@ fn max_path_id() {
 
     // Client increases MAX_PATH_ID, as it is greater than server's, no new CIDs are sent
     pair.client_conn_mut(client_ch)
-        .set_max_path_id(Instant::now(), PathId(MAX_ADD_PATHS + 1));
+        .set_max_path_id(Instant::now(), MAX_ADD_PATHS + 1);
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
 
@@ -291,7 +291,7 @@ fn paths_blocked() {
 
     // Client increases MAX_PATH_ID to 1 but cannot open a path as server's max is still 0
     let client_conn = pair.client_conn_mut(client_ch);
-    client_conn.set_max_path_id(Instant::now(), PathId(1));
+    client_conn.set_max_path_id(Instant::now(), 1);
     assert_matches!(
         client_conn.open_path(local, remote, Instant::now()),
         Err(PathError::MaxPathIdReached(MaxPathIdError::Remote))
@@ -321,8 +321,7 @@ fn paths_blocked() {
     // Server increases MAX_PATH_ID to 2, client can now open a path but cannot open another one
     // as its max is only 1
     let now = Instant::now();
-    pair.server_conn_mut(client_ch)
-        .set_max_path_id(now, PathId(2));
+    pair.server_conn_mut(client_ch).set_max_path_id(now, 2);
     pair.drive();
 
     let client_conn = pair.client_conn_mut(client_ch);
@@ -352,7 +351,7 @@ fn path_cids_blocked() {
     let (mut pair, client_ch, server_ch) = multipath_pair(0, 1);
 
     pair.client_conn_mut(client_ch)
-        .set_max_path_id(Instant::now(), PathId(1));
+        .set_max_path_id(Instant::now(), 1);
     pair.drive_client();
 
     // Client will not have received any CIDs before trying to open a path,

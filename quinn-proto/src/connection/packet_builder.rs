@@ -446,16 +446,10 @@ impl std::ops::BitOr for PadDatagram {
 
     fn bitor(self, rhs: Self) -> Self::Output {
         match (self, rhs) {
-            (Self::No, rhs) => rhs,
-            (Self::ToSize(size), Self::No) => Self::ToSize(size),
+            (Self::No, rhs) | (rhs, Self::No) => rhs,
+            (Self::ToMinMtu, _) | (_, Self::ToMinMtu) => Self::ToMinMtu,
+            (Self::ToSegmentSize, _) | (_, Self::ToSegmentSize) => Self::ToSegmentSize,
             (Self::ToSize(a), Self::ToSize(b)) => Self::ToSize(a.max(b)),
-            (Self::ToSize(_), Self::ToSegmentSize) => Self::ToSegmentSize,
-            (Self::ToSize(_), Self::ToMinMtu) => Self::ToMinMtu,
-            (Self::ToSegmentSize, Self::No) => Self::ToSegmentSize,
-            (Self::ToSegmentSize, Self::ToSize(_)) => Self::ToSegmentSize,
-            (Self::ToSegmentSize, Self::ToSegmentSize) => Self::ToSegmentSize,
-            (Self::ToSegmentSize, Self::ToMinMtu) => Self::ToMinMtu,
-            (Self::ToMinMtu, _) => Self::ToMinMtu,
         }
     }
 }

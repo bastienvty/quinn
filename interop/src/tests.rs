@@ -1,9 +1,7 @@
 //! Multipath QUIC feature tests
 
 use anyhow::{Result, anyhow};
-use quinn::{
-    Connection, Endpoint, MaxPathIdError, Path, PathError, PathId, PathStatusType, scheduler,
-};
+use quinn::{Connection, Endpoint, MaxPathIdError, Path, PathError, PathStatusType, scheduler};
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -81,7 +79,7 @@ impl FeatureTest {
         }
     }
 
-    pub fn description(&self) -> &'static str {
+    pub fn _description(&self) -> &'static str {
         match self {
             FeatureTest::Handshake => "Handshake completes with enable_multipath=0x01",
             FeatureTest::PathValidation => {
@@ -251,7 +249,7 @@ pub struct TestSuite {
     bind_addr: SocketAddr,
     insecure: bool,
     keylog: bool,
-    max_paths: PathId,
+    max_paths: u32,
     path: Option<Path>,
 }
 
@@ -268,7 +266,7 @@ impl TestSuite {
             bind_addr,
             insecure,
             keylog,
-            max_paths: PathId(max_paths),
+            max_paths: max_paths,
             path: None,
         }
     }
@@ -418,7 +416,7 @@ impl TestSuite {
 
         // Configure multipath transport
         let mut transport_config = quinn_proto::TransportConfig::default();
-        transport_config.max_additional_paths(self.max_paths.0.saturating_sub(1));
+        transport_config.max_additional_paths(self.max_paths.saturating_sub(1));
         transport_config.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
         transport_config.packet_scheduler(Arc::new(scheduler::RoundRobinSchedulerConfig));
 
@@ -497,8 +495,8 @@ impl TestSuite {
 
         let response = recv.read_to_end(100 * 1024 * 1024).await?;
 
-        for path_id in 0..=conn.paths().len() as u32 {
-            if let Ok(path_stats) = conn.path_stats(PathId(path_id)) {
+        for path_id in conn.paths().iter() {
+            if let Ok(path_stats) = conn.path_stats(*path_id) {
                 if path_stats.received_bytes == 0 {
                     return Err(anyhow!("No data received on path {}", path_id));
                 }
@@ -692,7 +690,7 @@ impl TestSuite {
             return Err(anyhow!("No additional paths available"));
         }
 
-        conn.set_max_path_id(self.max_paths.0 + 1);
+        conn.set_max_path_id(self.max_paths + 1);
 
         let stats = conn.stats();
         let pcid_tx = stats.frame_tx.path_new_connection_id;
@@ -716,7 +714,7 @@ impl TestSuite {
 
         Ok(format!(
             "Local MAX_PATH_ID increased to {} successfully",
-            self.max_paths.0 + 1
+            self.max_paths + 1
         ))
     }
 

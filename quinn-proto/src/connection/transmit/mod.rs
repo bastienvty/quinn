@@ -194,13 +194,12 @@ impl<'a> Transmitter<'a> {
                 v => v,
             };
 
-            let sendable_frames = self
+            let can_send = self
                 .conn
                 .space_can_send(epoch, path_id, max_packet_size, false);
             let path_should_send = {
                 let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
-                !sendable_frames.is_empty()
-                    || self.conn.spaces[epoch].crypto.is_some() && needs_loss_probe
+                !can_send.is_empty() || self.conn.spaces[epoch].crypto.is_some() && needs_loss_probe
             };
 
             if !path_should_send {
@@ -214,23 +213,23 @@ impl<'a> Transmitter<'a> {
             }
 
             let send_blocked = if path_should_send && transmit.datagram_remaining_mut() == 0 {
-                self.conn.path_congestion_check(
-                    epoch,
-                    path_id,
-                    &transmit,
-                    &sendable_frames,
-                    self.now,
-                )
+                self.conn
+                    .path_congestion_check(epoch, path_id, &transmit, &can_send, self.now)
             } else {
                 PathBlocked::No
             };
-            if send_blocked != PathBlocked::No {
-                congestion_blocked = true;
-                if epoch < Epoch::Data {
-                    epoch = epoch.next();
-                    continue;
-                } else {
-                    break;
+
+            match send_blocked {
+                PathBlocked::No => {}
+                PathBlocked::Unknown => break,
+                _ => {
+                    congestion_blocked = true;
+                    if epoch < Epoch::Data {
+                        epoch = epoch.next();
+                        continue;
+                    } else {
+                        break;
+                    }
                 }
             }
 
@@ -265,13 +264,13 @@ impl<'a> Transmitter<'a> {
                 path_id,
                 rem_cid,
                 &mut transmit,
-                sendable_frames.other,
+                can_send.other,
                 self.conn,
             )?;
             last_packet_number = Some(builder.exact_number);
             coalesce = coalesce && !builder.short_header;
 
-            if epoch == Epoch::Initial && (self.conn.side.is_client() || sendable_frames.other) {
+            if epoch == Epoch::Initial && (self.conn.side.is_client() || can_send.other) {
                 // https://datatracker.ietf.org/doc/html/rfc9000#section-14.1
                 pad_datagram |= PadDatagram::ToMinMtu;
             } else if epoch == Epoch::Data && self.conn.config.pad_to_mtu {
@@ -283,7 +282,7 @@ impl<'a> Transmitter<'a> {
                 path_id,
                 false,
                 &mut builder,
-                sendable_frames,
+                can_send,
                 &mut pad_datagram,
             );
             only_sent_ack = only_sent_ack && builder.sent_frames().is_ack_only(&self.conn.streams);
@@ -412,11 +411,6 @@ impl<'a> Transmitter<'a> {
                 == PathStatusType::Backup;
 
         loop {
-            if self.conn.paths.get(path_id).is_none() {
-                // The path was removed while processing
-                break;
-            }
-
             // A new datagram is always started at each iteration of this loop
             // as we do not coalesce 1-RTT packets together.
             let max_packet_size = if transmit.datagram_remaining_mut() > 0 {
@@ -426,33 +420,33 @@ impl<'a> Transmitter<'a> {
                 transmit.segment_size()
             };
 
-            let sendable_frames =
-                self.conn
-                    .space_can_send(epoch, path_id, max_packet_size, is_backup);
+            let can_send = self
+                .conn
+                .space_can_send(epoch, path_id, max_packet_size, is_backup);
             let path_should_send = {
                 let path_should_send = if is_backup {
-                    sendable_frames.path_exclusive
+                    can_send.path_exclusive
                 } else {
-                    !sendable_frames.is_empty()
+                    !can_send.is_empty()
                 };
                 let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
                 self.conn.spaces[epoch].crypto.is_some() && path_should_send || needs_loss_probe
             };
 
             let send_blocked = if path_should_send {
-                self.conn.path_congestion_check(
-                    epoch,
-                    path_id,
-                    &transmit,
-                    &sendable_frames,
-                    self.now,
-                )
+                self.conn
+                    .path_congestion_check(epoch, path_id, &transmit, &can_send, self.now)
             } else {
                 PathBlocked::No
             };
-            if send_blocked != PathBlocked::No {
-                trace!(?epoch, %path_id, ?send_blocked, "congestion blocked");
-                congestion_blocked = true;
+
+            match send_blocked {
+                PathBlocked::No => {}
+                PathBlocked::Unknown => break,
+                _ => {
+                    trace!(?epoch, %path_id, ?send_blocked, "congestion blocked");
+                    congestion_blocked = true;
+                }
             }
 
             if !path_should_send || send_blocked != PathBlocked::No {
@@ -482,7 +476,7 @@ impl<'a> Transmitter<'a> {
                 path_id,
                 rem_cid,
                 &mut transmit,
-                sendable_frames.other,
+                can_send.other,
                 self.conn,
             )?;
             last_packet_number = Some(builder.exact_number);
@@ -526,7 +520,7 @@ impl<'a> Transmitter<'a> {
                 path_id,
                 is_backup,
                 &mut builder,
-                sendable_frames,
+                can_send,
                 &mut pad_datagram,
             );
             only_sent_ack = only_sent_ack && builder.sent_frames().is_ack_only(&self.conn.streams);

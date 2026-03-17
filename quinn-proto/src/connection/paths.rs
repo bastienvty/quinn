@@ -36,15 +36,14 @@ use crate::connection::cid_state::CidState;
 
 /// A unique identifier for a network path.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub struct PathId(pub u32);
+pub struct PathId(pub(crate) u32);
 
 impl PathId {
-    /// The minimum value for a PathId
-    pub const MIN: Self = Self(0);
-    /// The maximum value for a PathId
-    pub const MAX: Self = Self(u32::MAX);
     /// Initial PathId, the only one used if MPQUIC is not enabled.
     pub const INITIAL: Self = Self(0);
+    /// The maximum value for a PathId
+    #[cfg(test)]
+    pub(crate) const MAX: Self = Self(u32::MAX);
 
     pub(crate) const fn new(id: u32) -> Self {
         Self(id)
@@ -59,8 +58,7 @@ impl PathId {
         self.saturating_add(Self(1))
     }
 
-    fn saturating_add(self, rhs: impl Into<Self>) -> Self {
-        let rhs = rhs.into();
+    fn saturating_add(self, rhs: Self) -> Self {
         let inner = self.0.saturating_add(rhs.0);
         Self(inner)
     }
@@ -96,12 +94,6 @@ impl coding::Decodable for PathId {
         let val = VarInt::decode(buf)?;
         let raw = u32::try_from(val.0).map_err(|_| coding::UnexpectedEnd)?;
         Ok(Self(raw))
-    }
-}
-
-impl From<u32> for PathId {
-    fn from(id: u32) -> Self {
-        Self::new(id)
     }
 }
 
@@ -737,7 +729,7 @@ impl<T> PathMap<T> {
 
 impl<T> FromIterator<(PathId, T)> for PathMap<T> {
     fn from_iter<I: IntoIterator<Item = (PathId, T)>>(iter: I) -> Self {
-        let mut map = Self::new(0.into());
+        let mut map = Self::new(PathId::INITIAL);
         for (id, value) in iter {
             map.insert(id, value);
         }

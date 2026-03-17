@@ -1008,5 +1008,5 @@ async fn open_path() {
     let local = conn.path_local_address(PathId::INITIAL).unwrap();
     let remote = server_conn.path_remote_address(PathId::INITIAL).unwrap();
     let new_path = conn.open_path(local, remote).unwrap().await.unwrap();
-    assert_eq!(new_path.id, PathId(1));
+    assert_eq!(u32::from(new_path.id), 1);
 }

@@ -449,7 +449,7 @@ impl TestEndpoint {
                 while let Some(event) = conn.poll_endpoint_events() {
                     endpoint_events.push((*ch, event));
                 }
-                let mut transmit_iter = conn.poll_transmit_iter(now, MAX_DATAGRAMS);
+                let mut transmit_iter = conn.poll_transmit(now, MAX_DATAGRAMS);
                 while let Some(transmit) = transmit_iter.poll_transmit(&mut buf) {
                     let size = transmit.size;
                     self.outbound.extend(split_transmit(transmit, &buf[..size]));

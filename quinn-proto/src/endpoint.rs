@@ -166,12 +166,6 @@ impl Endpoint {
         data: BytesMut,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
-        // debug!(
-        //     "Receiving datagram on {:?} with ip {:?} from {:?}",
-        //     local,
-        //     local.ip(),
-        //     remote
-        // );
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
         let addresses = FourTuple { remote, local };
