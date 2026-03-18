@@ -617,12 +617,13 @@ impl StreamsState {
         fair: bool,
     ) -> frame::StreamMetaVec {
         let buf = &mut Vec::with_capacity(capacity);
-        let mut tbuf = crate::connection::TransmitBuf::new(buf, std::num::NonZeroUsize::MIN, 1_200);
+        let mut tbuf =
+            crate::connection::transmit::TransmitBuf::new(buf, std::num::NonZeroUsize::MIN, 1_200);
         tbuf.start_new_datagram_with_size(capacity);
         let builder = &mut PacketBuilder::simple_data_buf(&mut tbuf);
         let stats = &mut FrameStats::default();
         self.write_stream_frames(builder, path_id, fair, stats);
-        builder.sent_frames().stream_frames.clone()
+        builder.stream_frames().clone()
     }
 
     /// Notify the application that new streams were opened or a stream became readable.

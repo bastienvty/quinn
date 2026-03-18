@@ -2,11 +2,14 @@ use bytes::{BufMut, Bytes};
 use rand::Rng;
 use tracing::{debug, trace, trace_span};
 
-use super::{Connection, SentFrames, spaces::SentPacket};
+use super::{SentFrames, TransmitBuf};
 use crate::{
     ConnectionId, FrameStats, Instant, MIN_INITIAL_SIZE, TransportError, TransportErrorCode,
     coding::Encodable,
-    connection::{ConnectionSide, PathId, TransmitBuf, spaces::Retransmits},
+    connection::{
+        Connection, ConnectionSide, PathId,
+        spaces::{Retransmits, SentPacket},
+    },
     frame::{self, Close, EncodableFrame, MaybeFrame},
     packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
 };
@@ -19,8 +22,8 @@ use crate::{
 ///
 /// The builder manages the write buffer into which the packet is written, and directly
 /// implements [`BufMut`] to write frames into the packet.
-pub(super) struct PacketBuilder<'a, 'b> {
-    pub(super) buf: &'a mut TransmitBuf<'b>,
+pub(in crate::connection) struct PacketBuilder<'a, 'b> {
+    pub(in crate::connection) buf: &'a mut TransmitBuf<'b>,
     pub(super) epoch: Epoch,
     path_id: PathId,
     pub(super) partial_encode: PartialEncode,
@@ -202,7 +205,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// - Register the sent frame with the given [`FrameStats`].
     /// - If the qlog feature is enabled, register the frame.
     /// - Log the frame.
-    pub(super) fn write_frame<'c>(
+    pub(in crate::connection) fn write_frame<'c>(
         &mut self,
         frame: impl Into<EncodableFrame<'c>>,
         stats: &mut FrameStats,
@@ -218,7 +221,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// - Register the sent frame with the given [`FrameStats`].
     /// - If the qlog feature is enabled, register the frame.
     /// - Log the frame. If a `msg` is given, this will be added to the log.
-    pub(super) fn write_frame_with_log_msg<'c>(
+    pub(in crate::connection) fn write_frame_with_log_msg<'c>(
         &mut self,
         frame: impl Into<EncodableFrame<'c>>,
         stats: &mut FrameStats,
@@ -243,7 +246,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         self.buf.limit(self.frame_space_remaining())
     }
 
-    pub(super) fn sent_frames(&self) -> &SentFrames {
+    pub(in crate::connection) fn sent_frames(&self) -> &SentFrames {
         &self.sent_frames
     }
 
@@ -389,7 +392,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     ///
     /// This leaves space in the datagram for the cryptographic tag that needs to be written
     /// when the packet is finished.
-    pub(super) fn frame_space_remaining(&self) -> usize {
+    pub(in crate::connection) fn frame_space_remaining(&self) -> usize {
         self.buf.remaining_mut().saturating_sub(self.tag_len)
     }
 
@@ -416,6 +419,11 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             _span: trace_span!("test").entered(),
             sent_frames: SentFrames::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::connection) fn stream_frames(&self) -> &frame::StreamMetaVec {
+        &self.sent_frames.stream_frames
     }
 }
 
