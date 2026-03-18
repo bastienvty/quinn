@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use bytes::{BufMut, Bytes};
 use rand::Rng;
 use tracing::{debug, trace, trace_span};
@@ -14,6 +16,28 @@ use crate::{
     packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
 };
 
+pub(super) struct DatagramBuilder<'a> {
+    buf: TransmitBuf<'a>,
+    pad: PadDatagram,
+    coalesce_allowed: bool,
+}
+
+impl<'a> DatagramBuilder<'a> {
+    pub(super) fn new(
+        buf: &'a mut Vec<u8>,
+        coalesce_allowed: bool,
+        max_datagrams: NonZeroUsize,
+        mtu: usize,
+    ) -> Self {
+        let buf = TransmitBuf::new(buf, max_datagrams, mtu);
+        Self {
+            buf,
+            pad: PadDatagram::No,
+            coalesce_allowed,
+        }
+    }
+}
+
 /// QUIC packet builder
 ///
 /// This allows building QUIC packets: it takes care of writing the header, allows writing
@@ -23,18 +47,18 @@ use crate::{
 /// The builder manages the write buffer into which the packet is written, and directly
 /// implements [`BufMut`] to write frames into the packet.
 pub(in crate::connection) struct PacketBuilder<'a, 'b> {
-    pub(in crate::connection) buf: &'a mut TransmitBuf<'b>,
-    pub(super) epoch: Epoch,
+    pub(super) buf: &'a mut TransmitBuf<'b>,
+    epoch: Epoch,
     path_id: PathId,
-    pub(super) partial_encode: PartialEncode,
-    pub(super) ack_eliciting: bool,
+    partial_encode: PartialEncode,
+    ack_eliciting: bool,
     pub(super) exact_number: u64,
     pub(super) short_header: bool,
     /// Smallest absolute position in the associated buffer that must be occupied by this packet's
     /// frames
-    pub(super) min_size: usize,
-    pub(super) tag_len: usize,
-    pub(super) _span: tracing::span::EnteredSpan,
+    min_size: usize,
+    tag_len: usize,
+    _span: tracing::span::EnteredSpan,
     sent_frames: SentFrames,
 } // TODO(@bastienvty): add logic with qlog
 
@@ -400,12 +424,20 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         self.sent_frames.requires_padding = true;
     }
 
+    pub(crate) fn put_slice(&mut self, slice: &[u8]) {
+        self.buf.put_slice(slice);
+    }
+
     pub(crate) fn retransmits_mut(&mut self) -> &mut Retransmits {
         self.sent_frames.retransmits_mut()
     }
 
     #[cfg(test)]
-    pub(crate) fn simple_data_buf(buf: &'a mut TransmitBuf<'b>) -> Self {
+    pub(crate) fn simple_data_buf(buf: &'a mut TransmitBuf<'b>, capacity: usize) -> Self
+    where
+        'b: 'a,
+    {
+        buf.start_new_datagram_with_size(capacity);
         Self {
             buf,
             epoch: Epoch::Data,

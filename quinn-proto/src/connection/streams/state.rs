@@ -4,7 +4,6 @@ use std::{
     mem,
 };
 
-use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
@@ -604,7 +603,7 @@ impl StreamsState {
             while offsets.start != offsets.end {
                 let data = stream.pending.get(offsets.clone());
                 offsets.start += data.len() as u64;
-                builder.buf.put_slice(data);
+                builder.put_slice(data);
             }
         }
     }
@@ -616,11 +615,10 @@ impl StreamsState {
         capacity: usize,
         fair: bool,
     ) -> frame::StreamMetaVec {
-        let buf = &mut Vec::with_capacity(capacity);
-        let mut tbuf =
-            crate::connection::transmit::TransmitBuf::new(buf, std::num::NonZeroUsize::MIN, 1_200);
-        tbuf.start_new_datagram_with_size(capacity);
-        let builder = &mut PacketBuilder::simple_data_buf(&mut tbuf);
+        use crate::connection::transmit::TransmitBuf;
+        let mut buf = Vec::with_capacity(capacity);
+        let mut transmit_buf = TransmitBuf::new(&mut buf, std::num::NonZeroUsize::MIN, 1_200);
+        let builder = &mut PacketBuilder::simple_data_buf(&mut transmit_buf, capacity);
         let stats = &mut FrameStats::default();
         self.write_stream_frames(builder, path_id, fair, stats);
         builder.stream_frames().clone()

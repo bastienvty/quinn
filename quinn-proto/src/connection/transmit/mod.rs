@@ -346,7 +346,7 @@ impl<'a> Transmitter<'a> {
                     .is_some();
             match self.finish_packet(coalesce, pad_datagram, builder) {
                 PacketResult::Done => {}
-                PacketResult::Clip => transmit.clip_datagram_size(),
+                PacketResult::Clip => transmit.clip_segment_size(),
                 PacketResult::Truncated => break,
             }
         }
@@ -565,7 +565,7 @@ impl<'a> Transmitter<'a> {
             // we need to finish the current packet with/without padding.
             match self.finish_packet(false, pad_datagram, builder) {
                 PacketResult::Done => {}
-                PacketResult::Clip => transmit.clip_datagram_size(),
+                PacketResult::Clip => transmit.clip_segment_size(),
                 PacketResult::Truncated => break,
             }
         }
@@ -1487,10 +1487,7 @@ impl<'a> Transmitter<'a> {
             // GSO batch after this packet, end the GSO batch here. Ensures
             // that fixed-size frames with heterogeneous sizes
             // (e.g. application datagrams) won't inadvertently waste large
-            // amounts of bandwidth. The exact threshold is a bit arbitrary
-            // and might benefit from further tuning, though there's no
-            // universally optimal value.
-            const MAX_PADDING: usize = 32;
+            // amounts of bandwidth.
             if builder.buf.remaining_mut() > builder.predict_packet_end() + MAX_PADDING {
                 trace!(
                     "GSO truncated by demand for {} padding bytes",
@@ -1933,3 +1930,8 @@ impl SentFrames {
         }
     }
 }
+
+// The exact threshold is a bit arbitrary and might benefit from further tuning, though there's
+// no universally optimal value.
+// TODO: make it configurable
+const MAX_PADDING: usize = 32;

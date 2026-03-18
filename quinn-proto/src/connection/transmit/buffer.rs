@@ -47,7 +47,7 @@ pub(in crate::connection) struct TransmitBuf<'a> {
     /// The number of datagrams already (partially) written into the buffer
     ///
     /// Incremented by a call to [`TransmitBuf::start_new_datagram`].
-    pub(in crate::connection) num_datagrams: usize,
+    num_datagrams: usize,
     /// The segment size of this GSO batch
     ///
     /// The segment size is the size of each datagram in the GSO batch, only the last
@@ -85,19 +85,6 @@ impl<'a> TransmitBuf<'a> {
         self.segment_size = mtu;
     }
 
-    /// Starts a datagram with a custom datagram size
-    ///
-    /// This is a specialized version of [`TransmitBuf::start_new_datagram`] which sets the
-    /// datagram size. Useful for e.g. PATH_CHALLENGE, tail-loss probes or MTU probes.
-    ///
-    /// After the first datagram you can never increase the segment size. If you decrease
-    /// the size of a datagram in a batch, it must be the last datagram of the batch.
-    pub(in crate::connection) fn start_new_datagram_with_size(&mut self, datagram_size: usize) {
-        // Only reserve space for this datagram, usually it is the last one in the batch.
-        let max_capacity_hint = datagram_size;
-        self.new_datagram_inner(datagram_size, max_capacity_hint)
-    }
-
     /// Starts a new datagram in the transmit buffer
     ///
     /// If this starts the second datagram the segment size will be set to the size of the
@@ -106,7 +93,7 @@ impl<'a> TransmitBuf<'a> {
     /// If the underlying buffer does not have enough capacity yet this will allocate enough
     /// capacity for all the datagrams allowed in a single batch. Use
     /// [`TransmitBuf::start_new_datagram_with_size`] if you know you will need less.
-    pub(in crate::connection) fn start_new_datagram(&mut self) {
+    pub(super) fn start_new_datagram(&mut self) {
         // We reserve the maximum space for sending `max_datagrams` upfront to avoid any
         // reallocations if more datagrams have to be appended later on.  Benchmarks have
         // shown a 5-10% throughput improvement compared to continuously resizing the
@@ -116,6 +103,19 @@ impl<'a> TransmitBuf<'a> {
         // efficient.
         let max_capacity_hint = self.max_datagrams.get() * self.segment_size;
         self.new_datagram_inner(self.segment_size, max_capacity_hint)
+    }
+
+    /// Starts a datagram with a custom datagram size
+    ///
+    /// This is a specialized version of [`TransmitBuf::start_new_datagram`] which sets the
+    /// datagram size. Useful for e.g. PATH_CHALLENGE, tail-loss probes or MTU probes.
+    ///
+    /// After the first datagram you can never increase the segment size. If you decrease
+    /// the size of a datagram in a batch, it must be the last datagram of the batch.
+    pub(super) fn start_new_datagram_with_size(&mut self, datagram_size: usize) {
+        // Only reserve space for this datagram, usually it is the last one in the batch.
+        let max_capacity_hint = datagram_size;
+        self.new_datagram_inner(datagram_size, max_capacity_hint)
     }
 
     fn new_datagram_inner(&mut self, datagram_size: usize, max_capacity_hint: usize) {
@@ -152,7 +152,7 @@ impl<'a> TransmitBuf<'a> {
         self.num_datagrams += 1;
     }
 
-    /// Clips the datagram size to the current size
+    /// Clips the segment size to the current size
     ///
     /// Only valid for the first datagram, when the datagram might be smaller than the
     /// segment size. Needed before estimating the available space in the next datagram
@@ -160,7 +160,7 @@ impl<'a> TransmitBuf<'a> {
     ///
     /// Use [`TransmitBuf::start_new_datagram_with_size`] if you need to reduce the size of
     /// the last datagram in a batch.
-    pub(in crate::connection) fn clip_datagram_size(&mut self) {
+    pub(super) fn clip_segment_size(&mut self) {
         debug_assert_eq!(self.num_datagrams, 1);
         if self.buf.len() < self.segment_size {
             trace!(
@@ -183,26 +183,26 @@ impl<'a> TransmitBuf<'a> {
     /// the the segment size will be greater than the current datagram is allowed to be.
     /// Thus [`TransmitBuf::datagram_remaining_mut`] should be used if you need to know the
     /// amount of data that can be written into the datagram.
-    pub(in crate::connection) fn segment_size(&self) -> usize {
+    pub(super) fn segment_size(&self) -> usize {
         self.segment_size
     }
 
     /// Returns the number of datagrams written into the buffer
     ///
     /// The last datagram is not necessarily finished yet.
-    pub(in crate::connection) fn num_datagrams(&self) -> usize {
+    pub(super) fn num_datagrams(&self) -> usize {
         self.num_datagrams
     }
 
     /// Returns the maximum number of datagrams allowed to be written into the buffer
-    pub(in crate::connection) fn max_datagrams(&self) -> NonZeroUsize {
+    pub(super) fn max_datagrams(&self) -> NonZeroUsize {
         self.max_datagrams
     }
 
     /// Returns the start offset of the current datagram in the buffer
     ///
     /// In other words, this offset contains the first byte of the current datagram.
-    pub(in crate::connection) fn datagram_start_offset(&self) -> usize {
+    pub(super) fn datagram_start_offset(&self) -> usize {
         self.datagram_start
     }
 
@@ -210,22 +210,22 @@ impl<'a> TransmitBuf<'a> {
     ///
     /// The first and last datagram in a batch are allowed to be smaller than the maximum
     /// segment size. All datagrams in between need to be exactly this size.
-    pub(in crate::connection) fn datagram_max_offset(&self) -> usize {
+    pub(super) fn datagram_max_offset(&self) -> usize {
         self.datagram_max_offset
     }
 
     /// Returns `true` if the buffer did not have anything written into it
-    pub(in crate::connection) fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
     /// The number of bytes written into the buffer so far
-    pub(in crate::connection) fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.buf.len()
     }
 
     /// Returns the already written bytes in the buffer
-    pub(in crate::connection) fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
         self.buf.as_mut_slice()
     }
 }
