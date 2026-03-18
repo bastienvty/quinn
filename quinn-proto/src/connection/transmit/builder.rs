@@ -6,10 +6,11 @@ use tracing::{debug, trace, trace_span};
 
 use super::{SentFrames, TransmitBuf};
 use crate::{
-    ConnectionId, FrameStats, Instant, MIN_INITIAL_SIZE, TransportError, TransportErrorCode,
+    ConnectionId, FrameStats, INITIAL_MTU, Instant, MIN_INITIAL_SIZE, TransportError,
+    TransportErrorCode,
     coding::Encodable,
     connection::{
-        Connection, ConnectionSide, PathId,
+        Connection, ConnectionSide, MIN_PACKET_SPACE, PathId,
         spaces::{Retransmits, SentPacket},
     },
     frame::{self, Close, EncodableFrame, MaybeFrame},
@@ -17,25 +18,150 @@ use crate::{
 };
 
 pub(super) struct DatagramBuilder<'a> {
+    /// The buffer into which datagrams are built
     buf: TransmitBuf<'a>,
-    pad: PadDatagram,
-    coalesce_allowed: bool,
+    /// Accumulated padding requirement for the current datagram
+    // pub(super) pad: PadDatagram,
+    /// Whether coalescing more packets into the current datagram is allowed
+    // pub(super) coalesce_allowed: bool,
+    /// Whether only ACK frames have been sent across all packets so far
+    pub(super) only_acks: bool,
+    /// Whether congestion control stopped the next packet from being sent. Further
+    /// packets could still be built, as e.g. tail-loss probes are not congestion
+    /// limited.
+    pub(super) congestion_blocked: bool,
+    /// The packet number of the last finished packet
+    last_packet_number: Option<u64>,
 }
 
 impl<'a> DatagramBuilder<'a> {
     pub(super) fn new(
         buf: &'a mut Vec<u8>,
-        coalesce_allowed: bool,
+        // coalesce_allowed: bool,
         max_datagrams: NonZeroUsize,
         mtu: usize,
     ) -> Self {
         let buf = TransmitBuf::new(buf, max_datagrams, mtu);
         Self {
             buf,
-            pad: PadDatagram::No,
-            coalesce_allowed,
+            // pad: PadDatagram::No,
+            // coalesce_allowed,
+            only_acks: true,
+            congestion_blocked: false,
+            last_packet_number: None,
         }
     }
+
+    /// Start a new datagram in the GSO batch
+    ///
+    /// If `loss_probe` is true, the datagram size is clamped to
+    /// `min(INITIAL_MTU, segment_size)` so loss probes can get through even if
+    /// the path MTU has shrunk.
+    pub(super) fn start_new_datagram(&mut self, kind: DatagramKind) {
+        match kind {
+            DatagramKind::Normal => self.buf.start_new_datagram(),
+            DatagramKind::LossProbe => self.buf.start_new_datagram_with_size(std::cmp::min(
+                usize::from(INITIAL_MTU),
+                self.buf.segment_size(),
+            )),
+            DatagramKind::Probe(size) => self.buf.start_new_datagram_with_size(size as usize),
+        }
+
+        // self.pad = PadDatagram::No;
+    }
+
+    /// The maximum packet size for the current or next datagram
+    ///
+    /// Returns `None` if the current datagram still has space but coalescing is
+    /// not allowed (i.e. the caller should finish the current datagram first).
+    pub(super) fn max_packet_size(&self, coalesce: bool) -> Option<usize> {
+        match self.buf.remaining_mut() {
+            0 => Some(self.buf.segment_size()),
+            remaining if coalesce => Some(remaining),
+            _ => None,
+        }
+    }
+
+    pub(super) fn buf(&self) -> &TransmitBuf<'a> {
+        &self.buf
+    }
+
+    pub(super) fn last_packet_number(&self) -> Option<u64> {
+        self.last_packet_number
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(super) fn segment_size(&self) -> usize {
+        self.buf.segment_size()
+    }
+
+    pub(super) fn datagram_start_offset(&self) -> usize {
+        self.buf.datagram_start_offset()
+    }
+
+    pub(super) fn num_datagrams(&self) -> usize {
+        self.buf.num_datagrams()
+    }
+
+    pub(super) fn clip_segment_size(&mut self) {
+        self.buf.clip_segment_size();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Whether there is remaining space in the current datagram
+    pub(super) fn has_space(&self) -> bool {
+        self.buf.remaining_mut() > 0
+    }
+
+    pub(super) fn limit_reached(&self) -> bool {
+        self.buf.num_datagrams() >= self.buf.max_datagrams().get()
+    }
+
+    /// Assert that coalesced packets have enough space
+    pub(super) fn assert_coalesce_space(&self) {
+        if self.buf.datagram_start_offset() < self.buf.len() {
+            debug_assert!(self.buf.remaining_mut() >= MIN_PACKET_SPACE);
+        }
+    }
+
+    /// Start building a new QUIC packet within the current datagram
+    ///
+    /// Writes the packet header into the buffer. Returns `None` if the
+    /// confidentiality limit would be violated.
+    pub(super) fn start_packet(
+        &mut self,
+        now: Instant,
+        epoch: Epoch,
+        path_id: PathId,
+        dst_cid: ConnectionId,
+        ack_eliciting: bool,
+        conn: &mut Connection,
+    ) -> Option<PacketBuilder<'_, 'a>> {
+        let packet_builder = PacketBuilder::new(
+            now,
+            epoch,
+            path_id,
+            dst_cid,
+            &mut self.buf,
+            ack_eliciting,
+            conn,
+        )?;
+        self.last_packet_number = Some(packet_builder.exact_number);
+        // self.coalesce_allowed &= packet_builder.short_header;
+        Some(packet_builder)
+    }
+}
+
+pub(super) enum DatagramKind {
+    Normal,
+    LossProbe,
+    Probe(u16),
 }
 
 /// QUIC packet builder
@@ -47,7 +173,7 @@ impl<'a> DatagramBuilder<'a> {
 /// The builder manages the write buffer into which the packet is written, and directly
 /// implements [`BufMut`] to write frames into the packet.
 pub(in crate::connection) struct PacketBuilder<'a, 'b> {
-    pub(super) buf: &'a mut TransmitBuf<'b>,
+    buf: &'a mut TransmitBuf<'b>,
     epoch: Epoch,
     path_id: PathId,
     partial_encode: PartialEncode,
@@ -67,12 +193,12 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     ///
     /// Marks the connection drained and returns `None` if the confidentiality limit would be
     /// violated.
-    pub(super) fn new(
+    fn new(
         now: Instant,
         epoch: Epoch,
         path_id: PathId,
         dst_cid: ConnectionId,
-        buffer: &'a mut TransmitBuf<'b>,
+        buf: &'a mut TransmitBuf<'b>,
         ack_eliciting: bool,
         conn: &mut Connection,
     ) -> Option<Self>
@@ -162,9 +288,9 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 version,
             }),
         };
-        let partial_encode = header.encode(buffer);
+        let partial_encode = header.encode(buf);
         if conn.peer_params.grease_quic_bit && conn.rng.random() {
-            buffer.as_mut_slice()[partial_encode.start] ^= FIXED_BIT;
+            buf.as_mut_slice()[partial_encode.start] ^= FIXED_BIT;
         }
 
         let (sample_size, tag_len) = if let Some(ref crypto) = space.crypto {
@@ -188,14 +314,14 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         // pn_len + payload_len + tag_len >= sample_size + 4
         // payload_len >= sample_size + 4 - pn_len - tag_len
         let min_size = Ord::max(
-            buffer.len() + (sample_size + 4).saturating_sub(number.len() + tag_len),
+            buf.len() + (sample_size + 4).saturating_sub(number.len() + tag_len),
             partial_encode.start + dst_cid.len() + 6,
         );
-        let max_size = buffer.datagram_max_offset() - tag_len;
+        let max_size = buf.datagram_max_offset() - tag_len;
         debug_assert!(max_size >= min_size);
 
         Some(Self {
-            buf: buffer,
+            buf,
             epoch,
             path_id,
             partial_encode,
@@ -270,10 +396,15 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         self.buf.limit(self.frame_space_remaining())
     }
 
-    pub(in crate::connection) fn sent_frames(&self) -> &SentFrames {
+    pub(super) fn buf(&self) -> &TransmitBuf<'b> {
+        self.buf
+    }
+
+    pub(super) fn sent_frames(&self) -> &SentFrames {
         &self.sent_frames
     }
 
+    /// Finish the current packet: encrypt and track in connection state
     #[hotpath::measure]
     pub(super) fn finish_and_track(
         mut self,
@@ -351,7 +482,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         }
     }
 
-    /// Encrypt packet, returning the length of the packet and whether padding was added
+    /// Finish the current packet: encrypt only, without tracking
+    ///
+    /// Used for packets that are not congestion-controlled (e.g. PATH_CHALLENGE
+    /// to a previous path).
     pub(super) fn finish(self, conn: &mut Connection, now: Instant) -> (usize, bool, SentFrames) {
         debug_assert!(
             self.buf.len() <= self.buf.datagram_max_offset() - self.tag_len,
@@ -420,20 +554,23 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         self.buf.remaining_mut().saturating_sub(self.tag_len)
     }
 
-    pub(crate) fn require_padding(&mut self) {
+    pub(super) fn require_padding(&mut self) {
         self.sent_frames.requires_padding = true;
     }
 
-    pub(crate) fn put_slice(&mut self, slice: &[u8]) {
+    pub(in crate::connection) fn put_slice(&mut self, slice: &[u8]) {
         self.buf.put_slice(slice);
     }
 
-    pub(crate) fn retransmits_mut(&mut self) -> &mut Retransmits {
+    pub(super) fn retransmits_mut(&mut self) -> &mut Retransmits {
         self.sent_frames.retransmits_mut()
     }
 
     #[cfg(test)]
-    pub(crate) fn simple_data_buf(buf: &'a mut TransmitBuf<'b>, capacity: usize) -> Self
+    pub(in crate::connection) fn simple_data_buf(
+        buf: &'a mut TransmitBuf<'b>,
+        capacity: usize,
+    ) -> Self
     where
         'b: 'a,
     {

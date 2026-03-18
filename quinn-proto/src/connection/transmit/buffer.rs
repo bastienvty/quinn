@@ -75,16 +75,6 @@ impl<'a> TransmitBuf<'a> {
         }
     }
 
-    #[allow(unused)] // TODO(@bastienvty): how to handle with multipath?
-    pub(in crate::connection) fn set_segment_size(&mut self, mtu: usize) {
-        debug_assert!(
-            self.datagram_start == 0 && self.datagram_max_offset == 0 && self.num_datagrams == 0,
-            "can only change the segment size if nothing has been written yet"
-        );
-
-        self.segment_size = mtu;
-    }
-
     /// Starts a new datagram in the transmit buffer
     ///
     /// If this starts the second datagram the segment size will be set to the size of the
