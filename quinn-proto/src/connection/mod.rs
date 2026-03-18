@@ -648,14 +648,13 @@ impl Connection {
 
         // Congestion control and pacing checks
         // Tail loss probes must not be blocked by congestion, or a deadlock could arise.
-        let bytes_to_send = buf.segment_size() as u64;
-
-        if !can_send.other && path.pns(epoch).loss_probes > 0 {
-            trace!(?epoch, %path_id, "loss probe needs to be sent");
+        if !can_send.other || path.pns(epoch).loss_probes > 0 {
             return PathBlocked::No;
         }
 
         // safe if here as checked above
+
+        let bytes_to_send = buf.segment_size() as u64;
         let path_data = path.data.active_mut().unwrap();
         if path_data.in_flight.bytes + bytes_to_send >= path_data.congestion.window() {
             trace!(?epoch, %path_id, "blocked by congestion control");
@@ -4683,8 +4682,7 @@ impl Connection {
         let result = packet_crypto::decrypt_packet_body(
             packet,
             &self.spaces,
-            (self.multipath_enabled() && packet.header.epoch() == Epoch::Data)
-                .then_some(path_id),
+            (self.multipath_enabled() && packet.header.epoch() == Epoch::Data).then_some(path_id),
             self.zero_rtt_crypto.as_ref(),
             self.key_phase,
             self.prev_crypto.as_ref(),
