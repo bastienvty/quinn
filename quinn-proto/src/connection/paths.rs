@@ -35,6 +35,11 @@ use crate::connection::ack_recv_timestamp::AckTimestampBuilder;
 use crate::connection::cid_state::CidState;
 
 /// A unique identifier for a network path.
+///
+/// `PathId` values cannot be constructed directly. They are obtained from the API, e.g. via
+/// [`PathId::INITIAL`], [`Connection::paths()`], or path-related events.
+///
+/// [`Connection::paths()`]: crate::Connection::paths
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PathId(pub(crate) u32);
 
