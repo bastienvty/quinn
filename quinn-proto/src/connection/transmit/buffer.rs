@@ -38,9 +38,10 @@ pub(in crate::connection) struct TransmitBuf<'a> {
     datagram_start: usize,
     /// The maximum offset allowed to be used for the current datagram in the buffer
     ///
-    /// The first and last datagram in a batch are allowed to be smaller then the maximum
-    /// size. All datagrams in between need to be exactly this size.
-    buf_capacity: usize,
+    /// The first datagram may be smaller than the MTU, which then defines the segment
+    /// size for the batch. The last datagram may be smaller than the segment size. All
+    /// datagrams in between must be exactly the segment size.
+    datagram_max_offset: usize,
     /// The maximum number of datagrams allowed to write into [`TransmitBuf::buf`]
     max_datagrams: NonZeroUsize,
     /// The number of datagrams already (partially) written into the buffer
@@ -67,7 +68,7 @@ impl<'a> TransmitBuf<'a> {
         Self {
             buf,
             datagram_start: 0,
-            buf_capacity: 0,
+            datagram_max_offset: 0,
             max_datagrams,
             num_datagrams: 0,
             segment_size: mtu,
@@ -77,7 +78,7 @@ impl<'a> TransmitBuf<'a> {
     #[allow(unused)] // TODO(@bastienvty): how to handle with multipath?
     pub(in crate::connection) fn set_segment_size(&mut self, mtu: usize) {
         debug_assert!(
-            self.datagram_start == 0 && self.buf_capacity == 0 && self.num_datagrams == 0,
+            self.datagram_start == 0 && self.datagram_max_offset == 0 && self.num_datagrams == 0,
             "can only change the segment size if nothing has been written yet"
         );
 
@@ -137,8 +138,8 @@ impl<'a> TransmitBuf<'a> {
             0,
             "datagrams in a GSO batch must be aligned to the segment size"
         );
-        self.buf_capacity = self.datagram_start + datagram_size;
-        if self.buf_capacity > self.buf.capacity() {
+        self.datagram_max_offset = self.datagram_start + datagram_size;
+        if self.datagram_max_offset > self.buf.capacity() {
             self.buf
                 .reserve_exact(max_capacity_hint.saturating_sub(self.buf.capacity()));
         }
@@ -163,7 +164,7 @@ impl<'a> TransmitBuf<'a> {
             );
         }
         self.segment_size = self.buf.len();
-        self.buf_capacity = self.buf.len();
+        self.datagram_max_offset = self.buf.len();
     }
 
     /// Returns the GSO segment size
@@ -201,20 +202,20 @@ impl<'a> TransmitBuf<'a> {
 
     /// Returns the maximum offset in the buffer allowed for the current datagram
     ///
-    /// The first and last datagram in a batch are allowed to be smaller then the maximum
-    /// size. All datagrams in between need to be exactly this size.
+    /// The first and last datagram in a batch are allowed to be smaller than the maximum
+    /// segment size. All datagrams in between need to be exactly this size.
     pub(in crate::connection) fn datagram_max_offset(&self) -> usize {
-        self.buf_capacity
+        self.datagram_max_offset
     }
 
     /// Returns the number of bytes that may still be written into this datagram
     pub(in crate::connection) fn datagram_remaining_mut(&self) -> usize {
-        self.buf_capacity.saturating_sub(self.buf.len())
+        self.datagram_max_offset.saturating_sub(self.buf.len())
     }
 
     /// Returns `true` if the buffer did not have anything written into it
     pub(in crate::connection) fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.buf.is_empty()
     }
 
     /// The number of bytes written into the buffer so far
