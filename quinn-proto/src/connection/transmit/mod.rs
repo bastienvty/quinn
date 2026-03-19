@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::{BufMut, Bytes};
+use bytes::Bytes;
 use tinyvec::TinyVec;
 use tracing::{debug, trace};
 
@@ -218,20 +218,17 @@ impl<'a> Transmitter<'a> {
 
         let mut builder = DatagramBuilder::new(
             buf,
-            // true,
+            true,
             self.max_datagrams,
             self.conn.path_data(path_id).current_mtu().into(),
         );
 
         self.check_ack_frequency();
 
-        // Whether this packet can be coalesced with another one in the same datagram.
-        let mut coalesce = true;
-        let mut pad_datagram = PadDatagram::No;
         let rem_cid = self.active_remote_cid(path_id)?;
 
         loop {
-            let max_packet_size = match builder.max_packet_size(coalesce) {
+            let max_packet_size = match builder.max_packet_size() {
                 Some(size) => size,
                 None => break,
             };
@@ -243,17 +240,17 @@ impl<'a> Transmitter<'a> {
             };
 
             if !path_should_send {
-                if epoch < Epoch::Data {
-                    epoch = epoch.next();
-                    continue;
-                } else {
-                    // Nothing to do on this path
-                    break;
+                match epoch.next() {
+                    Some(next_epoch) => {
+                        epoch = next_epoch;
+                        continue;
+                    }
+                    None => break,
                 }
             }
 
             let send_blocked = if path_should_send && !builder.has_space() {
-                self.path_congestion_check(epoch, path_id, builder.buf(), &can_send, self.now)
+                self.path_congestion_check(epoch, path_id, &builder.buf, &can_send, self.now)
             } else {
                 PathBlocked::No
             };
@@ -263,11 +260,12 @@ impl<'a> Transmitter<'a> {
                 PathBlocked::Unknown => break,
                 _ => {
                     builder.congestion_blocked = true;
-                    if epoch < Epoch::Data {
-                        epoch = epoch.next();
-                        continue;
-                    } else {
-                        break;
+                    match epoch.next() {
+                        Some(next_epoch) => {
+                            epoch = next_epoch;
+                            continue;
+                        }
+                        None => break,
                     }
                 }
             }
@@ -276,8 +274,7 @@ impl<'a> Transmitter<'a> {
                 if self.start_new_datagram(epoch, path_id, &mut builder) {
                     break;
                 }
-                coalesce = true;
-                pad_datagram = PadDatagram::No;
+                builder.coalesce_allowed = true;
             }
 
             builder.assert_coalesce_space();
@@ -295,32 +292,25 @@ impl<'a> Transmitter<'a> {
                 self.conn.discard_space(self.now, Epoch::Initial);
             }
 
-            let mut packet_builder = builder.start_packet(
+            builder.epoch_pad(epoch, can_send.other, self.conn);
+
+            let mut packet_builder = PacketBuilder::new(
                 self.now,
                 epoch,
                 path_id,
                 rem_cid,
+                &mut builder.buf,
                 can_send.other,
                 self.conn,
             )?;
-            coalesce &= !packet_builder.short_header;
+            builder.coalesce_allowed &= !packet_builder.short_header;
+            builder.last_packet_number = Some(packet_builder.exact_number);
 
-            if epoch == Epoch::Initial && (self.conn.side.is_client() || can_send.other) {
-                // https://datatracker.ietf.org/doc/html/rfc9000#section-14.1
-                pad_datagram |= PadDatagram::ToMinMtu;
-            } else if epoch == Epoch::Data && self.conn.config.pad_to_mtu {
-                pad_datagram |= PadDatagram::ToSegmentSize;
+            self.fill_packet(epoch, path_id, false, &mut packet_builder, can_send);
+            if packet_builder.sent_frames().requires_padding {
+                builder.pad |= PadDatagram::ToMinMtu;
             }
-
-            self.fill_packet(
-                epoch,
-                path_id,
-                false,
-                &mut packet_builder,
-                can_send,
-                &mut pad_datagram,
-            );
-            let only_sent_ack = packet_builder.sent_frames().is_ack_only(&self.conn.streams);
+            builder.only_acks &= packet_builder.sent_frames().is_ack_only(&self.conn.streams);
 
             // Now we need to finish the packet. Before we do so we need to know if we will
             // be coalescing the next packet into this one, or will be ending the datagram
@@ -329,21 +319,14 @@ impl<'a> Transmitter<'a> {
 
             // Are we allowed to coalesce AND is there enough space for another packet in
             // this datagram AND is there another packet to send in this or the next space?
-            let coalesce = coalesce
-                && packet_builder
-                    .buf()
-                    .remaining_mut()
-                    .saturating_sub(packet_builder.predict_packet_end())
-                    > MIN_PACKET_SPACE
-                && self
-                    .next_send_space(epoch, path_id, packet_builder.buf(), false)
-                    .is_some();
-            match self.finish_packet(coalesce, pad_datagram, packet_builder) {
+            let coalesce = builder.coalesce_allowed
+                && packet_builder.coalesce_headroom() > MIN_PACKET_SPACE
+                && self.has_pending_packet(epoch, packet_builder.segment_size());
+            match self.finish_packet(coalesce, builder.pad, packet_builder) {
                 PacketResult::Done => {}
                 PacketResult::Clip => builder.clip_segment_size(),
-                PacketResult::Truncated => break,
+                PacketResult::GsoInterrupt => break,
             }
-            builder.only_acks &= only_sent_ack;
         }
 
         self.finalize_transmit(path_id, &builder);
@@ -406,7 +389,7 @@ impl<'a> Transmitter<'a> {
 
         let mut builder = DatagramBuilder::new(
             buf,
-            // false,
+            false,
             self.max_datagrams,
             self.conn.path_data(path_id).current_mtu().into(),
         );
@@ -427,7 +410,7 @@ impl<'a> Transmitter<'a> {
                 == PathStatusType::Backup;
 
         loop {
-            let max_packet_size = match builder.max_packet_size(false) {
+            let max_packet_size = match builder.max_packet_size() {
                 Some(size) => size,
                 None => break,
             };
@@ -444,7 +427,7 @@ impl<'a> Transmitter<'a> {
             };
 
             let send_blocked = if path_should_send {
-                self.path_congestion_check(epoch, path_id, builder.buf(), &can_send, self.now)
+                self.path_congestion_check(epoch, path_id, &builder.buf, &can_send, self.now)
             } else {
                 PathBlocked::No
             };
@@ -469,7 +452,6 @@ impl<'a> Transmitter<'a> {
             if self.start_new_datagram(epoch, path_id, &mut builder) {
                 break;
             }
-            let mut pad_datagram = PadDatagram::No;
 
             //
             // From here on, we've determined that a packet will definitely be sent.
@@ -479,23 +461,22 @@ impl<'a> Transmitter<'a> {
                 prev.update_unacked = false;
             }
 
-            let first_datagram = builder.num_datagrams() == 1;
-            let mut packet_builder = builder.start_packet(
+            builder.epoch_pad(epoch, can_send.other, self.conn);
+
+            let mut packet_builder = PacketBuilder::new(
                 self.now,
                 epoch,
                 path_id,
                 rem_cid,
+                &mut builder.buf,
                 can_send.other,
                 self.conn,
             )?;
-
-            if self.conn.config.pad_to_mtu {
-                pad_datagram |= PadDatagram::ToSegmentSize;
-            }
+            builder.last_packet_number = Some(packet_builder.exact_number);
 
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that
             // path validation can occur while the link is saturated.
-            if first_datagram {
+            if packet_builder.first_datagram() {
                 let path = self.conn.paths.get_mut(path_id)?;
                 let path_data = path.data.active_mut()?;
                 if let Some((token, remote)) = path_data
@@ -524,25 +505,20 @@ impl<'a> Transmitter<'a> {
                 }
             }
 
-            self.fill_packet(
-                epoch,
-                path_id,
-                is_backup,
-                &mut packet_builder,
-                can_send,
-                &mut pad_datagram,
-            );
-            let only_sent_ack = packet_builder.sent_frames().is_ack_only(&self.conn.streams);
+            self.fill_packet(epoch, path_id, is_backup, &mut packet_builder, can_send);
+            if packet_builder.sent_frames().requires_padding {
+                builder.pad |= PadDatagram::ToMinMtu;
+            }
+            builder.only_acks &= packet_builder.sent_frames().is_ack_only(&self.conn.streams);
 
             // We cannot coalesce 1-RTT packets together, we can however fill a packet with frames
             // up to its maximum size. If we need a new datagram for the next packet, this means that
             // we need to finish the current packet with/without padding.
-            match self.finish_packet(false, pad_datagram, packet_builder) {
+            match self.finish_packet(false, builder.pad, packet_builder) {
                 PacketResult::Done => {}
                 PacketResult::Clip => builder.clip_segment_size(),
-                PacketResult::Truncated => break,
+                PacketResult::GsoInterrupt => break,
             }
-            builder.only_acks &= only_sent_ack;
         }
 
         self.finalize_transmit(path_id, &builder);
@@ -560,8 +536,16 @@ impl<'a> Transmitter<'a> {
             debug_assert_eq!(builder.num_datagrams(), 0);
             builder.start_new_datagram(DatagramKind::Probe(probe_size));
 
-            let mut packet_builder =
-                builder.start_packet(self.now, epoch, path_id, rem_cid, true, self.conn)?;
+            let mut packet_builder = PacketBuilder::new(
+                self.now,
+                epoch,
+                path_id,
+                rem_cid,
+                &mut builder.buf,
+                true,
+                self.conn,
+            )?;
+            builder.last_packet_number = Some(packet_builder.exact_number);
 
             // We implement MTU probes as ping packets padded up to the probe size
             trace!(?probe_size, "writing MTUD probe via PING");
@@ -633,7 +617,7 @@ impl<'a> Transmitter<'a> {
 
         let mut builder = DatagramBuilder::new(
             buf,
-            // true,
+            true,
             self.max_datagrams,
             self.conn.path_data(path_id).current_mtu().into(),
         );
@@ -646,7 +630,6 @@ impl<'a> Transmitter<'a> {
         }
 
         builder.start_new_datagram(DatagramKind::Normal);
-        let mut pad_datagram = PadDatagram::No;
 
         // We coalesce every close packet but we do not handle more than one UDP datagram for GSO, because even
         // in the worst possible case scenario (where we send a CONNECTION_CLOSE in Initial, Handshake and 1-RTT),
@@ -659,16 +642,18 @@ impl<'a> Transmitter<'a> {
             // Check if we can coalesce another packet
             builder.assert_coalesce_space();
 
-            let mut builder = builder.start_packet(
-                self.now, epoch, path_id, rem_cid, false, // not ack eliciting
+            builder.epoch_pad(epoch, false, self.conn);
+
+            let mut packet_builder = PacketBuilder::new(
+                self.now,
+                epoch,
+                path_id,
+                rem_cid,
+                &mut builder.buf,
+                false, // not ack eliciting
                 self.conn,
             )?;
-
-            if epoch == Epoch::Initial && self.conn.side.is_client() {
-                pad_datagram = PadDatagram::ToMinMtu;
-            } else if epoch == Epoch::Data && self.conn.config.pad_to_mtu {
-                pad_datagram |= PadDatagram::ToSegmentSize;
-            }
+            builder.last_packet_number = Some(packet_builder.exact_number);
 
             // Encode ACKs before the ConnectionClose message, to give the receiver
             // a better approximate on what data has been processed. This is
@@ -683,18 +668,18 @@ impl<'a> Transmitter<'a> {
                 .map(|(path_id, _)| path_id)
                 .collect::<Vec<_>>()
             {
-                self.populate_acks(self.now, path_id, epoch, &mut builder, &mut stats);
+                self.populate_acks(self.now, path_id, epoch, &mut packet_builder, &mut stats);
             }
 
             // Since there only 64 ACK frames there will always be enough space
             // to encode the ConnectionClose frame too. However we still have the
             // check here to prevent crashes if something changes.
             debug_assert!(
-                builder.frame_space_remaining() > ConnectionClose::SIZE_BOUND,
+                packet_builder.frame_space_remaining() > ConnectionClose::SIZE_BOUND,
                 "ACKs should leave space for ConnectionClose"
             );
-            if ConnectionClose::SIZE_BOUND < builder.frame_space_remaining() {
-                let max_frame_size = builder.frame_space_remaining();
+            if ConnectionClose::SIZE_BOUND < packet_builder.frame_space_remaining() {
+                let max_frame_size = packet_builder.frame_space_remaining();
                 let close = match self.conn.state {
                     State::Closed(state::Closed { ref reason }) => {
                         if epoch == Epoch::Data || reason.is_transport_layer() {
@@ -719,7 +704,7 @@ impl<'a> Transmitter<'a> {
                         "tried to make a close packet when the connection wasn't closed"
                     ),
                 };
-                builder.write_frame(close.encoder(max_frame_size), &mut stats);
+                packet_builder.write_frame(close.encoder(max_frame_size), &mut stats);
             }
             self.conn.paths.get_mut(path_id)?.stats.frame_tx = stats;
 
@@ -728,14 +713,14 @@ impl<'a> Transmitter<'a> {
             if epoch == self.conn.highest_epoch {
                 // Don't send another close packet
                 self.conn.close = false;
-                builder.finish_and_track(self.now, self.conn, pad_datagram);
+                packet_builder.finish_and_track(self.now, self.conn, builder.pad);
                 // `CONNECTION_CLOSE` is the final packet
                 break;
             } else {
                 // Send a close frame in every possible space for robustness, per RFC9000
                 // "Immediate Close during the Handshake". Don't bother trying to send anything
                 // else.
-                builder.finish_and_track(self.now, self.conn, PadDatagram::No);
+                packet_builder.finish_and_track(self.now, self.conn, PadDatagram::No);
             }
         }
 
@@ -905,7 +890,6 @@ impl<'a> Transmitter<'a> {
         is_backup: bool,
         builder: &mut PacketBuilder,
         sendable_frames: SendableFrames,
-        pad_datagram: &mut PadDatagram,
     ) {
         self.populate_packet(self.now, epoch, path_id, is_backup, builder);
 
@@ -920,15 +904,10 @@ impl<'a> Transmitter<'a> {
                 && !sendable_frames.acks
                 && sendable_frames.other
                 && sendable_frames.path_exclusive
-                && builder.buf().segment_size()
-                    == self.conn.path_data(path_id).current_mtu() as usize
+                && builder.segment_size() == self.conn.path_data(path_id).current_mtu() as usize
                 && self.conn.datagrams.pending_data(path_id) == 0),
             "SendableFrames was {sendable_frames:?}, but only ACKs have been written"
         );
-
-        if builder.sent_frames().requires_padding {
-            *pad_datagram |= PadDatagram::ToMinMtu;
-        }
 
         for (path_id, _) in builder.sent_frames().largest_acked.iter() {
             self.conn
@@ -1419,63 +1398,11 @@ impl<'a> Transmitter<'a> {
         }
     }
 
-    /// Finishes a packet with appropriate padding and GSO handling.
-    ///
-    /// Returns whether the datagram is done, clipped, or truncated.
-    #[hotpath::measure]
-    fn finish_packet(
-        &mut self,
-        coalesce: bool,
-        pad_datagram: PadDatagram,
-        builder: PacketBuilder,
-    ) -> PacketResult {
-        if coalesce {
-            // We can append/coalesce the next packet into the current
-            // datagram. Finish the current packet without adding extra padding.
-            builder.finish_and_track(self.now, self.conn, PadDatagram::No);
-            return PacketResult::Done;
-        }
-
-        let first_datagram = builder.buf().num_datagrams() == 1;
-
-        // We need a new datagram for the next packet. Finish the current packet
-        // with padding.
-        if !first_datagram && matches!(pad_datagram, PadDatagram::No) {
-            // If too many padding bytes would be required to continue the
-            // GSO batch after this packet, end the GSO batch here. Ensures
-            // that fixed-size frames with heterogeneous sizes
-            // (e.g. application datagrams) won't inadvertently waste large
-            // amounts of bandwidth.
-            if builder.buf().remaining_mut() > builder.predict_packet_end() + MAX_PADDING {
-                trace!(
-                    "GSO truncated by demand for {} padding bytes",
-                    builder.buf().remaining_mut() - builder.predict_packet_end()
-                );
-                builder.finish_and_track(self.now, self.conn, PadDatagram::No);
-                return PacketResult::Truncated;
-            }
-
-            // Pad the current datagram to GSO segment size so it can be
-            // included in the GSO batch.
-            builder.finish_and_track(self.now, self.conn, PadDatagram::ToSegmentSize);
-        } else {
-            builder.finish_and_track(self.now, self.conn, pad_datagram);
-        }
-
-        // For the first datagram, the datagram size should be clipped
-        // to the actual packet size
-        if first_datagram {
-            PacketResult::Clip
-        } else {
-            PacketResult::Done
-        }
-    }
-
     /// Updates the congestion controller after sending and marks app-limited if needed
     #[hotpath::measure]
     fn finalize_transmit(&mut self, path_id: PathId, builder: &DatagramBuilder) {
         // Update congestion controller
-        if let Some(last_packet_number) = builder.last_packet_number() {
+        if let Some(last_packet_number) = builder.last_packet_number {
             if let Some(path_data) = self
                 .conn
                 .paths
@@ -1544,8 +1471,16 @@ impl<'a> Transmitter<'a> {
         // if a post-migration packet caused the CID to be retired, it's fair to pretend
         // this is sent first.
         debug_assert_eq!(builder.datagram_start_offset(), 0);
-        let mut packet_builder =
-            builder.start_packet(now, Epoch::Data, path_id, *prev_cid, false, self.conn)?;
+        let mut packet_builder = PacketBuilder::new(
+            now,
+            Epoch::Data,
+            path_id,
+            *prev_cid,
+            &mut builder.buf,
+            false,
+            self.conn,
+        )?;
+        builder.last_packet_number = Some(packet_builder.exact_number);
         packet_builder.write_frame_with_log_msg(
             frame::PathChallenge(token),
             &mut self.conn.paths.get_mut(path_id)?.stats.frame_tx,
@@ -1572,17 +1507,23 @@ impl<'a> Transmitter<'a> {
         })
     }
 
-    /// Returns the [`Epoch`] of the next packet space which has data to send
+    /// Returns true if there is a further packet to send on [`PathId::INITIAL`].
     ///
-    /// This takes into account the space available to frames in the next datagram.
-    // TODO(flub): This duplication is not nice.
-    fn next_send_space(
-        &mut self,
-        current_epoch: Epoch,
-        path_id: PathId,
-        buf: &TransmitBuf<'_>,
-        close: bool,
-    ) -> Option<Epoch> {
+    /// In other words this is predicting whether the next call to
+    /// [`Connection::space_can_send`] issued will return some frames to be sent. Including
+    /// having to predict which packet number space it will be invoked with. This depends on
+    /// how both [`Connection::poll_transmit_on_path`] and
+    /// [`Connection::poll_transmit_path_space`] behave.
+    ///
+    /// This is needed to determine if packet coalescing can happen. Because the last packet
+    /// in a datagram may need to be padded and thus we must know if another packet will
+    /// follow or not.
+    ///
+    /// The next packet can be either in the same space, or in one of the following spaces
+    /// on the same path. Because a 0-RTT packet can be coalesced with a 1-RTT packet and
+    /// both are in the Data(PathId::ZERO) space. Previous spaces are not checked, because
+    /// packets are built from Initial to Handshake to Data spaces.
+    fn has_pending_packet(&mut self, current_epoch: Epoch, max_packet_size: usize) -> bool {
         // Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed
         // to be able to send an individual frame at least this large in the next 1-RTT
         // packet. This could be generalized to support every space, but it's only needed to
@@ -1591,17 +1532,16 @@ impl<'a> Transmitter<'a> {
         // because frames can always spill into the next datagram.
         let mut epoch = current_epoch;
         loop {
-            let can_send = self.space_can_send(epoch, path_id, buf.segment_size(), false);
-            if !can_send.is_empty() || (close && self.conn.spaces[epoch].crypto.is_some()) {
-                return Some(epoch);
+            let can_send = self.space_can_send(epoch, PathId::INITIAL, max_packet_size, false);
+            if !can_send.is_empty() {
+                return true;
             }
-            epoch = match epoch {
-                Epoch::Initial => Epoch::Handshake,
-                Epoch::Handshake => Epoch::Data,
-                Epoch::Data => break,
+            match epoch.next() {
+                Some(next_epoch) => epoch = next_epoch,
+                None => break,
             }
         }
-        None
+        false
     }
 
     /// Indicate what types of frames are ready to send for the given epoch
@@ -1687,6 +1627,58 @@ impl<'a> Transmitter<'a> {
             acks: false,
             other,
             path_exclusive,
+        }
+    }
+
+    /// Finishes a packet with appropriate padding and GSO handling.
+    ///
+    /// Returns whether the datagram is done, clipped, or truncated.
+    #[hotpath::measure]
+    fn finish_packet(
+        &mut self,
+        coalesce: bool,
+        pad_datagram: PadDatagram,
+        builder: PacketBuilder,
+    ) -> PacketResult {
+        if coalesce {
+            // We can append/coalesce the next packet into the current
+            // datagram. Finish the current packet without adding extra padding.
+            builder.finish_and_track(self.now, self.conn, PadDatagram::No);
+            return PacketResult::Done;
+        }
+
+        let first_datagram = builder.first_datagram();
+
+        // We need a new datagram for the next packet. Finish the current packet
+        // with padding.
+        if !first_datagram && matches!(pad_datagram, PadDatagram::No) {
+            // If too many padding bytes would be required to continue the
+            // GSO batch after this packet, end the GSO batch here. Ensures
+            // that fixed-size frames with heterogeneous sizes
+            // (e.g. application datagrams) won't inadvertently waste large
+            // amounts of bandwidth.
+            if builder.gso_padding_exceeds(MAX_PADDING) {
+                trace!(
+                    "GSO truncated by demand for {} padding bytes",
+                    builder.coalesce_headroom()
+                );
+                builder.finish_and_track(self.now, self.conn, PadDatagram::No);
+                return PacketResult::GsoInterrupt;
+            }
+
+            // Pad the current datagram to GSO segment size so it can be
+            // included in the GSO batch.
+            builder.finish_and_track(self.now, self.conn, PadDatagram::ToSegmentSize);
+        } else {
+            builder.finish_and_track(self.now, self.conn, pad_datagram);
+        }
+
+        // For the first datagram, the datagram size should be clipped
+        // to the actual packet size
+        if first_datagram {
+            PacketResult::Clip
+        } else {
+            PacketResult::Done
         }
     }
 
@@ -1779,7 +1771,7 @@ enum PacketResult {
     /// First datagram finished, segment size must be clipped before continuing
     Clip,
     /// GSO batch truncated due to excessive padding, break loop
-    Truncated,
+    GsoInterrupt,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

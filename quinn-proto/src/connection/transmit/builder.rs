@@ -17,13 +17,19 @@ use crate::{
     packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
 };
 
+/// Stateful builder for a GSO batch of QUIC datagrams.
+///
+/// A single [`DatagramBuilder`] drives one call to [`Transmitter::poll_transmit`]: it
+/// accumulates packets into datagrams, handles GSO segment sizing, and tracks
+/// cross-packet state such as padding requirements and whether coalescing is still
+/// permitted.
 pub(super) struct DatagramBuilder<'a> {
     /// The buffer into which datagrams are built
-    buf: TransmitBuf<'a>,
+    pub(super) buf: TransmitBuf<'a>,
     /// Accumulated padding requirement for the current datagram
-    // pub(super) pad: PadDatagram,
+    pub(super) pad: PadDatagram,
     /// Whether coalescing more packets into the current datagram is allowed
-    // pub(super) coalesce_allowed: bool,
+    pub(super) coalesce_allowed: bool,
     /// Whether only ACK frames have been sent across all packets so far
     pub(super) only_acks: bool,
     /// Whether congestion control stopped the next packet from being sent. Further
@@ -31,21 +37,21 @@ pub(super) struct DatagramBuilder<'a> {
     /// limited.
     pub(super) congestion_blocked: bool,
     /// The packet number of the last finished packet
-    last_packet_number: Option<u64>,
+    pub(super) last_packet_number: Option<u64>,
 }
 
 impl<'a> DatagramBuilder<'a> {
     pub(super) fn new(
         buf: &'a mut Vec<u8>,
-        // coalesce_allowed: bool,
+        coalesce_allowed: bool,
         max_datagrams: NonZeroUsize,
         mtu: usize,
     ) -> Self {
         let buf = TransmitBuf::new(buf, max_datagrams, mtu);
         Self {
             buf,
-            // pad: PadDatagram::No,
-            // coalesce_allowed,
+            pad: PadDatagram::No,
+            coalesce_allowed,
             only_acks: true,
             congestion_blocked: false,
             last_packet_number: None,
@@ -67,27 +73,19 @@ impl<'a> DatagramBuilder<'a> {
             DatagramKind::Probe(size) => self.buf.start_new_datagram_with_size(size as usize),
         }
 
-        // self.pad = PadDatagram::No;
+        self.pad = PadDatagram::No;
     }
 
     /// The maximum packet size for the current or next datagram
     ///
     /// Returns `None` if the current datagram still has space but coalescing is
     /// not allowed (i.e. the caller should finish the current datagram first).
-    pub(super) fn max_packet_size(&self, coalesce: bool) -> Option<usize> {
+    pub(super) fn max_packet_size(&self) -> Option<usize> {
         match self.buf.remaining_mut() {
             0 => Some(self.buf.segment_size()),
-            remaining if coalesce => Some(remaining),
+            remaining if self.coalesce_allowed => Some(remaining),
             _ => None,
         }
-    }
-
-    pub(super) fn buf(&self) -> &TransmitBuf<'a> {
-        &self.buf
-    }
-
-    pub(super) fn last_packet_number(&self) -> Option<u64> {
-        self.last_packet_number
     }
 
     pub(super) fn len(&self) -> usize {
@@ -130,31 +128,17 @@ impl<'a> DatagramBuilder<'a> {
         }
     }
 
-    /// Start building a new QUIC packet within the current datagram
-    ///
-    /// Writes the packet header into the buffer. Returns `None` if the
-    /// confidentiality limit would be violated.
-    pub(super) fn start_packet(
-        &mut self,
-        now: Instant,
-        epoch: Epoch,
-        path_id: PathId,
-        dst_cid: ConnectionId,
-        ack_eliciting: bool,
-        conn: &mut Connection,
-    ) -> Option<PacketBuilder<'_, 'a>> {
-        let packet_builder = PacketBuilder::new(
-            now,
-            epoch,
-            path_id,
-            dst_cid,
-            &mut self.buf,
-            ack_eliciting,
-            conn,
-        )?;
-        self.last_packet_number = Some(packet_builder.exact_number);
-        // self.coalesce_allowed &= packet_builder.short_header;
-        Some(packet_builder)
+    /// Accumulate epoch-specific padding requirements before starting a packet.
+    pub(super) fn epoch_pad(&mut self, epoch: Epoch, ack_eliciting: bool, conn: &Connection) {
+        match epoch {
+            Epoch::Initial if conn.side.is_client() || ack_eliciting => {
+                self.pad |= PadDatagram::ToMinMtu;
+            }
+            Epoch::Data if conn.config.pad_to_mtu => {
+                self.pad |= PadDatagram::ToSegmentSize;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -193,7 +177,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     ///
     /// Marks the connection drained and returns `None` if the confidentiality limit would be
     /// violated.
-    fn new(
+    pub(super) fn new(
         now: Instant,
         epoch: Epoch,
         path_id: PathId,
@@ -396,8 +380,8 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         self.buf.limit(self.frame_space_remaining())
     }
 
-    pub(super) fn buf(&self) -> &TransmitBuf<'b> {
-        self.buf
+    pub(super) fn segment_size(&self) -> usize {
+        self.buf.segment_size()
     }
 
     pub(super) fn sent_frames(&self) -> &SentFrames {
@@ -542,7 +526,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     ///
     /// This will include any padding which is required to make the size large enough to be
     /// encrypted correctly.
-    pub(super) fn predict_packet_end(&self) -> usize {
+    fn predict_packet_end(&self) -> usize {
         self.buf.len().max(self.min_size) + self.tag_len - self.buf.len()
     }
 
@@ -552,6 +536,16 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// when the packet is finished.
     pub(in crate::connection) fn frame_space_remaining(&self) -> usize {
         self.buf.remaining_mut().saturating_sub(self.tag_len)
+    }
+
+    pub(super) fn coalesce_headroom(&self) -> usize {
+        self.buf
+            .remaining_mut()
+            .saturating_sub(self.predict_packet_end())
+    }
+
+    pub(super) fn gso_padding_exceeds(&self, padding: usize) -> bool {
+        self.buf.remaining_mut() > self.predict_packet_end() + padding
     }
 
     pub(super) fn require_padding(&mut self) {
@@ -564,6 +558,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
     pub(super) fn retransmits_mut(&mut self) -> &mut Retransmits {
         self.sent_frames.retransmits_mut()
+    }
+
+    pub(super) fn first_datagram(&self) -> bool {
+        self.buf.num_datagrams() == 1
     }
 
     #[cfg(test)]
