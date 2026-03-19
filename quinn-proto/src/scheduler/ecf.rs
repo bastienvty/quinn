@@ -1,5 +1,5 @@
 use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::{PathId, connection::StreamsState};
+use crate::PathId;
 use std::sync::Arc;
 
 /// Earliest Completion First (ECF) Scheduler
@@ -25,7 +25,7 @@ impl EcfScheduler {
 }
 
 impl PacketScheduler for EcfScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo], streams: &StreamsState) -> Option<PathId> {
+    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
         if paths.is_empty() {
             return None;
         }
@@ -59,7 +59,7 @@ impl PacketScheduler for EcfScheduler {
         // Apply ECF Logic (Algorithm 1)
         // We compare the estimated completion time of waiting for x_f vs using x_s now.
 
-        let k = streams.pending_bytes() as f64;
+        let k = x_s.data as f64;
 
         // Metrics for Fastest Path (x_f)
         let cwnd_f = x_f.cwnd as f64;

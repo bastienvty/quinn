@@ -1,5 +1,5 @@
 use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::{PathId, connection::StreamsState};
+use crate::PathId;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::sync::Arc;
 
@@ -38,7 +38,7 @@ impl RandomScheduler {
 }
 
 impl PacketScheduler for RandomScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo], _streams: &StreamsState) -> Option<PathId> {
+    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
         if paths.is_empty() {
             return None;
         }

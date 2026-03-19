@@ -19,6 +19,7 @@ use crate::{
     INITIAL_MTU, MIN_INITIAL_SIZE, Transmit, TransportErrorCode,
     frame::{ConnectionClose, FrameStruct, MaybeFrame},
     packet::Epoch,
+    scheduler::SchedulerPathInfo,
     shared::{ConnectionId, EcnCodepoint},
 };
 use crate::{
@@ -114,6 +115,7 @@ impl<'a> Transmitter<'a> {
             return Some(priority_path);
         }
 
+        let control_frames = self.conn.has_pending_control_frames(Epoch::Data);
         // If no packet scheduler is configured, it was not set correctly,
         // fall back to using the initial path
         let scheduler = self.conn.packet_scheduler.as_mut()?;
@@ -137,14 +139,22 @@ impl<'a> Transmitter<'a> {
                 let in_flight = path.in_flight.bytes;
                 let mtu = path.current_mtu() as u64;
                 let is_ready = !path.congested && cwnd > in_flight + path.current_mtu() as u64;
+                let data = (self.conn.streams.pending_bytes() // TODO(@bastienvty): per-path stream data
+                    + self.conn.datagrams.pending_data(path_id)) as u64;
 
-                let info = crate::scheduler::SchedulerPathInfo {
+                if !control_frames && data == 0 {
+                    // If there are no control frames to prioritize, we only consider paths with pending data.
+                    continue;
+                }
+
+                let info = SchedulerPathInfo {
                     path_id,
                     rtt: &path.rtt,
                     cwnd,
                     in_flight,
                     mtu,
                     is_ready,
+                    data,
                 };
 
                 if is_available && !has_available {
@@ -163,7 +173,7 @@ impl<'a> Transmitter<'a> {
         }
 
         // Use the packet scheduler to select the best path
-        scheduler.schedule(&paths_to_schedule, &self.conn.streams)
+        scheduler.schedule(&paths_to_schedule)
     }
 
     #[hotpath::measure]
@@ -869,7 +879,7 @@ impl<'a> Transmitter<'a> {
                 && sendable_frames.path_exclusive
                 && builder.buf.segment_size()
                     == self.conn.path_data(path_id).current_mtu() as usize
-                && !self.conn.datagrams.has_outgoing(path_id)),
+                && self.conn.datagrams.pending_data(path_id) == 0),
             "SendableFrames was {sendable_frames:?}, but only ACKs have been written"
         );
 

@@ -1,5 +1,5 @@
 use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::{PathId, connection::StreamsState};
+use crate::PathId;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use std::time::Duration;
 pub struct PatsScheduler;
 
 impl PacketScheduler for PatsScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo], _streams: &StreamsState) -> Option<PathId> {
+    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
         if paths.is_empty() {
             return None;
         }

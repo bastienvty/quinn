@@ -1,5 +1,5 @@
 use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::{PathId, connection::StreamsState};
+use crate::PathId;
 use std::sync::Arc;
 
 /// A packet scheduler that selects the path with the minimum RTT.
@@ -10,7 +10,7 @@ use std::sync::Arc;
 pub struct MinRTTScheduler;
 
 impl PacketScheduler for MinRTTScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo], _streams: &StreamsState) -> Option<PathId> {
+    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
         paths
             .iter()
             .filter(|p| p.is_ready)

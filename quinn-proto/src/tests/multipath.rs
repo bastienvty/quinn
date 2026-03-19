@@ -1155,3 +1155,68 @@ fn zero_rtt() {
         0
     );
 }
+
+#[test]
+fn datagram_send_on_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // Open and validate a second path
+    let path_id = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    const DATA: &[u8] = b"datagram on second path";
+
+    let rx_initial_before = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap()
+        .received_packets;
+    let rx_path_before = pair
+        .server_conn_mut(server_ch)
+        .path_stats(path_id)
+        .unwrap()
+        .received_packets;
+
+    pair.client_datagrams(client_ch)
+        .send_on_path(path_id, DATA.into(), false)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::DatagramReceived)
+    );
+    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA);
+    assert_matches!(pair.server_datagrams(server_ch).recv(), None);
+
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .received_packets,
+        rx_initial_before
+    );
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .path_stats(path_id)
+            .unwrap()
+            .received_packets
+            > rx_path_before
+    );
+
+    // Sending on a non-existent path must fail
+    assert_matches!(
+        pair.client_datagrams(client_ch)
+            .send_on_path(PathId(0xFF), b"nope".as_ref().into(), false),
+        Err(SendDatagramError::UnsupportedByPath)
+    );
+}

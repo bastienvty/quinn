@@ -120,6 +120,20 @@ impl Datagrams<'_> {
             .datagram_send_buffer_size
             .saturating_sub(self.conn.datagrams.outgoing_total)
     }
+
+    /// Bytes available in the outgoing datagram buffer for a specific path
+    ///
+    /// When greater than zero, [`send_on_path`](Self::send_on_path)ing a datagram of at most this
+    /// size on the specified path is guaranteed not to cause older datagrams on that path to be
+    /// dropped. Returns `None` if the path does not exist.
+    pub fn send_path_buffer_space(&self, path_id: PathId) -> Option<usize> {
+        self.conn.datagrams.outgoing.get(path_id).map(|q| {
+            self.conn
+                .config
+                .datagram_send_buffer_size
+                .saturating_sub(q.total)
+        })
+    }
 }
 
 /// Per-path outgoing datagram queue
@@ -268,11 +282,12 @@ impl DatagramState {
         Some(x)
     }
 
-    /// Whether there are outgoing datagrams queued for the given path
-    pub(super) fn has_outgoing(&self, path_id: PathId) -> bool {
+    /// Total bytes of datagram payload queued for the given path
+    pub(super) fn pending_data(&self, path_id: PathId) -> usize {
         self.outgoing
             .get(path_id)
-            .is_some_and(|q| !q.queue.is_empty())
+            .map(|q| q.total)
+            .unwrap_or_default()
     }
 }
 

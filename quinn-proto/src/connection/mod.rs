@@ -4818,6 +4818,14 @@ impl Connection {
         }
     }
 
+    pub(crate) fn has_pending_control_frames(&self, epoch: Epoch) -> bool {
+        !self.spaces[epoch].pending.is_empty(&self.streams)
+            || self
+                .paths
+                .values()
+                .any(|p| p.pns(epoch).pending_acks.can_send())
+    }
+
     /// Decodes a packet, returning its decrypted payload, so it can be inspected in tests
     #[cfg(test)]
     pub(crate) fn decode_packet(&self, event: &ConnectionEvent) -> Option<Vec<u8>> {

@@ -2,7 +2,7 @@
 
 use std::{fmt::Debug, sync::Arc};
 
-use crate::{PathId, RttEstimator, connection::StreamsState};
+use crate::{PathId, RttEstimator};
 
 mod ecf;
 mod lower_rtt;
@@ -33,6 +33,8 @@ pub struct SchedulerPathInfo<'a> {
     pub mtu: u64,
     /// Whether the path has available capacity and is not congested
     pub is_ready: bool,
+    /// Additional path-specific data (stream and datagram)
+    pub data: u64,
 }
 
 /// Common interface for packet schedulers
@@ -40,7 +42,7 @@ pub trait PacketScheduler: Send + Sync + Debug {
     /// Select a path for the next packet transmission
     ///
     /// Returns `None` if no path is suitable (e.g., all congested).
-    fn schedule(&mut self, paths: &[SchedulerPathInfo], streams: &StreamsState) -> Option<PathId>;
+    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId>;
 }
 
 /// Constructs packet schedulers on demand

@@ -252,4 +252,18 @@ impl Path {
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         SendDatagram::new(&self.conn, self.id, data)
     }
+
+    /// Bytes available in the outgoing datagram buffer
+    ///
+    /// When greater than zero, calling [`send_datagram()`](Self::send_datagram) with a datagram of
+    /// at most this size is guaranteed not to cause older datagrams to be dropped.
+    pub fn datagram_send_buffer_space(&self) -> usize {
+        self.conn
+            .state
+            .lock("path_datagram_send_buffer_space")
+            .inner
+            .datagrams()
+            .send_path_buffer_space(self.id)
+            .unwrap()
+    }
 }
