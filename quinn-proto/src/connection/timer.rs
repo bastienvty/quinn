@@ -148,15 +148,11 @@ impl TimerTable {
 
     /// Stops all per-path timers
     pub(super) fn stop_per_path(&mut self, path_id: PathId) {
-        for timer in PathTimer::VALUES {
-            if let Some(e) = self.path_timers.get_mut(&path_id) {
-                e.stop(timer);
-            }
-        }
+        self.path_timers.remove(&path_id);
     }
 
     /// Get the next queued timeout
-    pub(super) fn peek(&mut self) -> Option<Instant> {
+    pub(super) fn peek(&self) -> Option<Instant> {
         // TODO: this is currently linear in the number of paths
 
         let min_generic = self.generic.iter().filter_map(|&x| x).min();
@@ -201,9 +197,11 @@ impl TimerTable {
             }
         }
 
-        // clear out old timers
-        self.path_timers
-            .retain(|_path_id, timers| timers.timers.iter().any(|t| t.is_some()));
+        // Only clean up the entry whose last timer was just consumed
+        if res.is_some() {
+            self.path_timers
+                .retain(|_path_id, timers| timers.timers.iter().any(|t| t.is_some()));
+        }
         res
     }
 
@@ -281,7 +279,6 @@ where
         heap.insert(key, value)
     }
 
-    #[cfg(test)]
     fn remove(&mut self, key: &K) -> Option<V> {
         for el in self.stack.iter_mut() {
             if let Some((k, _)) = el {

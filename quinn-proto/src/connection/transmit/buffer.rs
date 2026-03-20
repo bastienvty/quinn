@@ -139,9 +139,15 @@ impl<'a> TransmitBuf<'a> {
             "datagrams in a GSO batch must be aligned to the segment size"
         );
         self.datagram_max_offset = self.datagram_start + datagram_size;
+        // reserve_exact(n) guarantees capacity >= len + n, so to reach datagram_max_offset
+        // (= len + datagram_size) we need n >= datagram_size. max_capacity_hint may be
+        // larger to pre-allocate for the full GSO batch and avoid repeated reallocations.
         if self.datagram_max_offset > self.buf.capacity() {
-            self.buf
-                .reserve_exact(max_capacity_hint.saturating_sub(self.buf.capacity()));
+            self.buf.reserve_exact(
+                max_capacity_hint
+                    .max(self.datagram_max_offset)
+                    .saturating_sub(self.buf.len()),
+            );
         }
         self.num_datagrams += 1;
     }
@@ -208,11 +214,6 @@ impl<'a> TransmitBuf<'a> {
         self.datagram_max_offset
     }
 
-    /// Returns the number of bytes that may still be written into this datagram
-    pub(in crate::connection) fn datagram_remaining_mut(&self) -> usize {
-        self.datagram_max_offset.saturating_sub(self.buf.len())
-    }
-
     /// Returns `true` if the buffer did not have anything written into it
     pub(in crate::connection) fn is_empty(&self) -> bool {
         self.buf.is_empty()
@@ -229,9 +230,18 @@ impl<'a> TransmitBuf<'a> {
     }
 }
 
+/// The [`BufMut`] impl is datagram-bounded: [`BufMut::remaining_mut`] and
+/// [`BufMut::chunk_mut`] are limited to the current datagram's remaining space rather
+/// than the full Vec capacity. This means any write through `BufMut` (e.g. `put_slice`,
+/// `put_bytes`) will panic if it would exceed the datagram boundary, catching overruns
+/// at the write site rather than silently corrupting subsequent datagrams.
+///
+/// For this to be safe, `buf.capacity()` must always be at least `datagram_max_offset`
+/// after [`TransmitBuf::start_new_datagram`] or [`TransmitBuf::start_new_datagram_with_size`].
+/// This invariant is maintained by `new_datagram_inner`.
 unsafe impl BufMut for TransmitBuf<'_> {
     fn remaining_mut(&self) -> usize {
-        self.buf.remaining_mut()
+        self.datagram_max_offset.saturating_sub(self.buf.len())
     }
 
     unsafe fn advance_mut(&mut self, cnt: usize) {
@@ -239,7 +249,8 @@ unsafe impl BufMut for TransmitBuf<'_> {
     }
 
     fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
-        self.buf.chunk_mut()
+        let remaining = self.remaining_mut();
+        &mut self.buf.chunk_mut()[..remaining]
     }
 }
 

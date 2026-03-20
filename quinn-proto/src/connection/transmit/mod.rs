@@ -34,7 +34,7 @@ use crate::{
 
 pub(super) mod buffer;
 pub(super) use buffer::TransmitBuf;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use tracing::debug;
 use tracing::trace;
 
@@ -189,7 +189,7 @@ impl<'a> Transmitter<'a> {
         let rem_cid = self.active_remote_cid(path_id)?;
 
         loop {
-            let max_packet_size = match transmit.datagram_remaining_mut() {
+            let max_packet_size = match transmit.remaining_mut() {
                 0 => transmit.segment_size(),
                 v => v,
             };
@@ -212,7 +212,7 @@ impl<'a> Transmitter<'a> {
                 }
             }
 
-            let send_blocked = if path_should_send && transmit.datagram_remaining_mut() == 0 {
+            let send_blocked = if path_should_send && transmit.remaining_mut() == 0 {
                 self.conn
                     .path_congestion_check(epoch, path_id, &transmit, &can_send, self.now)
             } else {
@@ -233,7 +233,7 @@ impl<'a> Transmitter<'a> {
                 }
             }
 
-            if transmit.datagram_remaining_mut() == 0 {
+            if transmit.remaining_mut() == 0 {
                 if self.start_new_datagram(epoch, path_id, &mut transmit) {
                     break;
                 }
@@ -242,7 +242,7 @@ impl<'a> Transmitter<'a> {
             }
 
             if transmit.datagram_start_offset() < transmit.len() {
-                debug_assert!(transmit.datagram_remaining_mut() >= MIN_PACKET_SPACE);
+                debug_assert!(transmit.remaining_mut() >= MIN_PACKET_SPACE);
             }
 
             //
@@ -297,7 +297,7 @@ impl<'a> Transmitter<'a> {
             let coalesce = coalesce
                 && builder
                     .buf
-                    .datagram_remaining_mut()
+                    .remaining_mut()
                     .saturating_sub(builder.predict_packet_end())
                     > MIN_PACKET_SPACE
                 && self
@@ -413,7 +413,7 @@ impl<'a> Transmitter<'a> {
         loop {
             // A new datagram is always started at each iteration of this loop
             // as we do not coalesce 1-RTT packets together.
-            let max_packet_size = if transmit.datagram_remaining_mut() > 0 {
+            let max_packet_size = if transmit.remaining_mut() > 0 {
                 tracing::warn!("1-RTT packet transmission should not coalesce packets");
                 break;
             } else {
@@ -658,7 +658,7 @@ impl<'a> Transmitter<'a> {
 
             // Check if we can coalesce another packet
             if transmit.datagram_start_offset() < transmit.len() {
-                debug_assert!(transmit.datagram_remaining_mut() >= MIN_PACKET_SPACE);
+                debug_assert!(transmit.remaining_mut() >= MIN_PACKET_SPACE);
             }
 
             let mut builder = PacketBuilder::new(
@@ -943,10 +943,10 @@ impl<'a> Transmitter<'a> {
             // and might benefit from further tuning, though there's no
             // universally optimal value.
             const MAX_PADDING: usize = 32;
-            if builder.buf.datagram_remaining_mut() > builder.predict_packet_end() + MAX_PADDING {
+            if builder.buf.remaining_mut() > builder.predict_packet_end() + MAX_PADDING {
                 trace!(
                     "GSO truncated by demand for {} padding bytes",
-                    builder.buf.datagram_remaining_mut() - builder.predict_packet_end()
+                    builder.buf.remaining_mut() - builder.predict_packet_end()
                 );
                 builder.finish_and_track(self.now, self.conn, PadDatagram::No);
                 return PacketResult::Truncated;

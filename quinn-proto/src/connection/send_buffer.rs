@@ -163,7 +163,8 @@ impl SendBuffer {
         self.retransmits.insert(range);
     }
 
-    pub(super) fn _has_retransmit(&self) -> bool {
+    #[allow(dead_code)]
+    pub(super) fn has_retransmit(&self) -> bool {
         !self.retransmits.is_empty()
     }
 

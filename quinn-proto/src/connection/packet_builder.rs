@@ -390,8 +390,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// This leaves space in the datagram for the cryptographic tag that needs to be written
     /// when the packet is finished.
     pub(super) fn frame_space_remaining(&self) -> usize {
-        let max_offset = self.buf.datagram_max_offset() - self.tag_len;
-        max_offset.saturating_sub(self.buf.len())
+        self.buf.remaining_mut().saturating_sub(self.tag_len)
     }
 
     pub(crate) fn require_padding(&mut self) {
@@ -447,8 +446,11 @@ impl std::ops::BitOr for PadDatagram {
     fn bitor(self, rhs: Self) -> Self::Output {
         match (self, rhs) {
             (Self::No, rhs) | (rhs, Self::No) => rhs,
-            (Self::ToMinMtu, _) | (_, Self::ToMinMtu) => Self::ToMinMtu,
             (Self::ToSegmentSize, _) | (_, Self::ToSegmentSize) => Self::ToSegmentSize,
+            (Self::ToMinMtu, Self::ToSize(x)) | (Self::ToSize(x), Self::ToMinMtu) => {
+                Self::ToSize(x.max(MIN_INITIAL_SIZE))
+            }
+            (Self::ToMinMtu, Self::ToMinMtu) => Self::ToMinMtu,
             (Self::ToSize(a), Self::ToSize(b)) => Self::ToSize(a.max(b)),
         }
     }
