@@ -61,7 +61,7 @@ impl<'a> Streams<'a> {
     ///
     /// Returns `None` if there are no new incoming streams for this connection.
     /// Has no impact on the data flow-control or stream concurrency limits.
-    pub fn accept(&mut self, dir: Dir) -> Option<(StreamId, PathId)> {
+    pub fn accept(&mut self, dir: Dir) -> Option<(StreamId, Option<PathId>)> {
         if self.state.next_remote[dir as usize] == self.state.next_reported_remote[dir as usize] {
             return None;
         }
@@ -72,14 +72,7 @@ impl<'a> Streams<'a> {
             self.state.send_streams += 1;
         }
 
-        // TODO(@bastienvty): big problem: we do not open stream sequentially if we receive them out of order,
-        // e.g. we received a stream frame on path 1 for stream 7, we should implicitly open stream 3, even if we
-        // haven't received a frame for it yet. This complicates the path pinning as we can either "guess" the path
-        // or wait until we receive a frame, blocking the application to write on this stream until then.
-        // This applies only if we have multipath enabled.
-        // RFC 9000: https://datatracker.ietf.org/doc/html/rfc9000#section-3.2-6
         self.state.opened_streams[dir as usize].pop_front()
-        // Some(StreamId::new(!self.state.side, dir, x))
     }
 
     #[cfg(fuzzing)]

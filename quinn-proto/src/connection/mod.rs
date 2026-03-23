@@ -553,6 +553,11 @@ impl Connection {
         }
     }
 
+    /// Get a [`PathId`] on which a stream is currently pinned, if any.
+    pub fn send_stream_path(&mut self, id: StreamId) -> Option<PathId> {
+        self.streams.send_path(id)
+    }
+
     /// Returns packets to transmit
     ///
     /// Connections should be polled for transmit after:

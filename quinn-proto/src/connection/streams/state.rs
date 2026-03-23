@@ -136,7 +136,8 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
-    pub(super) opened_streams: [VecDeque<(StreamId, PathId)>; 2],
+    pub(super) opened_streams: [VecDeque<(StreamId, Option<PathId>)>; 2],
+    pub(super) path_pending_streams: FxHashMap<StreamId, Option<PathId>>,
 }
 
 impl StreamsState {
@@ -182,6 +183,7 @@ impl StreamsState {
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
             opened_streams: [VecDeque::new(), VecDeque::new()],
+            path_pending_streams: FxHashMap::default(),
         };
 
         for dir in Dir::iter() {
@@ -631,17 +633,32 @@ impl StreamsState {
         }
         let next = &mut self.next_remote[stream.dir() as usize];
         if stream.index() >= *next {
-            if let Some(path_id) = path_id {
-                // TODO(@bastienvty): should push each implicit stream
-                self.opened_streams[stream.dir() as usize].push_back((stream, path_id));
-            } else {
-                for i in *next..=stream.index() {
-                    let id = StreamId::new(!self.side, stream.dir(), i);
-                    self.opened_streams[stream.dir() as usize].push_back((id, PathId::INITIAL));
+            for i in *next..=stream.index() {
+                let id = StreamId::new(!self.side, stream.dir(), i);
+                if path_id.is_some() {
+                    if i == stream.index() {
+                        self.opened_streams[stream.dir() as usize].push_back((id, path_id));
+                    } else {
+                        self.opened_streams[stream.dir() as usize].push_back((id, None));
+                        if stream.dir() == Dir::Bi {
+                            self.path_pending_streams.insert(id, None);
+                        }
+                    }
+                } else {
+                    self.opened_streams[stream.dir() as usize]
+                        .push_back((id, Some(PathId::INITIAL)));
                 }
             }
+
             *next = stream.index() + 1;
             self.opened[stream.dir() as usize] = true;
+        } else if stream.index() < *next {
+            if let Some(path) = self.path_pending_streams.get_mut(&stream) {
+                if path.is_none() {
+                    *path = path_id;
+                    self.events.push_back(StreamEvent::Writable { id: stream });
+                }
+            }
         } else if notify_readable {
             self.events.push_back(StreamEvent::Readable { id: stream });
         }
@@ -985,6 +1002,16 @@ impl StreamsState {
 
     pub(crate) fn remove_path(&mut self, path_id: PathId) {
         self.pending.remove(path_id);
+    }
+
+    pub(crate) fn send_path(&mut self, id: StreamId) -> Option<PathId> {
+        match self.path_pending_streams.get(&id).copied() {
+            Some(Some(path_id)) => {
+                self.path_pending_streams.remove(&id);
+                Some(path_id)
+            }
+            _ => None,
+        }
     }
 
     #[cfg(test)]

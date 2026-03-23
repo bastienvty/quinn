@@ -925,7 +925,7 @@ impl Future for OpenUni<'_> {
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Uni))?;
-        Poll::Ready(Ok(SendStream::new(conn, id, *this.path_id, is_0rtt)))
+        Poll::Ready(Ok(SendStream::new(conn, id, Some(*this.path_id), is_0rtt)))
     }
 }
 
@@ -956,7 +956,7 @@ impl Future for OpenBi<'_> {
         let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Bi))?;
 
         Poll::Ready(Ok((
-            SendStream::new(conn.clone(), id, *this.path_id, is_0rtt),
+            SendStream::new(conn.clone(), id, Some(*this.path_id), is_0rtt),
             RecvStream::new(conn, id, is_0rtt),
         )))
     }
@@ -1036,7 +1036,7 @@ fn poll_accept<'a>(
     conn: &'a ConnectionRef,
     mut notify: Pin<&mut Notified<'a>>,
     dir: Dir,
-) -> Poll<Result<(ConnectionRef, StreamId, PathId, bool), ConnectionError>> {
+) -> Poll<Result<(ConnectionRef, StreamId, Option<PathId>, bool), ConnectionError>> {
     let mut state = conn.state.lock("poll_accept");
     // Check for incoming streams before checking `state.error` so that already-received streams,
     // which are necessarily finite, can be drained from a closed connection.
