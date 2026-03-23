@@ -49,10 +49,13 @@ impl MtuDiscovery {
     }
 
     fn with_state(current_mtu: u16, min_mtu: u16, state: Option<EnabledMtuDiscovery>) -> Self {
+        let black_hole_threshold = state
+            .as_ref()
+            .map_or(3, |mtud| mtud.config.black_hole_threshold);
         Self {
             current_mtu,
             state,
-            black_hole_detector: BlackHoleDetector::new(min_mtu),
+            black_hole_detector: BlackHoleDetector::new(min_mtu, black_hole_threshold),
         }
     }
 
@@ -62,7 +65,13 @@ impl MtuDiscovery {
             self.state = Some(EnabledMtuDiscovery::new(state.config));
             self.on_peer_max_udp_payload_size_received(state.peer_max_udp_payload_size);
         }
-        self.black_hole_detector = BlackHoleDetector::new(min_mtu);
+
+        self.black_hole_detector = BlackHoleDetector::new(
+            min_mtu,
+            self.state
+                .as_ref()
+                .map_or(3, |mtud| mtud.config.black_hole_threshold),
+        );
     }
 
     /// Returns the current MTU
@@ -372,16 +381,18 @@ struct BlackHoleDetector {
     acked_mtu: u16,
     /// The UDP payload size guaranteed to be supported by the network
     min_mtu: u16,
+    black_hole_threshold: usize,
 }
 
 impl BlackHoleDetector {
-    fn new(min_mtu: u16) -> Self {
+    fn new(min_mtu: u16, black_hole_threshold: usize) -> Self {
         Self {
-            suspicious_loss_bursts: Vec::with_capacity(BLACK_HOLE_THRESHOLD + 1),
+            suspicious_loss_bursts: Vec::with_capacity(black_hole_threshold + 1),
             current_loss_burst: None,
             largest_post_loss_packet: 0,
             acked_mtu: min_mtu,
             min_mtu,
+            black_hole_threshold,
         }
     }
 
@@ -434,7 +445,7 @@ impl BlackHoleDetector {
     fn black_hole_detected(&mut self) -> bool {
         self.finish_loss_burst();
 
-        if self.suspicious_loss_bursts.len() <= BLACK_HOLE_THRESHOLD {
+        if self.suspicious_loss_bursts.len() <= self.black_hole_threshold {
             return false;
         }
 
@@ -471,7 +482,7 @@ impl BlackHoleDetector {
             smallest_packet_size: burst.smallest_packet_size,
         };
 
-        if self.suspicious_loss_bursts.len() <= BLACK_HOLE_THRESHOLD {
+        if self.suspicious_loss_bursts.len() <= self.black_hole_threshold {
             self.suspicious_loss_bursts.push(burst);
             return;
         }
@@ -512,8 +523,6 @@ struct CurrentLossBurst {
 // Corresponds to the RFC's `MAX_PROBES` constant (see
 // https://www.rfc-editor.org/rfc/rfc8899#section-5.1.2)
 const MAX_PROBE_RETRANSMITS: usize = 3;
-/// Maximum number of suspicious loss bursts that will not trigger black hole detection
-const BLACK_HOLE_THRESHOLD: usize = 3;
 
 #[cfg(test)]
 mod tests {
@@ -522,6 +531,8 @@ mod tests {
     use crate::MAX_UDP_PAYLOAD;
     use crate::packet::SpaceId;
     use assert_matches::assert_matches;
+
+    const BLACK_HOLE_THRESHOLD: usize = 3;
 
     fn default_mtud() -> MtuDiscovery {
         let config = MtuDiscoveryConfig::default();
@@ -861,7 +872,7 @@ mod tests {
     // Loss of packets larger than have been acknowledged should indicate a black hole
     #[test]
     fn simple_black_hole_detection() {
-        let mut bhd = BlackHoleDetector::new(1200);
+        let mut bhd = BlackHoleDetector::new(1200, BLACK_HOLE_THRESHOLD);
         bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1300);
         for i in 0..BLACK_HOLE_THRESHOLD {
             bhd.on_non_probe_lost(i as u64 * 2, 1400);
@@ -876,7 +887,7 @@ mod tests {
     // indicate a black hole
     #[test]
     fn non_suspicious_bursts() {
-        let mut bhd = BlackHoleDetector::new(1200);
+        let mut bhd = BlackHoleDetector::new(1200, BLACK_HOLE_THRESHOLD);
         bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1500);
         for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
             bhd.on_non_probe_lost(i as u64 * 2, 1400);
@@ -888,7 +899,7 @@ mod tests {
     // hole
     #[test]
     fn dynamic_mtu_reduction() {
-        let mut bhd = BlackHoleDetector::new(1200);
+        let mut bhd = BlackHoleDetector::new(1200, BLACK_HOLE_THRESHOLD);
         bhd.on_non_probe_acked(0, 1500);
         for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
             bhd.on_non_probe_lost(i as u64 * 2, 1400);
@@ -899,7 +910,7 @@ mod tests {
     // Bursts containing heterogeneous packets are judged based on the smallest
     #[test]
     fn mixed_non_suspicious_bursts() {
-        let mut bhd = BlackHoleDetector::new(1200);
+        let mut bhd = BlackHoleDetector::new(1200, BLACK_HOLE_THRESHOLD);
         bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 3, 1400);
         for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
             bhd.on_non_probe_lost(i as u64 * 3, 1500);
@@ -911,7 +922,7 @@ mod tests {
     // Multi-packet bursts are only counted once
     #[test]
     fn bursts_count_once() {
-        let mut bhd = BlackHoleDetector::new(1200);
+        let mut bhd = BlackHoleDetector::new(1200, BLACK_HOLE_THRESHOLD);
         bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 3, 1400);
         for i in 0..(BLACK_HOLE_THRESHOLD) {
             bhd.on_non_probe_lost(i as u64 * 3, 1500);
@@ -925,7 +936,7 @@ mod tests {
     // Non-suspicious bursts don't interfere with detection of suspicious bursts
     #[test]
     fn interleaved_bursts() {
-        let mut bhd = BlackHoleDetector::new(1200);
+        let mut bhd = BlackHoleDetector::new(1200, BLACK_HOLE_THRESHOLD);
         bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 4, 1400);
         for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
             bhd.on_non_probe_lost(i as u64 * 4, 1500);
@@ -937,7 +948,7 @@ mod tests {
     // Bursts that are non-suspicious before a delivered packet become suspicious past it
     #[test]
     fn suspicious_after_acked() {
-        let mut bhd = BlackHoleDetector::new(1200);
+        let mut bhd = BlackHoleDetector::new(1200, BLACK_HOLE_THRESHOLD);
         bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1400);
         for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
             bhd.on_non_probe_lost(i as u64 * 2, 1300);
@@ -959,7 +970,7 @@ mod tests {
     // non-suspicious
     #[test]
     fn retroactively_non_suspicious() {
-        let mut bhd = BlackHoleDetector::new(1200);
+        let mut bhd = BlackHoleDetector::new(1200, BLACK_HOLE_THRESHOLD);
         for i in 0..BLACK_HOLE_THRESHOLD {
             bhd.on_non_probe_lost(i as u64 * 2, 1400);
         }

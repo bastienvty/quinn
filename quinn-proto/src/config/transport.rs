@@ -689,6 +689,7 @@ pub struct MtuDiscoveryConfig {
     pub(crate) upper_bound: u16,
     pub(crate) minimum_change: u16,
     pub(crate) black_hole_cooldown: Duration,
+    pub(crate) black_hole_threshold: usize,
 }
 
 impl MtuDiscoveryConfig {
@@ -730,6 +731,13 @@ impl MtuDiscoveryConfig {
         self.minimum_change = value;
         self
     }
+
+    /// Specifies the maximum number of suspicious loss bursts that will not trigger black hole detection
+    /// Defaults to 3.
+    pub fn black_hole_threshold(&mut self, value: usize) -> &mut Self {
+        self.black_hole_threshold = value;
+        self
+    }
 }
 
 impl Default for MtuDiscoveryConfig {
@@ -739,6 +747,7 @@ impl Default for MtuDiscoveryConfig {
             upper_bound: 1452,
             black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
+            black_hole_threshold: 3,
         }
     }
 }
