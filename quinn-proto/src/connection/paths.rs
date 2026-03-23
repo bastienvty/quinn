@@ -657,14 +657,6 @@ impl<T> PathMap<T> {
         }
     }
 
-    // pub(super) fn len(&self) -> usize {
-    //     self.len
-    // }
-
-    // pub(super) fn is_empty(&self) -> bool {
-    //     self.len == 0
-    // }
-
     pub(super) fn get(&self, id: PathId) -> Option<&T> {
         match self {
             Self::Single(value) => {
@@ -807,6 +799,19 @@ impl<T> PathMap<T> {
                 *len = 1;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multi { len, .. } => *len,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

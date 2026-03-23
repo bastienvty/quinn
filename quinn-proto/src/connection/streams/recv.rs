@@ -4,11 +4,15 @@ use std::mem;
 use thiserror::Error;
 use tracing::debug;
 
-use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
-use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
-use crate::connection::streams::state::StreamRecv;
-use crate::{TransportError, VarInt, frame};
+use crate::{
+    TransportError, VarInt,
+    connection::{
+        assembler::{Assembler, Chunk, IllegalOrderedRead},
+        streams::state::{StreamRecv, get_or_insert_recv},
+    },
+    frame,
+};
 
 #[derive(Debug, Default)]
 pub(super) struct Recv {

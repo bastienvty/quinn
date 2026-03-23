@@ -7,12 +7,8 @@ use bytes::Bytes;
 use thiserror::Error;
 use tracing::trace;
 
-use super::spaces::Retransmits;
-use crate::{
-    Dir, StreamId, VarInt,
-    connection::streams::state::{get_or_insert_recv, get_or_insert_send},
-    frame,
-};
+use super::{PathId, spaces::Retransmits};
+use crate::{Dir, StreamId, VarInt, frame};
 
 mod recv;
 use recv::Recv;
@@ -26,6 +22,7 @@ pub use send::{FinishError, WriteError, Written};
 mod state;
 #[allow(unreachable_pub)] // fuzzing only
 pub use state::StreamsState;
+use state::{get_or_insert_recv, get_or_insert_send};
 
 /// Access to streams
 pub struct Streams<'a> {
@@ -64,7 +61,7 @@ impl<'a> Streams<'a> {
     ///
     /// Returns `None` if there are no new incoming streams for this connection.
     /// Has no impact on the data flow-control or stream concurrency limits.
-    pub fn accept(&mut self, dir: Dir) -> Option<StreamId> {
+    pub fn accept(&mut self, dir: Dir) -> Option<(StreamId, PathId)> {
         if self.state.next_remote[dir as usize] == self.state.next_reported_remote[dir as usize] {
             return None;
         }
@@ -75,7 +72,14 @@ impl<'a> Streams<'a> {
             self.state.send_streams += 1;
         }
 
-        Some(StreamId::new(!self.state.side, dir, x))
+        // TODO(@bastienvty): big problem: we do not open stream sequentially if we receive them out of order,
+        // e.g. we received a stream frame on path 1 for stream 7, we should implicitly open stream 3, even if we
+        // haven't received a frame for it yet. This complicates the path pinning as we can either "guess" the path
+        // or wait until we receive a frame, blocking the application to write on this stream until then.
+        // This applies only if we have multipath enabled.
+        // RFC 9000: https://datatracker.ietf.org/doc/html/rfc9000#section-3.2-6
+        self.state.opened_streams[dir as usize].pop_front()
+        // Some(StreamId::new(!self.state.side, dir, x))
     }
 
     #[cfg(fuzzing)]
@@ -195,6 +199,7 @@ impl RecvStream<'_> {
 /// Access to streams
 pub struct SendStream<'a> {
     pub(super) id: StreamId,
+    pub(super) path_id: PathId,
     pub(super) state: &'a mut StreamsState,
     pub(super) pending: &'a mut Retransmits,
     pub(super) conn_state: &'a super::State,
@@ -248,7 +253,7 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, self.path_id))
             .ok_or(WriteError::ClosedStream)?;
 
         if limit == 0 {
@@ -269,7 +274,10 @@ impl<'a> SendStream<'a> {
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state
+                .pending
+                .get_mut(self.path_id)
+                .map(|p| p.push_pending(self.id, stream.priority));
         }
         Ok(written)
     }
@@ -294,13 +302,16 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, self.path_id))
             .ok_or(FinishError::ClosedStream)?;
 
         let was_pending = stream.is_pending();
         stream.finish()?;
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state
+                .pending
+                .get_mut(self.path_id)
+                .map(|p| p.push_pending(self.id, stream.priority));
         }
 
         Ok(())
@@ -316,7 +327,7 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, self.path_id))
             .ok_or(ClosedStream { _private: () })?;
 
         if matches!(stream.state, SendState::ResetSent) {
@@ -345,7 +356,7 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, self.path_id))
             .ok_or(ClosedStream { _private: () })?;
 
         stream.priority = priority;

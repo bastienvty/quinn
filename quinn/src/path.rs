@@ -14,7 +14,7 @@ use proto::{
 use tokio::sync::oneshot;
 
 use crate::{
-    SendDatagramError,
+    OpenBi, OpenUni, SendDatagramError,
     connection::{ConnectionRef, SendDatagram},
 };
 
@@ -192,7 +192,9 @@ impl Path {
     ///
     /// Initiates a graceful path closure. Returns the error code once the peer has acknowledged
     /// the closure.
-    pub async fn close(&self) -> Result<TransportErrorCode, ClosePathError> {
+    ///
+    /// The `Path` object is consumed by this method and cannot be used after calling `close()`.
+    pub async fn close(self) -> Result<TransportErrorCode, ClosePathError> {
         let path_id = self.id;
         let (close_tx, close_rx) = oneshot::channel();
 
@@ -215,11 +217,29 @@ impl Path {
         close_rx.await.map_err(|_| ClosePathError::AlreadyClosed)?
     }
 
-    /// Transmit `data` as an unreliable, unordered application datagram on this path
+    /// Initiate a new outgoing unidirectional stream on this path.
     ///
-    /// See [`send_datagram()`] for details.
+    /// See [`Connection::open_uni()`] for details.
     ///
-    /// [`send_datagram()`]: crate::Connection::send_datagram
+    /// [`Connection::open_uni()`]: crate::Connection::open_uni
+    pub fn open_uni(&self) -> OpenUni<'_> {
+        OpenUni::new(&self.conn, self.id)
+    }
+
+    /// Initiate a new outgoing bidirectional stream on this path.
+    ///
+    /// See [`Connection::open_bi()`] for details.
+    ///
+    /// [`Connection::open_bi()`]: crate::Connection::open_bi
+    pub fn open_bi(&self) -> OpenBi<'_> {
+        OpenBi::new(&self.conn, self.id)
+    }
+
+    /// Transmit `data` as an unreliable, unordered application datagram on this path.
+    ///
+    /// See [`Connection::send_datagram()`] for details.
+    ///
+    /// [`Connection::send_datagram()`]: crate::Connection::send_datagram
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
         let conn = &mut *self.conn.state.lock("path_send_datagram");
         if let Some(ref x) = conn.error {
@@ -246,9 +266,9 @@ impl Path {
     /// Unlike [`send_datagram()`], this method will wait for buffer space during congestion
     /// conditions, which effectively prioritizes old datagrams over new datagrams.
     ///
-    /// See [`send_datagram()`] for details.
+    /// See [`Connection::send_datagram()`] for details.
     ///
-    /// [`send_datagram()`]: Path::send_datagram
+    /// [`Connection::send_datagram()`]: Path::send_datagram
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         SendDatagram::new(&self.conn, self.id, data)
     }

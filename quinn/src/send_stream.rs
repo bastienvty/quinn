@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use proto::{ClosedStream, ConnectionError, FinishError, StreamId, Written};
+use proto::{ClosedStream, ConnectionError, FinishError, PathId, StreamId, Written};
 use thiserror::Error;
 
 use crate::{
@@ -34,14 +34,21 @@ use crate::{
 pub struct SendStream {
     conn: ConnectionRef,
     stream: StreamId,
+    path_id: PathId,
     is_0rtt: bool,
 }
 
 impl SendStream {
-    pub(crate) fn new(conn: ConnectionRef, stream: StreamId, is_0rtt: bool) -> Self {
+    pub(crate) fn new(
+        conn: ConnectionRef,
+        stream: StreamId,
+        path_id: PathId,
+        is_0rtt: bool,
+    ) -> Self {
         Self {
             conn,
             stream,
+            path_id,
             is_0rtt,
         }
     }
@@ -148,7 +155,7 @@ impl SendStream {
             return Poll::Ready(Err(WriteError::ConnectionLost(x.clone())));
         }
 
-        let result = match write_fn(&mut conn.inner.send_stream(self.stream)) {
+        let result = match write_fn(&mut conn.inner.send_stream(self.stream, self.path_id)) {
             Ok(result) => result,
             Err(Blocked) => {
                 conn.blocked_writers.insert(self.stream, cx.waker().clone());
@@ -179,7 +186,7 @@ impl SendStream {
     /// incorrect assumptions about the stream's state.
     pub fn finish(&mut self) -> Result<(), ClosedStream> {
         let mut conn = self.conn.state.lock("finish");
-        match conn.inner.send_stream(self.stream).finish() {
+        match conn.inner.send_stream(self.stream, self.path_id).finish() {
             Ok(()) => {
                 conn.wake();
                 Ok(())
@@ -205,7 +212,9 @@ impl SendStream {
         if self.is_0rtt && conn.check_0rtt().is_err() {
             return Ok(());
         }
-        conn.inner.send_stream(self.stream).reset(error_code)?;
+        conn.inner
+            .send_stream(self.stream, self.path_id)
+            .reset(error_code)?;
         conn.wake();
         Ok(())
     }
@@ -219,14 +228,16 @@ impl SendStream {
     /// impact on performance.
     pub fn set_priority(&self, priority: i32) -> Result<(), ClosedStream> {
         let mut conn = self.conn.state.lock("SendStream::set_priority");
-        conn.inner.send_stream(self.stream).set_priority(priority)?;
+        conn.inner
+            .send_stream(self.stream, self.path_id)
+            .set_priority(priority)?;
         Ok(())
     }
 
     /// Get the priority of the send stream
     pub fn priority(&self) -> Result<i32, ClosedStream> {
         let mut conn = self.conn.state.lock("SendStream::priority");
-        conn.inner.send_stream(self.stream).priority()
+        conn.inner.send_stream(self.stream, self.path_id).priority()
     }
 
     /// Completes when the peer stops the stream or reads the stream to completion
@@ -244,6 +255,7 @@ impl SendStream {
     ) -> impl Future<Output = Result<Option<VarInt>, StoppedError>> + Send + Sync + 'static {
         let conn = self.conn.clone();
         let stream = self.stream;
+        let path_id = self.path_id;
         let is_0rtt = self.is_0rtt;
         async move {
             loop {
@@ -256,7 +268,7 @@ impl SendStream {
                 let notify;
                 {
                     let mut conn = conn.state.lock("SendStream::stopped");
-                    if let Some(output) = send_stream_stopped(&mut conn, stream, is_0rtt) {
+                    if let Some(output) = send_stream_stopped(&mut conn, stream, path_id, is_0rtt) {
                         return output;
                     }
 
@@ -296,12 +308,13 @@ impl SendStream {
 fn send_stream_stopped(
     conn: &mut State,
     stream: StreamId,
+    path_id: PathId,
     is_0rtt: bool,
 ) -> Option<Result<Option<VarInt>, StoppedError>> {
     if is_0rtt && conn.check_0rtt().is_err() {
         return Some(Err(StoppedError::ZeroRttRejected));
     }
-    match conn.inner.send_stream(stream).stopped() {
+    match conn.inner.send_stream(stream, path_id).stopped() {
         Err(ClosedStream { .. }) => Some(Ok(None)),
         Ok(Some(error_code)) => Some(Ok(Some(error_code))),
         Ok(None) => conn.error.clone().map(|error| Err(error.into())),
@@ -351,10 +364,15 @@ impl Drop for SendStream {
         if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
             return;
         }
-        match conn.inner.send_stream(self.stream).finish() {
+        match conn.inner.send_stream(self.stream, self.path_id).finish() {
             Ok(()) => conn.wake(),
             Err(FinishError::Stopped(reason)) => {
-                if conn.inner.send_stream(self.stream).reset(reason).is_ok() {
+                if conn
+                    .inner
+                    .send_stream(self.stream, self.path_id)
+                    .reset(reason)
+                    .is_ok()
+                {
                     conn.wake();
                 }
             }

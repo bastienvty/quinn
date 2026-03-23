@@ -824,7 +824,7 @@ fn paths_available_backup() {
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
     let client_conn = pair.client_conn_mut(client_ch);
-    let _path_one = client_conn
+    let path_one = client_conn
         .open_path(client_addr, server_addr, Instant::now())
         .unwrap();
     pair.drive();
@@ -847,7 +847,9 @@ fn paths_available_backup() {
     let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send_on_path(client_ch, s, path_one)
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     // Server receives the stream opened event
@@ -855,7 +857,7 @@ fn paths_available_backup() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some((stream, path)) if stream == s && path == path_one);
 
     // Server reads the data
     let mut recv = pair.server_recv(server_ch, s);
@@ -867,7 +869,9 @@ fn paths_available_backup() {
     let _ = chunks.finalize();
 
     // Server sends response back
-    pair.server_send(server_ch, s).write(MSG).unwrap();
+    pair.server_send_on_path(server_ch, s, path_one)
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     // Client receives the data
@@ -916,7 +920,7 @@ fn key_update() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some((stream, path)) if stream == s && path == PathId::INITIAL);
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -1060,7 +1064,7 @@ fn zero_rtt() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some((stream, path)) if stream == s && path == PathId::INITIAL);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(
@@ -1120,7 +1124,7 @@ fn zero_rtt() {
     );
 
     // Verify server received the 0-RTT data
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(

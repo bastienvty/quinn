@@ -465,6 +465,8 @@ impl Connection {
                 self.datagrams.outgoing.insert(path_id, Default::default());
             }
 
+            self.streams.new_path(path_id);
+
             self.timers.set(
                 Timer::PerPath(path_id, PathTimer::PathValidation),
                 now + 3 * self.pto(Epoch::Data, path_id),
@@ -540,10 +542,11 @@ impl Connection {
 
     /// Provide control over streams
     #[must_use]
-    pub fn send_stream(&mut self, id: StreamId) -> SendStream<'_> {
+    pub fn send_stream(&mut self, id: StreamId, path_id: PathId) -> SendStream<'_> {
         assert!(id.dir() == Dir::Bi || id.initiator() == self.side.side());
         SendStream {
             id,
+            path_id,
             state: &mut self.streams,
             pending: &mut self.spaces[Epoch::Data].pending,
             conn_state: &self.state,
@@ -2311,6 +2314,8 @@ impl Connection {
         self.endpoint_events
             .push_back(EndpointEventInner::ClosePath(path_id));
 
+        self.datagrams.outgoing.remove(path_id);
+        self.streams.remove_path(path_id);
         self.paths.remove(path_id);
     }
 
@@ -3416,7 +3421,15 @@ impl Connection {
                         debug!(%path_id, "discarding STREAM frame for unknown path");
                         continue;
                     };
-                    if self.streams.received(frame, payload_len)?.should_transmit() {
+                    if self
+                        .streams
+                        .received(
+                            frame,
+                            payload_len,
+                            self.multipath_enabled().then_some(path_id),
+                        )?
+                        .should_transmit()
+                    {
                         self.spaces[Epoch::Data].pending.max_data = true;
                     }
                 }
@@ -3504,13 +3517,21 @@ impl Connection {
                     self.streams.received_max_data(bytes);
                 }
                 Frame::MaxStreamData(frame::MaxStreamData { id, offset }) => {
-                    self.streams.received_max_stream_data(id, offset)?;
+                    self.streams.received_max_stream_data(
+                        id,
+                        offset,
+                        self.multipath_enabled().then_some(path_id),
+                    )?;
                 }
                 Frame::MaxStreams(frame::MaxStreams { dir, count }) => {
                     self.streams.received_max_streams(dir, count)?;
                 }
                 Frame::ResetStream(frame) => {
-                    if self.streams.received_reset(frame)?.should_transmit() {
+                    if self
+                        .streams
+                        .received_reset(frame, self.multipath_enabled().then_some(path_id))?
+                        .should_transmit()
+                    {
                         self.spaces[Epoch::Data].pending.max_data = true;
                     }
                 }
@@ -3553,7 +3574,11 @@ impl Connection {
                             "STOP_SENDING on unopened stream",
                         ));
                     }
-                    self.streams.received_stop_sending(id, error_code);
+                    self.streams.received_stop_sending(
+                        id,
+                        error_code,
+                        self.multipath_enabled().then_some(path_id),
+                    );
                 }
                 Frame::RetireConnectionId(ret_cid) => {
                     let path_id = ret_cid.path_id.unwrap_or_default();
@@ -4495,7 +4520,7 @@ impl Connection {
         // STREAM
         if !path_exclusive_only && epoch == Epoch::Data {
             self.streams
-                .write_stream_frames(builder, self.config.send_fairness, stats);
+                .write_stream_frames(builder, path_id, self.config.send_fairness, stats);
         }
     }
 
@@ -4649,6 +4674,7 @@ impl Connection {
 
             self.paths.promote(self.local_max_path_id);
             self.datagrams.outgoing.promote(self.local_max_path_id);
+            self.streams.promote_send(self.local_max_path_id);
         }
 
         if let Some(token) = params.stateless_reset_token {
@@ -4985,7 +5011,7 @@ impl Connection {
             })
         });
 
-        let other = !is_backup && self.streams.can_send_stream_data()
+        let other = !is_backup && self.streams.can_send_stream_data(path_id)
             || self
                 .datagrams
                 .outgoing

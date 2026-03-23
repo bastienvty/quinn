@@ -23,7 +23,7 @@ use tracing::{info_span, trace};
 
 use super::crypto::rustls::{QuicClientConfig, QuicServerConfig, configured_provider};
 use super::*;
-use crate::{Duration, Instant};
+use crate::{Duration, Instant, PathId};
 
 pub(super) const DEFAULT_MTU: usize = 1452;
 
@@ -270,7 +270,16 @@ impl Pair {
     }
 
     pub(super) fn client_send(&mut self, ch: ConnectionHandle, s: StreamId) -> SendStream<'_> {
-        self.client_conn_mut(ch).send_stream(s)
+        self.client_conn_mut(ch).send_stream(s, PathId::INITIAL)
+    }
+
+    pub(super) fn client_send_on_path(
+        &mut self,
+        ch: ConnectionHandle,
+        s: StreamId,
+        path_id: PathId,
+    ) -> SendStream<'_> {
+        self.client_conn_mut(ch).send_stream(s, path_id)
     }
 
     pub(super) fn client_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {
@@ -290,7 +299,16 @@ impl Pair {
     }
 
     pub(super) fn server_send(&mut self, ch: ConnectionHandle, s: StreamId) -> SendStream<'_> {
-        self.server_conn_mut(ch).send_stream(s)
+        self.server_conn_mut(ch).send_stream(s, PathId::INITIAL)
+    }
+
+    pub(super) fn server_send_on_path(
+        &mut self,
+        ch: ConnectionHandle,
+        s: StreamId,
+        path_id: PathId,
+    ) -> SendStream<'_> {
+        self.server_conn_mut(ch).send_stream(s, path_id)
     }
 
     pub(super) fn server_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {
