@@ -34,17 +34,12 @@ use crate::{
 pub struct SendStream {
     conn: ConnectionRef,
     stream: StreamId,
-    path: Option<PathId>,
+    path: PathId,
     is_0rtt: bool,
 }
 
 impl SendStream {
-    pub(crate) fn new(
-        conn: ConnectionRef,
-        stream: StreamId,
-        path: Option<PathId>,
-        is_0rtt: bool,
-    ) -> Self {
+    pub(crate) fn new(conn: ConnectionRef, stream: StreamId, path: PathId, is_0rtt: bool) -> Self {
         Self {
             conn,
             stream,
@@ -155,19 +150,7 @@ impl SendStream {
             return Poll::Ready(Err(WriteError::ConnectionLost(x.clone())));
         }
 
-        let path = if self.path.is_none() {
-            match conn.inner.send_stream_path(self.stream) {
-                Some(path) => path,
-                None => {
-                    conn.blocked_writers.insert(self.stream, cx.waker().clone());
-                    return Poll::Pending;
-                }
-            }
-        } else {
-            self.path.unwrap()
-        };
-
-        let result = match write_fn(&mut conn.inner.send_stream(self.stream, path)) {
+        let result = match write_fn(&mut conn.inner.send_stream(self.stream, self.path)) {
             Ok(result) => result,
             Err(Blocked) => {
                 conn.blocked_writers.insert(self.stream, cx.waker().clone());
@@ -198,17 +181,7 @@ impl SendStream {
     /// incorrect assumptions about the stream's state.
     pub fn finish(&mut self) -> Result<(), ClosedStream> {
         let mut conn = self.conn.state.lock("finish");
-        let path = if self.path.is_none() {
-            match conn.inner.send_stream_path(self.stream) {
-                Some(path) => path,
-                None => {
-                    return Err(ClosedStream::default());
-                }
-            }
-        } else {
-            self.path.unwrap()
-        };
-        match conn.inner.send_stream(self.stream, path).finish() {
+        match conn.inner.send_stream(self.stream, self.path).finish() {
             Ok(()) => {
                 conn.wake();
                 Ok(())
@@ -234,18 +207,8 @@ impl SendStream {
         if self.is_0rtt && conn.check_0rtt().is_err() {
             return Ok(());
         }
-        let path = if self.path.is_none() {
-            match conn.inner.send_stream_path(self.stream) {
-                Some(path) => path,
-                None => {
-                    return Err(ClosedStream::default());
-                }
-            }
-        } else {
-            self.path.unwrap()
-        };
         conn.inner
-            .send_stream(self.stream, path)
+            .send_stream(self.stream, self.path)
             .reset(error_code)?;
         conn.wake();
         Ok(())
@@ -260,18 +223,8 @@ impl SendStream {
     /// impact on performance.
     pub fn set_priority(&self, priority: i32) -> Result<(), ClosedStream> {
         let mut conn = self.conn.state.lock("SendStream::set_priority");
-        let path = if self.path.is_none() {
-            match conn.inner.send_stream_path(self.stream) {
-                Some(path) => path,
-                None => {
-                    return Err(ClosedStream::default());
-                }
-            }
-        } else {
-            self.path.unwrap()
-        };
         conn.inner
-            .send_stream(self.stream, path)
+            .send_stream(self.stream, self.path)
             .set_priority(priority)?;
         Ok(())
     }
@@ -279,17 +232,7 @@ impl SendStream {
     /// Get the priority of the send stream
     pub fn priority(&self) -> Result<i32, ClosedStream> {
         let mut conn = self.conn.state.lock("SendStream::priority");
-        let path = if self.path.is_none() {
-            match conn.inner.send_stream_path(self.stream) {
-                Some(path) => path,
-                None => {
-                    return Err(ClosedStream::default());
-                }
-            }
-        } else {
-            self.path.unwrap()
-        };
-        conn.inner.send_stream(self.stream, path).priority()
+        conn.inner.send_stream(self.stream, self.path).priority()
     }
 
     /// Completes when the peer stops the stream or reads the stream to completion
@@ -360,15 +303,13 @@ impl SendStream {
 fn send_stream_stopped(
     conn: &mut State,
     stream: StreamId,
-    path: Option<PathId>,
+    path: PathId,
     is_0rtt: bool,
 ) -> Option<Result<Option<VarInt>, StoppedError>> {
     if is_0rtt && conn.check_0rtt().is_err() {
         return Some(Err(StoppedError::ZeroRttRejected));
-    } else if path.is_none() {
-        return Some(Err(StoppedError::PathPending));
     }
-    match conn.inner.send_stream(stream, path.unwrap()).stopped() {
+    match conn.inner.send_stream(stream, path).stopped() {
         Err(ClosedStream { .. }) => Some(Ok(None)),
         Ok(Some(error_code)) => Some(Ok(Some(error_code))),
         Ok(None) => conn.error.clone().map(|error| Err(error.into())),
@@ -415,22 +356,15 @@ impl Drop for SendStream {
         // clean up any previously registered wakers
         conn.blocked_writers.remove(&self.stream);
 
-        if conn.error.is_some()
-            || (self.is_0rtt && conn.check_0rtt().is_err())
-            || self.path.is_none()
-        {
+        if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
             return;
         }
-        match conn
-            .inner
-            .send_stream(self.stream, self.path.unwrap())
-            .finish()
-        {
+        match conn.inner.send_stream(self.stream, self.path).finish() {
             Ok(()) => conn.wake(),
             Err(FinishError::Stopped(reason)) => {
                 if conn
                     .inner
-                    .send_stream(self.stream, self.path.unwrap())
+                    .send_stream(self.stream, self.path)
                     .reset(reason)
                     .is_ok()
                 {
@@ -479,7 +413,6 @@ impl From<StoppedError> for WriteError {
         match x {
             StoppedError::ConnectionLost(e) => Self::ConnectionLost(e),
             StoppedError::ZeroRttRejected => Self::ZeroRttRejected,
-            StoppedError::PathPending => Self::ClosedStream,
         }
     }
 }
@@ -509,9 +442,6 @@ pub enum StoppedError {
     /// [`Connecting::into_0rtt()`]: crate::Connecting::into_0rtt()
     #[error("0-RTT rejected")]
     ZeroRttRejected,
-    /// The stream's path is still pending, so it cannot be monitored for stopping yet
-    #[error("path pending")]
-    PathPending,
 }
 
 impl From<StoppedError> for io::Error {
@@ -520,7 +450,6 @@ impl From<StoppedError> for io::Error {
         let kind = match x {
             ZeroRttRejected => io::ErrorKind::ConnectionReset,
             ConnectionLost(_) => io::ErrorKind::NotConnected,
-            PathPending => io::ErrorKind::Other,
         };
         Self::new(kind, x)
     }

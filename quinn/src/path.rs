@@ -14,7 +14,7 @@ use proto::{
 use tokio::sync::oneshot;
 
 use crate::{
-    OpenBi, OpenUni, SendDatagramError,
+    AcceptBi, OpenBi, OpenUni, SendDatagramError,
     connection::{ConnectionRef, SendDatagram},
 };
 
@@ -215,6 +215,15 @@ impl Path {
 
         // Wait for the path to be closed
         close_rx.await.map_err(|_| ClosePathError::AlreadyClosed)?
+    }
+
+    /// Accept the next incoming bidirectional stream on this path.
+    ///
+    /// See [`Connection::accept_bi()`] for details.
+    ///
+    /// [`Connection::accept_bi()`]: crate::Connection::accept_bi
+    pub fn accept_bi(&self) -> AcceptBi<'_> {
+        AcceptBi::new(&self.conn, self.id)
     }
 
     /// Initiate a new outgoing unidirectional stream on this path.

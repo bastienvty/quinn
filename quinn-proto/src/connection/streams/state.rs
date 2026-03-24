@@ -5,7 +5,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, trace};
 
 use super::{
@@ -92,8 +92,8 @@ pub struct StreamsState {
     /// Whether the remote endpoint has opened any streams the application doesn't know about yet,
     /// per directionality
     opened: [bool; 2],
-    // Next to report to the application, once opened
-    pub(super) next_reported_remote: [u64; 2],
+    // Next Unidirectional stream to report to the application, once opened
+    pub(super) next_reported_remote_uni: u64,
     /// Number of outbound streams
     ///
     /// This differs from `self.send.len()` in that it does not include streams that the peer is
@@ -136,8 +136,8 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
-    pub(super) opened_streams: [VecDeque<(StreamId, Option<PathId>)>; 2],
-    pub(super) path_pending_streams: FxHashMap<StreamId, Option<PathId>>,
+    pub(super) opened_streams_bi: FxHashMap<PathId, VecDeque<StreamId>>,
+    pending_streams: FxHashSet<StreamId>,
 }
 
 impl StreamsState {
@@ -164,7 +164,7 @@ impl StreamsState {
             flow_control_adjusted: false,
             next_remote: [0, 0],
             opened: [false, false],
-            next_reported_remote: [0, 0],
+            next_reported_remote_uni: 0,
             send_streams: 0,
             pending: PathMap::Single(PendingStreamsQueue::new()),
             events: VecDeque::new(),
@@ -182,8 +182,8 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
-            opened_streams: [VecDeque::new(), VecDeque::new()],
-            path_pending_streams: FxHashMap::default(),
+            opened_streams_bi: FxHashMap::default(),
+            pending_streams: FxHashSet::default(),
         };
 
         for dir in Dir::iter() {
@@ -257,7 +257,8 @@ impl StreamsState {
         &mut self,
         frame: frame::Stream,
         payload_len: usize,
-        path_id: Option<PathId>,
+        path_id: PathId,
+        is_multipath: bool,
     ) -> Result<ShouldTransmit, TransportError> {
         let id = frame.id;
         self.validate_receive_id(id).map_err(|e| {
@@ -287,7 +288,7 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
-            self.on_stream_frame(true, id, path_id);
+            self.on_stream_frame(true, id, Some(path_id), is_multipath);
             return Ok(ShouldTransmit(false));
         }
 
@@ -308,7 +309,7 @@ impl StreamsState {
     pub fn received_reset(
         &mut self,
         frame: frame::ResetStream,
-        path_id: Option<PathId>,
+        is_multipath: bool,
     ) -> Result<ShouldTransmit, TransportError> {
         let frame::ResetStream {
             id,
@@ -350,7 +351,7 @@ impl StreamsState {
             let rs = self.recv.remove(&id).flatten().unwrap();
             self.stream_recv_freed(id, rs);
         }
-        self.on_stream_frame(!stopped, id, path_id);
+        self.on_stream_frame(!stopped, id, None, is_multipath);
 
         // Update connection-level flow control
         Ok(if bytes_read != final_offset.into_inner() {
@@ -366,16 +367,11 @@ impl StreamsState {
 
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
-    pub fn received_stop_sending(
-        &mut self,
-        id: StreamId,
-        error_code: VarInt,
-        path_id: Option<PathId>,
-    ) {
+    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt, is_multipath: bool) {
         let max_send_data = self.max_send_data(id);
         let stream = match self.send.get_mut(&id).map(get_or_insert_send(
             max_send_data,
-            path_id.unwrap_or_default(),
+            (!is_multipath).then_some(PathId::INITIAL), // control frame does not indicate the pinned path
         )) {
             Some(ss) => ss,
             None => return,
@@ -384,7 +380,7 @@ impl StreamsState {
         if stream.try_stop(error_code) {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
-            self.on_stream_frame(false, id, path_id);
+            self.on_stream_frame(false, id, None, is_multipath);
         }
     }
 
@@ -623,6 +619,7 @@ impl StreamsState {
         notify_readable: bool,
         stream: StreamId,
         path_id: Option<PathId>,
+        is_multipath: bool,
     ) {
         if stream.initiator() == self.side {
             // Notifying about the opening of locally-initiated streams would be redundant.
@@ -633,32 +630,36 @@ impl StreamsState {
         }
         let next = &mut self.next_remote[stream.dir() as usize];
         if stream.index() >= *next {
-            for i in *next..=stream.index() {
-                let id = StreamId::new(!self.side, stream.dir(), i);
-                if path_id.is_some() {
-                    if i == stream.index() {
-                        self.opened_streams[stream.dir() as usize].push_back((id, path_id));
-                    } else {
-                        self.opened_streams[stream.dir() as usize].push_back((id, None));
-                        if stream.dir() == Dir::Bi {
-                            self.path_pending_streams.insert(id, None);
+            if stream.dir() == Dir::Bi {
+                for i in *next..=stream.index() {
+                    let id = StreamId::new(!self.side, stream.dir(), i);
+                    if is_multipath {
+                        if i == stream.index() && path_id.is_some() {
+                            self.opened_streams_bi
+                                .entry(path_id.unwrap())
+                                .or_insert_with(VecDeque::new)
+                                .push_back(id);
+                        } else {
+                            self.pending_streams.insert(id);
                         }
+                    } else {
+                        self.opened_streams_bi
+                            .entry(PathId::INITIAL)
+                            .or_insert_with(VecDeque::new)
+                            .push_back(id);
                     }
-                } else {
-                    self.opened_streams[stream.dir() as usize]
-                        .push_back((id, Some(PathId::INITIAL)));
                 }
             }
 
             *next = stream.index() + 1;
             self.opened[stream.dir() as usize] = true;
-        } else if stream.index() < *next {
-            if let Some(path) = self.path_pending_streams.get_mut(&stream) {
-                if path.is_none() {
-                    *path = path_id;
-                    self.events.push_back(StreamEvent::Writable { id: stream });
-                }
-            }
+        } else if path_id.is_some() && self.pending_streams.remove(&stream) {
+            assert!(stream.dir() == Dir::Bi);
+            self.opened_streams_bi
+                .entry(path_id.unwrap())
+                .or_insert_with(VecDeque::new)
+                .push_back(stream);
+            self.opened[stream.dir() as usize] = true;
         } else if notify_readable {
             self.events.push_back(StreamEvent::Readable { id: stream });
         }
@@ -701,11 +702,21 @@ impl StreamsState {
         let stream = match self.send.get_mut(&frame.id).and_then(|s| s.as_mut()) {
             // Loss of data on a closed stream is a noop
             None => return,
-            Some(x) => x,
+            Some(x) => {
+                if x.path_id.is_some() {
+                    x
+                } else {
+                    // TODO(@bastienvty): we should never get here, if we have to retransmit a frame, this means we
+                    // should have pinned the stream to a path
+                    // If the stream isn't pinned to a path, we don't know where to retransmit it, so
+                    // just leave it pending and it'll be picked up by the next call to `write_stream_frames`.
+                    return;
+                }
+            }
         };
         if !stream.is_pending() {
             self.pending
-                .get_mut(stream.path_id)
+                .get_mut(stream.path_id.unwrap()) // safe because of the check above
                 .map(|p| p.push_pending(frame.id, stream.priority));
         }
         stream.fin_pending |= frame.fin;
@@ -727,7 +738,7 @@ impl StreamsState {
                 }
                 if !stream.is_pending() {
                     self.pending
-                        .get_mut(stream.path_id)
+                        .get_mut(PathId::INITIAL)
                         .map(|p| p.push_pending(id, stream.priority));
                 }
                 stream.pending.retransmit_all_for_0rtt();
@@ -764,7 +775,7 @@ impl StreamsState {
         &mut self,
         id: StreamId,
         offset: u64,
-        path_id: Option<PathId>,
+        is_multipath: bool,
     ) -> Result<(), TransportError> {
         if id.initiator() != self.side && id.dir() == Dir::Uni {
             debug!("got MAX_STREAM_DATA on recv-only {}", id);
@@ -777,7 +788,7 @@ impl StreamsState {
         let max_send_data = self.max_send_data(id);
         if let Some(ss) = self.send.get_mut(&id).map(get_or_insert_send(
             max_send_data,
-            path_id.unwrap_or_default(),
+            (!is_multipath).then_some(PathId::INITIAL),
         )) {
             if ss.increase_max_data(offset) {
                 if write_limit > 0 {
@@ -797,7 +808,7 @@ impl StreamsState {
             ));
         }
 
-        self.on_stream_frame(false, id, path_id);
+        self.on_stream_frame(false, id, None, is_multipath);
         Ok(())
     }
 
@@ -1004,16 +1015,6 @@ impl StreamsState {
         self.pending.remove(path_id);
     }
 
-    pub(crate) fn send_path(&mut self, id: StreamId) -> Option<PathId> {
-        match self.path_pending_streams.get(&id).copied() {
-            Some(Some(path_id)) => {
-                self.path_pending_streams.remove(&id);
-                Some(path_id)
-            }
-            _ => None,
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn pending_streams_count(&self) -> usize {
         self.pending.values().map(|q| q.len()).sum()
@@ -1035,7 +1036,7 @@ impl StreamsState {
 #[inline]
 pub(super) fn get_or_insert_send(
     max_data: VarInt,
-    path_id: PathId,
+    path_id: Option<PathId>,
 ) -> impl Fn(&mut Option<Box<Send>>) -> &mut Box<Send> {
     move |opt| opt.get_or_insert_with(|| Send::new(max_data, path_id))
 }
@@ -1100,7 +1101,8 @@ mod tests {
                         data: Bytes::from_static(&[0; MESSAGE_SIZE]),
                     },
                     2048,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1142,7 +1144,8 @@ mod tests {
                         data: Bytes::from_static(&[0; 2048]),
                     },
                     2048,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1169,7 +1172,7 @@ mod tests {
                         error_code: 0u32.into(),
                         final_offset: 4096u32.into(),
                     },
-                    None
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1209,7 +1212,8 @@ mod tests {
                         data: Bytes::from_static(&[0; 0]),
                     },
                     0,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1224,7 +1228,7 @@ mod tests {
                         error_code: 0u32.into(),
                         final_offset: 4096u32.into(),
                     },
-                    None
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1245,7 +1249,7 @@ mod tests {
                         error_code: 0u32.into(),
                         final_offset: 4096u32.into(),
                     },
-                    None
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1259,7 +1263,7 @@ mod tests {
                         error_code: 0u32.into(),
                         final_offset: 4096u32.into(),
                     },
-                    None
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1282,7 +1286,8 @@ mod tests {
                         data: Bytes::from_static(&[0; 32]),
                     },
                     32,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1315,7 +1320,8 @@ mod tests {
                         data: Bytes::from_static(&[0; 16]),
                     },
                     16,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1339,7 +1345,8 @@ mod tests {
                         data: Bytes::from_static(&[0; 32])
                     },
                     32,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1366,7 +1373,7 @@ mod tests {
                         error_code: 0u32.into(),
                         final_offset: 32u32.into(),
                     },
-                    None
+                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1402,7 +1409,7 @@ mod tests {
         };
 
         let error_code = 0u32.into();
-        stream.state.received_stop_sending(id, error_code, None);
+        stream.state.received_stop_sending(id, error_code, false);
         assert!(
             stream
                 .state
@@ -1417,7 +1424,7 @@ mod tests {
         assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
 
         // A duplicate frame is a no-op
-        stream.state.received_stop_sending(id, error_code, None);
+        stream.state.received_stop_sending(id, error_code, false);
         assert!(stream.state.events.is_empty());
     }
 
@@ -1432,7 +1439,7 @@ mod tests {
                         error_code: 0u32.into(),
                         final_offset: VarInt::MAX,
                     },
-                    None
+                    false
                 )
                 .unwrap_err()
                 .code,
@@ -1741,7 +1748,8 @@ mod tests {
                     data: Bytes::from_static(&[0; 32]),
                 },
                 32,
-                None,
+                PATH_ID,
+                false,
             )
             .unwrap();
         let mut pending = Retransmits::default();
@@ -1798,7 +1806,8 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                None
+                PATH_ID,
+                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1813,7 +1822,8 @@ mod tests {
                         data: Bytes::from_static(&[]),
                     },
                     0,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap_err()
                 .code,
@@ -1839,7 +1849,8 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                None
+                PATH_ID,
+                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1858,7 +1869,8 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                None
+                PATH_ID,
+                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1873,7 +1885,8 @@ mod tests {
                         data: Bytes::from_static(&[]),
                     },
                     0,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap_err()
                 .code,
@@ -1893,7 +1906,8 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                None
+                PATH_ID,
+                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1912,7 +1926,8 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                None
+                PATH_ID,
+                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1940,7 +1955,8 @@ mod tests {
                         data: Bytes::from_static(&[]),
                     },
                     0,
-                    None
+                    PATH_ID,
+                    false
                 )
                 .unwrap_err()
                 .code,
@@ -1955,7 +1971,7 @@ mod tests {
                     error_code: 0u32.into(),
                     final_offset: 0u32.into(),
                 },
-                None
+                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1977,7 +1993,8 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                None
+                PATH_ID,
+                false
             ),
             Ok(ShouldTransmit(false))
         );

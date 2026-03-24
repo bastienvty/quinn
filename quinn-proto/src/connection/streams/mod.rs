@@ -61,18 +61,34 @@ impl<'a> Streams<'a> {
     ///
     /// Returns `None` if there are no new incoming streams for this connection.
     /// Has no impact on the data flow-control or stream concurrency limits.
-    pub fn accept(&mut self, dir: Dir) -> Option<(StreamId, Option<PathId>)> {
-        if self.state.next_remote[dir as usize] == self.state.next_reported_remote[dir as usize] {
+    pub fn accept(&mut self, dir: Dir, path_id: Option<PathId>) -> Option<StreamId> {
+        match dir {
+            Dir::Uni => self.accept_uni(),
+            Dir::Bi if path_id.is_some() => self.accept_bi(path_id.unwrap()),
+            _ => None,
+        }
+    }
+
+    fn accept_uni(&mut self) -> Option<StreamId> {
+        if self.state.next_remote[Dir::Uni as usize] == self.state.next_reported_remote_uni {
             return None;
         }
 
-        let x = self.state.next_reported_remote[dir as usize];
-        self.state.next_reported_remote[dir as usize] = x + 1;
-        if dir == Dir::Bi {
-            self.state.send_streams += 1;
-        }
+        let x = self.state.next_reported_remote_uni;
+        self.state.next_reported_remote_uni = x + 1;
 
-        self.state.opened_streams[dir as usize].pop_front()
+        Some(StreamId::new(!self.state.side, Dir::Uni, x))
+    }
+
+    fn accept_bi(&mut self, path_id: PathId) -> Option<StreamId> {
+        let queue = self.state.opened_streams_bi.get_mut(&path_id)?;
+        match queue.pop_front() {
+            Some(id) => {
+                self.state.send_streams += 1;
+                Some(id)
+            }
+            None => None,
+        }
     }
 
     #[cfg(fuzzing)]
@@ -246,8 +262,12 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data, self.path_id))
+            .map(get_or_insert_send(max_send_data, Some(self.path_id)))
             .ok_or(WriteError::ClosedStream)?;
+
+        stream.path_id.is_none().then(|| {
+            stream.path_id = Some(self.path_id);
+        });
 
         if limit == 0 {
             trace!(
@@ -295,8 +315,12 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data, self.path_id))
+            .map(get_or_insert_send(max_send_data, Some(self.path_id)))
             .ok_or(FinishError::ClosedStream)?;
+
+        stream.path_id.is_none().then(|| {
+            stream.path_id = Some(self.path_id);
+        });
 
         let was_pending = stream.is_pending();
         stream.finish()?;
@@ -320,8 +344,12 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data, self.path_id))
+            .map(get_or_insert_send(max_send_data, Some(self.path_id)))
             .ok_or(ClosedStream { _private: () })?;
+
+        stream.path_id.is_none().then(|| {
+            stream.path_id = Some(self.path_id);
+        });
 
         if matches!(stream.state, SendState::ResetSent) {
             // Redundant reset call
@@ -349,8 +377,12 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data, self.path_id))
+            .map(get_or_insert_send(max_send_data, Some(self.path_id)))
             .ok_or(ClosedStream { _private: () })?;
+
+        stream.path_id.is_none().then(|| {
+            stream.path_id = Some(self.path_id);
+        });
 
         stream.priority = priority;
         Ok(())

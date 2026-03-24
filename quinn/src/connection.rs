@@ -349,10 +349,7 @@ impl Connection {
     /// [`SendStream`]: crate::SendStream
     /// [`RecvStream`]: crate::RecvStream
     pub fn accept_bi(&self) -> AcceptBi<'_> {
-        AcceptBi {
-            conn: &self.0,
-            notify: self.0.shared.stream_incoming[Dir::Bi as usize].notified(),
-        }
+        AcceptBi::new(&self.0, PathId::INITIAL)
     }
 
     /// Receive an application datagram
@@ -925,7 +922,7 @@ impl Future for OpenUni<'_> {
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Uni))?;
-        Poll::Ready(Ok(SendStream::new(conn, id, Some(*this.path_id), is_0rtt)))
+        Poll::Ready(Ok(SendStream::new(conn, id, *this.path_id, is_0rtt)))
     }
 }
 
@@ -956,7 +953,7 @@ impl Future for OpenBi<'_> {
         let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Bi))?;
 
         Poll::Ready(Ok((
-            SendStream::new(conn.clone(), id, Some(*this.path_id), is_0rtt),
+            SendStream::new(conn.clone(), id, *this.path_id, is_0rtt),
             RecvStream::new(conn, id, is_0rtt),
         )))
     }
@@ -1002,8 +999,7 @@ impl Future for AcceptUni<'_> {
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let (conn, id, _path_id, is_0rtt) =
-            ready!(poll_accept(ctx, this.conn, this.notify, Dir::Uni))?;
+        let (conn, id, is_0rtt) = ready!(poll_accept(ctx, this.conn, this.notify, Dir::Uni, None))?;
         Poll::Ready(Ok(RecvStream::new(conn, id, is_0rtt)))
     }
 }
@@ -1012,8 +1008,19 @@ pin_project! {
     /// Future produced by [`Connection::accept_bi`]
     pub struct AcceptBi<'a> {
         conn: &'a ConnectionRef,
+        path_id: PathId,
         #[pin]
         notify: Notified<'a>,
+    }
+}
+
+impl<'a> AcceptBi<'a> {
+    pub(super) fn new(conn: &'a ConnectionRef, path_id: PathId) -> Self {
+        Self {
+            conn,
+            path_id,
+            notify: conn.shared.stream_incoming[Dir::Bi as usize].notified(),
+        }
     }
 }
 
@@ -1022,8 +1029,14 @@ impl Future for AcceptBi<'_> {
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let (conn, id, path_id, is_0rtt) =
-            ready!(poll_accept(ctx, this.conn, this.notify, Dir::Bi))?;
+        let path_id = *this.path_id;
+        let (conn, id, is_0rtt) = ready!(poll_accept(
+            ctx,
+            this.conn,
+            this.notify,
+            Dir::Bi,
+            Some(path_id)
+        ))?;
         Poll::Ready(Ok((
             SendStream::new(conn.clone(), id, path_id, is_0rtt),
             RecvStream::new(conn, id, is_0rtt),
@@ -1036,15 +1049,16 @@ fn poll_accept<'a>(
     conn: &'a ConnectionRef,
     mut notify: Pin<&mut Notified<'a>>,
     dir: Dir,
-) -> Poll<Result<(ConnectionRef, StreamId, Option<PathId>, bool), ConnectionError>> {
+    path_id: Option<PathId>,
+) -> Poll<Result<(ConnectionRef, StreamId, bool), ConnectionError>> {
     let mut state = conn.state.lock("poll_accept");
     // Check for incoming streams before checking `state.error` so that already-received streams,
     // which are necessarily finite, can be drained from a closed connection.
-    if let Some((id, path_id)) = state.inner.streams().accept(dir) {
+    if let Some(id) = state.inner.streams().accept(dir, path_id) {
         let is_0rtt = state.inner.is_handshaking();
         state.wake(); // To send additional stream ID credit
         drop(state); // Release the lock so clone can take it
-        return Poll::Ready(Ok((conn.clone(), id, path_id, is_0rtt)));
+        return Poll::Ready(Ok((conn.clone(), id, is_0rtt)));
     } else if let Some(ref e) = state.error {
         return Poll::Ready(Err(e.clone()));
     }
@@ -1409,6 +1423,7 @@ pub(crate) struct ConnectionInner {
     pub(crate) shared: Shared,
 }
 
+// TODO(@bastienvty): how to handle per-path events and notifications? For now we just notify on the connection, but that may cause some spurious wakeups for applications using multiple paths. We could add per-path notifiers if needed, but that adds some complexity to the API and implementation.
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
     /// Notified when new streams may be locally initiated due to an increase in stream ID flow

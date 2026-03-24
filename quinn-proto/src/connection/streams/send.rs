@@ -5,7 +5,7 @@ use crate::{PathId, VarInt, connection::send_buffer::SendBuffer, frame};
 
 #[derive(Debug)]
 pub(super) struct Send {
-    pub(super) path_id: PathId,
+    pub(super) path_id: Option<PathId>,
     pub(super) max_data: u64,
     pub(super) state: SendState,
     pub(super) pending: SendBuffer,
@@ -19,7 +19,7 @@ pub(super) struct Send {
 }
 
 impl Send {
-    pub(super) fn new(max_data: VarInt, path_id: PathId) -> Box<Self> {
+    pub(super) fn new(max_data: VarInt, path_id: Option<PathId>) -> Box<Self> {
         Box::new(Self {
             path_id,
             max_data: max_data.into(),

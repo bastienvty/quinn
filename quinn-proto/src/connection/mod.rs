@@ -553,11 +553,6 @@ impl Connection {
         }
     }
 
-    /// Get a [`PathId`] on which a stream is currently pinned, if any.
-    pub fn send_stream_path(&mut self, id: StreamId) -> Option<PathId> {
-        self.streams.send_path(id)
-    }
-
     /// Returns packets to transmit
     ///
     /// Connections should be polled for transmit after:
@@ -3428,11 +3423,7 @@ impl Connection {
                     };
                     if self
                         .streams
-                        .received(
-                            frame,
-                            payload_len,
-                            self.multipath_enabled().then_some(path_id),
-                        )?
+                        .received(frame, payload_len, path_id, self.multipath_enabled())?
                         .should_transmit()
                     {
                         self.spaces[Epoch::Data].pending.max_data = true;
@@ -3522,11 +3513,8 @@ impl Connection {
                     self.streams.received_max_data(bytes);
                 }
                 Frame::MaxStreamData(frame::MaxStreamData { id, offset }) => {
-                    self.streams.received_max_stream_data(
-                        id,
-                        offset,
-                        self.multipath_enabled().then_some(path_id),
-                    )?;
+                    self.streams
+                        .received_max_stream_data(id, offset, self.multipath_enabled())?;
                 }
                 Frame::MaxStreams(frame::MaxStreams { dir, count }) => {
                     self.streams.received_max_streams(dir, count)?;
@@ -3534,7 +3522,7 @@ impl Connection {
                 Frame::ResetStream(frame) => {
                     if self
                         .streams
-                        .received_reset(frame, self.multipath_enabled().then_some(path_id))?
+                        .received_reset(frame, self.multipath_enabled())?
                         .should_transmit()
                     {
                         self.spaces[Epoch::Data].pending.max_data = true;
@@ -3579,11 +3567,8 @@ impl Connection {
                             "STOP_SENDING on unopened stream",
                         ));
                     }
-                    self.streams.received_stop_sending(
-                        id,
-                        error_code,
-                        self.multipath_enabled().then_some(path_id),
-                    );
+                    self.streams
+                        .received_stop_sending(id, error_code, self.multipath_enabled());
                 }
                 Frame::RetireConnectionId(ret_cid) => {
                     let path_id = ret_cid.path_id.unwrap_or_default();
@@ -4847,14 +4832,6 @@ impl Connection {
         if let Some(path) = self.paths.get_mut(path_id) {
             path.pns_mut(self.highest_epoch).immediate_ack_pending = true;
         }
-    }
-
-    pub(crate) fn has_pending_control_frames(&self, epoch: Epoch) -> bool {
-        !self.spaces[epoch].pending.is_empty(&self.streams)
-            || self
-                .paths
-                .values()
-                .any(|p| p.pns(epoch).pending_acks.can_send())
     }
 
     /// Decodes a packet, returning its decrypted payload, so it can be inspected in tests

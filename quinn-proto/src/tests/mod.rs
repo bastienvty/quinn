@@ -47,6 +47,8 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 // #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 // wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
+const PATH_ID: PathId = PathId::INITIAL;
+
 #[test]
 fn version_negotiate_server() {
     let _guard = subscribe();
@@ -351,7 +353,7 @@ fn finish_stream_simple() {
     );
     // Receive-only streams do not get `StreamFinished` events
     assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
 
     let mut recv = pair.server_recv(server_ch, s);
@@ -385,7 +387,7 @@ fn reset_stream() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(chunks.next(usize::MAX), Err(ReadError::Reset(ERROR)));
@@ -413,7 +415,7 @@ fn stop_stream() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
 
     assert_matches!(
         pair.client_send(client_ch, s).write(b"foo"),
@@ -609,7 +611,7 @@ fn zero_rtt_happypath() {
     let _ = chunks.finalize();
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -690,7 +692,7 @@ fn zero_rtt_rejection() {
     let _ = chunks.finalize();
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -786,7 +788,7 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     let _ = chunks.finalize();
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         EXPECTED_DROPPED
@@ -944,7 +946,7 @@ fn stream_id_limit() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -979,7 +981,7 @@ fn stream_id_limit() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
 
     let mut recv = pair.server_recv(server_ch, s);
@@ -1010,7 +1012,7 @@ fn key_update_simple() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(PATH_ID)), Some(stream) if stream == s);
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -1039,14 +1041,14 @@ fn key_update_simple() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -1086,7 +1088,7 @@ fn key_update_reordered() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -1095,7 +1097,7 @@ fn key_update_reordered() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(PATH_ID)), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(true).unwrap();
@@ -1107,14 +1109,14 @@ fn key_update_reordered() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -1342,7 +1344,7 @@ fn migration() {
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .remote_address(PathId::INITIAL)
+            .remote_address(PATH_ID)
             .unwrap(),
         pair.client.addr
     );
@@ -1505,7 +1507,7 @@ fn stop_opens_bidi() {
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
     assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(PATH_ID)), Some(stream) if stream == s);
     assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 1);
 
     let mut recv = pair.server_recv(server_ch, s);
@@ -1541,14 +1543,20 @@ fn implicit_open() {
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
     assert_eq!(
-        pair.server_streams(server_ch).accept(Dir::Uni),
-        Some((s1, PathId::INITIAL))
+        pair.server_streams(server_ch)
+            .accept(Dir::Uni, Some(PATH_ID)),
+        Some(s1)
     );
     assert_eq!(
-        pair.server_streams(server_ch).accept(Dir::Uni),
-        Some((s2, PathId::INITIAL))
+        pair.server_streams(server_ch)
+            .accept(Dir::Uni, Some(PATH_ID)),
+        Some(s2)
     );
-    assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), None);
+    assert_eq!(
+        pair.server_streams(server_ch)
+            .accept(Dir::Uni, Some(PATH_ID)),
+        None
+    );
 }
 
 #[test]
@@ -1658,7 +1666,7 @@ fn cid_rotation() {
         let _bound = (left_bound, right_bound);
         assert_matches!(
             pair.server_conn_mut(server_ch)
-                .active_local_cid_seq(PathId::INITIAL),
+                .active_local_cid_seq(PATH_ID),
             _bound
         );
         round += 1;
@@ -1676,14 +1684,13 @@ fn cid_retirement() {
 
     // Server retires current active remote CIDs
     pair.server_conn_mut(server_ch)
-        .rotate_local_cid(PathId::INITIAL, 1, Instant::now());
+        .rotate_local_cid(PATH_ID, 1, Instant::now());
     pair.drive();
     // Any unexpected behavior may trigger TransportError::CONNECTION_ID_LIMIT_ERROR
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(server_ch).is_closed());
     assert_matches!(
-        pair.client_conn_mut(client_ch)
-            .active_rem_cid_seq(PathId::INITIAL),
+        pair.client_conn_mut(client_ch).active_rem_cid_seq(PATH_ID),
         1
     );
 
@@ -1695,18 +1702,14 @@ fn cid_retirement() {
     let next_retire_prior_to = active_cid_num + 1;
     pair.client_conn_mut(client_ch).ping();
     // Server retires all valid remote CIDs
-    pair.server_conn_mut(server_ch).rotate_local_cid(
-        PathId::INITIAL,
-        next_retire_prior_to,
-        Instant::now(),
-    );
+    pair.server_conn_mut(server_ch)
+        .rotate_local_cid(PATH_ID, next_retire_prior_to, Instant::now());
     pair.drive();
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(server_ch).is_closed());
 
     assert_eq!(
-        pair.client_conn_mut(client_ch)
-            .active_rem_cid_seq(PathId::INITIAL),
+        pair.client_conn_mut(client_ch).active_rem_cid_seq(PATH_ID),
         next_retire_prior_to,
     );
 }
@@ -1754,7 +1757,7 @@ fn finish_stream_flow_control_reordered() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -1791,7 +1794,7 @@ fn handshake_1rtt_handling() {
 
     assert!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets
             != 0
@@ -1838,7 +1841,7 @@ fn stop_during_finish() {
     pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
 
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
     info!("stopping and finishing stream");
     const ERROR: VarInt = VarInt(42);
     pair.server_recv(server_ch, s).stop(ERROR).unwrap();
@@ -2116,7 +2119,7 @@ fn finish_acked() {
     );
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
 
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -2183,7 +2186,7 @@ fn finish_retransmit() {
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
 
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some((stream, path)) if stream == s && path == PathId::INITIAL);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -2220,8 +2223,9 @@ fn repeated_request_response() {
         pair.drive();
 
         assert_eq!(
-            pair.server_streams(server_ch).accept(Dir::Bi),
-            Some((s, PathId::INITIAL))
+            pair.server_streams(server_ch)
+                .accept(Dir::Bi, Some(PATH_ID)),
+            Some(s)
         );
         let mut recv = pair.server_recv(server_ch, s);
         let mut chunks = recv.read(false).unwrap();
@@ -2397,14 +2401,8 @@ fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
 
-    let client_stats = pair
-        .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
-    let server_stats = pair
-        .server_conn_mut(server_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+    let client_stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
+    let server_stats = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
 
     // Sanity check (all MTU probes should have been lost)
     assert_eq!(client_stats.sent_plpmtud_probes, 9);
@@ -2477,7 +2475,7 @@ fn migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size() {
     // Sanity check: the server saw that the client address was updated
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .remote_address(PathId::INITIAL)
+            .remote_address(PATH_ID)
             .unwrap(),
         pair.client.addr
     );
@@ -2515,12 +2513,12 @@ fn connect_runs_mtud_again_after_600_seconds() {
 
     // Sanity check: the mtu has been discovered
     let client_conn = pair.client_conn_mut(client_ch);
-    let client_stats = client_conn.path_stats(PathId::INITIAL).unwrap();
+    let client_stats = client_conn.path_stats(PATH_ID).unwrap();
     assert_eq!(client_conn.path_mtu(), 1389);
     assert_eq!(client_stats.sent_plpmtud_probes, 5);
     assert_eq!(client_stats.lost_plpmtud_probes, 3);
     let server_conn = pair.server_conn_mut(server_ch);
-    let server_stats = server_conn.path_stats(PathId::INITIAL).unwrap();
+    let server_stats = server_conn.path_stats(PATH_ID).unwrap();
     assert_eq!(server_conn.path_mtu(), 1389);
     assert_eq!(server_stats.sent_plpmtud_probes, 5);
     assert_eq!(server_stats.lost_plpmtud_probes, 3);
@@ -2574,10 +2572,7 @@ fn blackhole_after_mtu_change_repairs_itself() {
     assert_eq!(buf.len(), 1300);
 
     // Sanity checks (black hole detected after 3 lost packets)
-    let client_stats = pair
-        .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+    let client_stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert!(client_stats.lost_packets >= 3);
     assert!(client_stats.congestion_events >= 3);
     assert_eq!(client_stats.black_holes_detected, 1);
@@ -2590,10 +2585,7 @@ fn mtud_probes_include_immediate_ack() {
     let (client_ch, _) = pair.connect();
     pair.drive();
 
-    let path_stats = pair
-        .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+    let path_stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(path_stats.sent_plpmtud_probes, 4);
 
     let stats = pair.client_conn_mut(client_ch).stats();
@@ -2725,8 +2717,7 @@ fn immediate_ack_triggers_ack() {
 
     let acks_after_connect = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
 
-    pair.client_conn_mut(client_ch)
-        .immediate_ack(PathId::INITIAL);
+    pair.client_conn_mut(client_ch).immediate_ack(PATH_ID);
     pair.drive_client(); // Send immediate ack
     pair.drive_server(); // Process immediate ack
     pair.drive_client(); // Give the client a chance to process the ack
@@ -2802,10 +2793,7 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     pair.drive();
 
     let stats_after_connect = pair.client_conn_mut(client_ch).stats();
-    let path_stats_after_connect = pair
-        .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+    let path_stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     let start = pair.time;
 
@@ -2822,10 +2810,7 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     assert_eq!(pair.time, start);
 
     let stats_after_ping = pair.client_conn_mut(client_ch).stats();
-    let path_stats_after_ping = pair
-        .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+    let path_stats_after_ping = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_ping.frame_tx.ping - stats_after_connect.frame_tx.ping,
         1

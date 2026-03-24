@@ -115,7 +115,15 @@ impl<'a> Transmitter<'a> {
             return Some(priority_path);
         }
 
-        let control_frames = self.conn.has_pending_control_frames(Epoch::Data);
+        let control_frames = !self.conn.spaces[Epoch::Data]
+            .pending
+            .is_empty(&self.conn.streams)
+            || self
+                .conn
+                .paths
+                .values()
+                .any(|p| p.pns(Epoch::Data).pending_acks.can_send());
+
         // If no packet scheduler is configured, it was not set correctly,
         // fall back to using the initial path
         let scheduler = self.conn.packet_scheduler.as_mut()?;
