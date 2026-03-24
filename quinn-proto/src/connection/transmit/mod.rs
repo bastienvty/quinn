@@ -147,7 +147,7 @@ impl<'a> Transmitter<'a> {
                 let in_flight = path.in_flight.bytes;
                 let mtu = path.current_mtu() as u64;
                 let is_ready = !path.congested && cwnd > in_flight + path.current_mtu() as u64;
-                let data = (self.conn.streams.pending_bytes() // TODO(@bastienvty): per-path stream data
+                let data = (self.conn.streams.pending_data(path_id)
                     + self.conn.datagrams.pending_data(path_id)) as u64;
 
                 if !control_frames && data == 0 {

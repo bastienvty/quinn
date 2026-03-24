@@ -972,7 +972,9 @@ fn key_update() {
     while pair.server_conn_mut(server_ch).poll().is_some() {}
 
     const MSG3: &[u8] = b"hello3";
-    pair.client_send(client_ch, s).write(MSG3).unwrap();
+    pair.client_send_on_path(client_ch, s, add_path)
+        .write(MSG3)
+        .unwrap();
     pair.drive();
 
     assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
@@ -1038,7 +1040,7 @@ fn zero_rtt() {
     // Open an additional path
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
-    let _ = pair
+    let path_one = pair
         .client_conn_mut(client_ch)
         .open_path(client_addr, server_addr, Instant::now())
         .unwrap();
@@ -1057,14 +1059,16 @@ fn zero_rtt() {
     // Send data on the remaining path to confirm it works
     let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
     const MSG1: &[u8] = b"before 0rtt";
-    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.client_send_on_path(client_ch, s, path_one)
+        .write(MSG1)
+        .unwrap();
     pair.drive();
 
     assert_matches!(
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(PathId::INITIAL)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(path_one)), Some(stream) if stream == s);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(
@@ -1223,4 +1227,152 @@ fn datagram_send_on_path() {
             .send_on_path(PathId(0xFF), b"nope".as_ref().into(), false),
         Err(SendDatagramError::UnsupportedByPath)
     );
+}
+
+// Verify that when a higher-indexed bi-directional stream's data arrives first on a path,
+// the lower-indexed stream(s) are held in `pending_streams` and only attributed to the
+// path once their own data arrives on that path.
+#[test]
+fn implicit_open_bi() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    let path_one = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let s1 = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
+    let s2 = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
+    assert!(
+        s1.index() < s2.index(),
+        "s1 must have the lower stream index"
+    );
+
+    const MSG_S2: &[u8] = b"s2 data";
+    pair.client_send_on_path(client_ch, s2, path_one)
+        .write(MSG_S2)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+
+    assert_matches!(
+        pair.server_streams(server_ch).accept(Dir::Bi, Some(path_one)),
+        Some(stream) if stream == s2
+    );
+    assert_matches!(
+        pair.server_streams(server_ch)
+            .accept(Dir::Bi, Some(path_one)),
+        None,
+        "s1 should not yet be attributable to path_one"
+    );
+
+    const MSG_S1: &[u8] = b"s1 data";
+    pair.client_send_on_path(client_ch, s1, path_one)
+        .write(MSG_S1)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+
+    assert_matches!(
+        pair.server_streams(server_ch).accept(Dir::Bi, Some(path_one)),
+        Some(stream) if stream == s1
+    );
+    assert_matches!(
+        pair.server_streams(server_ch)
+            .accept(Dir::Bi, Some(path_one)),
+        None
+    );
+
+    let mut recv = pair.server_recv(server_ch, s2);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG_S2);
+    let _ = chunks.finalize();
+
+    let mut recv = pair.server_recv(server_ch, s1);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG_S1);
+    let _ = chunks.finalize();
+}
+
+#[test]
+fn implicit_open_uni() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    let path_one = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let s1 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert!(
+        s1.index() < s2.index(),
+        "s1 must have the lower stream index"
+    );
+
+    const MSG_S2: &[u8] = b"s2 data";
+    pair.client_send_on_path(client_ch, s2, path_one)
+        .write(MSG_S2)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
+    );
+
+    // Lowered-numbered uni stream are opened implicitly
+    assert_matches!(
+        pair.server_streams(server_ch).accept(Dir::Uni, None),
+        Some(stream) if stream == s1
+    );
+    assert_matches!(
+        pair.server_streams(server_ch).accept(Dir::Uni, None),
+        Some(stream) if stream == s2
+    );
+
+    const MSG_S1: &[u8] = b"s1 data";
+    pair.client_send_on_path(client_ch, s1, path_one)
+        .write(MSG_S1)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Readable { id: stream })) if stream == s1
+    );
+
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, None), None);
+
+    let mut recv = pair.server_recv(server_ch, s2);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG_S2);
+    let _ = chunks.finalize();
+
+    let mut recv = pair.server_recv(server_ch, s1);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG_S1);
+    let _ = chunks.finalize();
 }

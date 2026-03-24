@@ -418,8 +418,21 @@ impl StreamsState {
             .is_some_and(|s| s.can_send_flow_control())
     }
 
-    pub(crate) fn pending_bytes(&self) -> usize {
-        self.queued_streams_stats().1
+    pub(crate) fn pending_data(&self, path_id: PathId) -> usize {
+        self.pending
+            .get(path_id)
+            .map(|q| {
+                q.iter()
+                    .filter_map(|stream| {
+                        self.send
+                            .get(&stream.id)
+                            .and_then(|s| s.as_ref())
+                            .filter(|s| !s.is_reset())
+                            .map(|s| s.pending.len())
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
     }
 
     #[allow(unused)] // TODO(@bastienvty): use when pinning
