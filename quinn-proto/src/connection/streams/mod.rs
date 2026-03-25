@@ -250,8 +250,6 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
 
-        stream.allowed_paths.extend(self.paths);
-
         if limit == 0 {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
@@ -311,8 +309,6 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(FinishError::ClosedStream)?;
 
-        stream.allowed_paths.extend(self.paths);
-
         let was_pending = stream.is_pending();
         stream.finish()?;
         if !was_pending {
@@ -347,8 +343,6 @@ impl<'a> SendStream<'a> {
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
-
-        stream.allowed_paths.extend(self.paths);
 
         if matches!(stream.state, SendState::ResetSent) {
             // Redundant reset call
@@ -395,6 +389,25 @@ impl<'a> SendStream<'a> {
             .ok_or(ClosedStream { _private: () })?;
 
         Ok(stream.as_ref().map(|s| s.priority).unwrap_or_default())
+    }
+
+    /// Apply the stream's allowed-path set to the underlying send state
+    ///
+    /// Replaces the stream's `allowed_paths` with `self.paths`. An empty set means all paths are
+    /// permitted, a non-empty set restricts transmission to only those paths.
+    ///
+    /// Returns `Err` if the stream has already been closed.
+    pub fn update_paths(&mut self) -> Result<(), ClosedStream> {
+        let max_send_data = self.state.max_send_data(self.id);
+        let stream = self
+            .state
+            .send
+            .get_mut(&self.id)
+            .map(get_or_insert_send(max_send_data))
+            .ok_or(ClosedStream { _private: () })?;
+
+        stream.allowed_paths.clone_from(self.paths);
+        Ok(())
     }
 }
 

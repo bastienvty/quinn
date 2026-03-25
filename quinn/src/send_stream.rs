@@ -295,6 +295,24 @@ impl SendStream {
     ) -> Poll<Result<usize, WriteError>> {
         pin!(self.get_mut().write(buf)).as_mut().poll(cx)
     }
+
+    /// Pin this stream to a specific set of network paths
+    ///
+    /// Restricts transmission of this stream's data to the given [`PathId`]s. Future writes will
+    /// only be sent over these paths. Passing an empty slice removes all path restrictions,
+    /// allowing data to be sent over any available path (the default behavior).
+    ///
+    /// This replaces the stream's current path set entirely. To add paths incrementally, call
+    /// this method with the full desired set each time.
+    ///
+    /// Returns `Err` if the stream has already been closed.
+    pub fn set_paths(&mut self, paths: &[PathId]) -> Result<(), ClosedStream> {
+        let mut conn = self.conn.state.lock("SendStream::set_paths");
+        self.paths = paths.iter().copied().collect();
+        conn.inner
+            .send_stream(self.stream, &self.paths)
+            .update_paths()
+    }
 }
 
 /// Check if a send stream is stopped.

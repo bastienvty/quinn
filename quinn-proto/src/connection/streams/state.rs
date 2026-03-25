@@ -560,7 +560,6 @@ impl StreamsState {
             let id = stream.id;
 
             let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                // Empty allowed_paths means "all paths allowed"
                 Some(s) if s.allowed_paths.is_empty() || s.allowed_paths.contains(&path_id) => s,
                 // Stream was reset with pending data and the reset was acknowledged or the stream was removed from a path by the application
                 _ => continue,

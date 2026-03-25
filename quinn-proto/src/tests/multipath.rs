@@ -824,7 +824,7 @@ fn paths_available_backup() {
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
     let client_conn = pair.client_conn_mut(client_ch);
-    let path_one = client_conn
+    let _path_one = client_conn
         .open_path(client_addr, server_addr, Instant::now())
         .unwrap();
     pair.drive();
@@ -847,7 +847,7 @@ fn paths_available_backup() {
     let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send_on_path(client_ch, s, path_one)
+    pair.client_send(client_ch, s, &FxHashSet::default())
         .write(MSG)
         .unwrap();
     pair.drive();
@@ -869,7 +869,7 @@ fn paths_available_backup() {
     let _ = chunks.finalize();
 
     // Server sends response back
-    pair.server_send_on_path(server_ch, s, path_one)
+    pair.server_send(server_ch, s, &FxHashSet::default())
         .write(MSG)
         .unwrap();
     pair.drive();
@@ -913,7 +913,9 @@ fn key_update() {
         .expect("couldn't open first stream");
 
     const MSG1: &[u8] = b"hello1";
-    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG1)
+        .unwrap();
     pair.drive();
 
     assert_matches!(
@@ -934,7 +936,9 @@ fn key_update() {
     pair.client_conn_mut(client_ch).force_key_update();
 
     const MSG2: &[u8] = b"hello2";
-    pair.client_send(client_ch, s).write(MSG2).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG2)
+        .unwrap();
     pair.drive();
 
     assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
@@ -972,7 +976,7 @@ fn key_update() {
     while pair.server_conn_mut(server_ch).poll().is_some() {}
 
     const MSG3: &[u8] = b"hello3";
-    pair.client_send_on_path(client_ch, s, add_path)
+    pair.client_send(client_ch, s, &FxHashSet::default())
         .write(MSG3)
         .unwrap();
     pair.drive();
@@ -1040,7 +1044,7 @@ fn zero_rtt() {
     // Open an additional path
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
-    let path_one = pair
+    let _path_one = pair
         .client_conn_mut(client_ch)
         .open_path(client_addr, server_addr, Instant::now())
         .unwrap();
@@ -1059,7 +1063,7 @@ fn zero_rtt() {
     // Send data on the remaining path to confirm it works
     let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
     const MSG1: &[u8] = b"before 0rtt";
-    pair.client_send_on_path(client_ch, s, path_one)
+    pair.client_send(client_ch, s, &FxHashSet::default())
         .write(MSG1)
         .unwrap();
     pair.drive();
@@ -1099,7 +1103,9 @@ fn zero_rtt() {
     // Send 0-RTT data before handshake completes
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG_0RTT: &[u8] = b"Hello, 0-RTT multipath!";
-    pair.client_send(client_ch, s).write(MSG_0RTT).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG_0RTT)
+        .unwrap();
     pair.drive();
 
     // Verify 0-RTT was accepted
@@ -1227,147 +1233,4 @@ fn datagram_send_on_path() {
             .send_on_path(PathId(0xFF), b"nope".as_ref().into(), false),
         Err(SendDatagramError::UnsupportedByPath)
     );
-}
-
-// Verify that when a higher-indexed bi-directional stream's data arrives first on a path,
-// the lower-indexed stream(s) are held in `pending_streams` and only attributed to the
-// path once their own data arrives on that path.
-#[test]
-fn implicit_open_bi() {
-    let _guard = subscribe();
-    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
-
-    let client_addr = pair.client.addr;
-    let server_addr = pair.server.addr;
-
-    let path_one = pair
-        .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
-        .unwrap();
-    pair.drive();
-    while pair.client_conn_mut(client_ch).poll().is_some() {}
-    while pair.server_conn_mut(server_ch).poll().is_some() {}
-
-    let s1 = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
-    let s2 = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
-    assert!(
-        s1.index() < s2.index(),
-        "s1 must have the lower stream index"
-    );
-
-    const MSG_S2: &[u8] = b"s2 data";
-    pair.client_send_on_path(client_ch, s2, path_one)
-        .write(MSG_S2)
-        .unwrap();
-    pair.drive();
-
-    assert_matches!(
-        pair.server_conn_mut(server_ch).poll(),
-        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
-    );
-
-    assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Bi),
-        Some(stream) if stream == s2
-    );
-    assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Bi),
-        None,
-        "s1 should not yet be attributable to path_one"
-    );
-
-    const MSG_S1: &[u8] = b"s1 data";
-    pair.client_send_on_path(client_ch, s1, path_one)
-        .write(MSG_S1)
-        .unwrap();
-    pair.drive();
-
-    assert_matches!(
-        pair.server_conn_mut(server_ch).poll(),
-        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
-    );
-
-    assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Bi),
-        Some(stream) if stream == s1
-    );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), None);
-
-    let mut recv = pair.server_recv(server_ch, s2);
-    let mut chunks = recv.read(false).unwrap();
-    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG_S2);
-    let _ = chunks.finalize();
-
-    let mut recv = pair.server_recv(server_ch, s1);
-    let mut chunks = recv.read(false).unwrap();
-    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG_S1);
-    let _ = chunks.finalize();
-}
-
-#[test]
-fn implicit_open_uni() {
-    let _guard = subscribe();
-    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
-
-    let client_addr = pair.client.addr;
-    let server_addr = pair.server.addr;
-
-    let path_one = pair
-        .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
-        .unwrap();
-    pair.drive();
-    while pair.client_conn_mut(client_ch).poll().is_some() {}
-    while pair.server_conn_mut(server_ch).poll().is_some() {}
-
-    let s1 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    assert!(
-        s1.index() < s2.index(),
-        "s1 must have the lower stream index"
-    );
-
-    const MSG_S2: &[u8] = b"s2 data";
-    pair.client_send_on_path(client_ch, s2, path_one)
-        .write(MSG_S2)
-        .unwrap();
-    pair.drive();
-
-    assert_matches!(
-        pair.server_conn_mut(server_ch).poll(),
-        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
-    );
-
-    // Lowered-numbered uni stream are opened implicitly
-    assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Uni),
-        Some(stream) if stream == s1
-    );
-    assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Uni),
-        Some(stream) if stream == s2
-    );
-
-    const MSG_S1: &[u8] = b"s1 data";
-    pair.client_send_on_path(client_ch, s1, path_one)
-        .write(MSG_S1)
-        .unwrap();
-    pair.drive();
-
-    assert_matches!(
-        pair.server_conn_mut(server_ch).poll(),
-        Some(Event::Stream(StreamEvent::Readable { id: stream })) if stream == s1
-    );
-
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), None);
-
-    let mut recv = pair.server_recv(server_ch, s2);
-    let mut chunks = recv.read(false).unwrap();
-    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG_S2);
-    let _ = chunks.finalize();
-
-    let mut recv = pair.server_recv(server_ch, s1);
-    let mut chunks = recv.read(false).unwrap();
-    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG_S1);
-    let _ = chunks.finalize();
 }

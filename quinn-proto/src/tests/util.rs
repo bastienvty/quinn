@@ -44,8 +44,6 @@ pub(super) struct Pair {
     /// Number of spin bit flips
     pub(super) spins: u64,
     last_spin: bool,
-    /// Scratch buffer for single-path send helpers to avoid allocating a new HashSet per call
-    paths_scratch: FxHashSet<PathId>,
 }
 
 impl Pair {
@@ -89,7 +87,6 @@ impl Pair {
             spins: 0,
             last_spin: false,
             congestion_experienced: false,
-            paths_scratch: FxHashSet::default(),
         }
     }
 
@@ -273,26 +270,13 @@ impl Pair {
         self.client_conn_mut(ch).streams()
     }
 
-    pub(super) fn client_send(&mut self, ch: ConnectionHandle, s: StreamId) -> SendStream<'_> {
-        lazy_static! {
-            static ref EMPTY_PATHS: FxHashSet<PathId> = FxHashSet::default();
-        }
-        self.client_conn_mut(ch).send_stream(s, &EMPTY_PATHS)
-    }
-
-    pub(super) fn client_send_on_path<'a>(
+    pub(super) fn client_send<'a>(
         &'a mut self,
         ch: ConnectionHandle,
         s: StreamId,
-        path: PathId,
+        paths: &'a FxHashSet<PathId>,
     ) -> SendStream<'a> {
-        self.paths_scratch.clear();
-        self.paths_scratch.insert(path);
-        self.client
-            .connections
-            .get_mut(&ch)
-            .unwrap()
-            .send_stream(s, &self.paths_scratch)
+        self.client_conn_mut(ch).send_stream(s, paths)
     }
 
     pub(super) fn client_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {
@@ -311,26 +295,13 @@ impl Pair {
         self.server_conn_mut(ch).streams()
     }
 
-    pub(super) fn server_send(&mut self, ch: ConnectionHandle, s: StreamId) -> SendStream<'_> {
-        lazy_static! {
-            static ref EMPTY_PATHS: FxHashSet<PathId> = FxHashSet::default();
-        }
-        self.server_conn_mut(ch).send_stream(s, &EMPTY_PATHS)
-    }
-
-    pub(super) fn server_send_on_path<'a>(
+    pub(super) fn server_send<'a>(
         &'a mut self,
         ch: ConnectionHandle,
         s: StreamId,
-        path: PathId,
+        paths: &'a FxHashSet<PathId>,
     ) -> SendStream<'a> {
-        self.paths_scratch.clear();
-        self.paths_scratch.insert(path);
-        self.server
-            .connections
-            .get_mut(&ch)
-            .unwrap()
-            .send_stream(s, &self.paths_scratch)
+        self.server_conn_mut(ch).send_stream(s, paths)
     }
 
     pub(super) fn server_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {
