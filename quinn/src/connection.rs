@@ -313,7 +313,10 @@ impl Connection {
     /// consequence, the peer won't be notified that a stream has been opened until the stream is
     /// actually used.
     pub fn open_uni(&self) -> OpenUni<'_> {
-        OpenUni::new(&self.0, PathId::INITIAL)
+        OpenUni {
+            conn: &self.0,
+            notify: self.0.shared.stream_budget_available[Dir::Uni as usize].notified(),
+        }
     }
 
     /// Initiate a new outgoing bidirectional stream.
@@ -327,7 +330,10 @@ impl Connection {
     /// [`SendStream`]: crate::SendStream
     /// [`RecvStream`]: crate::RecvStream
     pub fn open_bi(&self) -> OpenBi<'_> {
-        OpenBi::new(&self.0, PathId::INITIAL)
+        OpenBi {
+            conn: &self.0,
+            notify: self.0.shared.stream_budget_available[Dir::Bi as usize].notified(),
+        }
     }
 
     /// Accept the next incoming uni-directional stream
@@ -349,7 +355,10 @@ impl Connection {
     /// [`SendStream`]: crate::SendStream
     /// [`RecvStream`]: crate::RecvStream
     pub fn accept_bi(&self) -> AcceptBi<'_> {
-        AcceptBi::new(&self.0, PathId::INITIAL)
+        AcceptBi {
+            conn: &self.0,
+            notify: self.0.shared.stream_incoming[Dir::Bi as usize].notified(),
+        }
     }
 
     /// Receive an application datagram
@@ -901,19 +910,8 @@ pin_project! {
     /// Future produced by [`Connection::open_uni`]
     pub struct OpenUni<'a> {
         conn: &'a ConnectionRef,
-        path_id: PathId,
         #[pin]
         notify: Notified<'a>,
-    }
-}
-
-impl<'a> OpenUni<'a> {
-    pub(super) fn new(conn: &'a ConnectionRef, path_id: PathId) -> Self {
-        Self {
-            conn,
-            path_id,
-            notify: conn.shared.stream_budget_available[Dir::Uni as usize].notified(),
-        }
     }
 }
 
@@ -922,7 +920,7 @@ impl Future for OpenUni<'_> {
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Uni))?;
-        Poll::Ready(Ok(SendStream::new(conn, id, *this.path_id, is_0rtt)))
+        Poll::Ready(Ok(SendStream::new(conn, id, is_0rtt)))
     }
 }
 
@@ -930,19 +928,8 @@ pin_project! {
     /// Future produced by [`Connection::open_bi`]
     pub struct OpenBi<'a> {
         conn: &'a ConnectionRef,
-        path_id: PathId,
         #[pin]
         notify: Notified<'a>,
-    }
-}
-
-impl<'a> OpenBi<'a> {
-    pub(super) fn new(conn: &'a ConnectionRef, path_id: PathId) -> Self {
-        Self {
-            conn,
-            path_id,
-            notify: conn.shared.stream_budget_available[Dir::Bi as usize].notified(),
-        }
     }
 }
 
@@ -953,7 +940,7 @@ impl Future for OpenBi<'_> {
         let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Bi))?;
 
         Poll::Ready(Ok((
-            SendStream::new(conn.clone(), id, *this.path_id, is_0rtt),
+            SendStream::new(conn.clone(), id, is_0rtt),
             RecvStream::new(conn, id, is_0rtt),
         )))
     }
@@ -999,7 +986,7 @@ impl Future for AcceptUni<'_> {
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let (conn, id, is_0rtt) = ready!(poll_accept(ctx, this.conn, this.notify, Dir::Uni, None))?;
+        let (conn, id, is_0rtt) = ready!(poll_accept(ctx, this.conn, this.notify, Dir::Uni))?;
         Poll::Ready(Ok(RecvStream::new(conn, id, is_0rtt)))
     }
 }
@@ -1008,19 +995,8 @@ pin_project! {
     /// Future produced by [`Connection::accept_bi`]
     pub struct AcceptBi<'a> {
         conn: &'a ConnectionRef,
-        path_id: PathId,
         #[pin]
         notify: Notified<'a>,
-    }
-}
-
-impl<'a> AcceptBi<'a> {
-    pub(super) fn new(conn: &'a ConnectionRef, path_id: PathId) -> Self {
-        Self {
-            conn,
-            path_id,
-            notify: conn.shared.stream_incoming[Dir::Bi as usize].notified(),
-        }
     }
 }
 
@@ -1029,16 +1005,9 @@ impl Future for AcceptBi<'_> {
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let path_id = *this.path_id;
-        let (conn, id, is_0rtt) = ready!(poll_accept(
-            ctx,
-            this.conn,
-            this.notify,
-            Dir::Bi,
-            Some(path_id)
-        ))?;
+        let (conn, id, is_0rtt) = ready!(poll_accept(ctx, this.conn, this.notify, Dir::Bi))?;
         Poll::Ready(Ok((
-            SendStream::new(conn.clone(), id, path_id, is_0rtt),
+            SendStream::new(conn.clone(), id, is_0rtt),
             RecvStream::new(conn, id, is_0rtt),
         )))
     }
@@ -1049,12 +1018,11 @@ fn poll_accept<'a>(
     conn: &'a ConnectionRef,
     mut notify: Pin<&mut Notified<'a>>,
     dir: Dir,
-    path_id: Option<PathId>,
 ) -> Poll<Result<(ConnectionRef, StreamId, bool), ConnectionError>> {
     let mut state = conn.state.lock("poll_accept");
     // Check for incoming streams before checking `state.error` so that already-received streams,
     // which are necessarily finite, can be drained from a closed connection.
-    if let Some(id) = state.inner.streams().accept(dir, path_id) {
+    if let Some(id) = state.inner.streams().accept(dir) {
         let is_0rtt = state.inner.is_handshaking();
         state.wake(); // To send additional stream ID credit
         drop(state); // Release the lock so clone can take it

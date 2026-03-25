@@ -4,11 +4,12 @@ use std::{
 };
 
 use bytes::Bytes;
+use rustc_hash::FxHashSet;
 use thiserror::Error;
 use tracing::trace;
 
-use super::{PathId, spaces::Retransmits};
-use crate::{Dir, StreamId, VarInt, frame};
+use super::spaces::Retransmits;
+use crate::{Dir, PathId, StreamId, VarInt, frame};
 
 mod recv;
 use recv::Recv;
@@ -61,34 +62,18 @@ impl<'a> Streams<'a> {
     ///
     /// Returns `None` if there are no new incoming streams for this connection.
     /// Has no impact on the data flow-control or stream concurrency limits.
-    pub fn accept(&mut self, dir: Dir, path_id: Option<PathId>) -> Option<StreamId> {
-        match dir {
-            Dir::Uni => self.accept_uni(),
-            Dir::Bi if path_id.is_some() => self.accept_bi(path_id.unwrap()),
-            _ => None,
-        }
-    }
-
-    fn accept_uni(&mut self) -> Option<StreamId> {
-        if self.state.next_remote[Dir::Uni as usize] == self.state.next_reported_remote_uni {
+    pub fn accept(&mut self, dir: Dir) -> Option<StreamId> {
+        if self.state.next_remote[dir as usize] == self.state.next_reported_remote[dir as usize] {
             return None;
         }
 
-        let x = self.state.next_reported_remote_uni;
-        self.state.next_reported_remote_uni = x + 1;
-
-        Some(StreamId::new(!self.state.side, Dir::Uni, x))
-    }
-
-    fn accept_bi(&mut self, path_id: PathId) -> Option<StreamId> {
-        let queue = self.state.opened_streams_bi.get_mut(&path_id)?;
-        match queue.pop_front() {
-            Some(id) => {
-                self.state.send_streams += 1;
-                Some(id)
-            }
-            None => None,
+        let x = self.state.next_reported_remote[dir as usize];
+        self.state.next_reported_remote[dir as usize] = x + 1;
+        if dir == Dir::Bi {
+            self.state.send_streams += 1;
         }
+
+        Some(StreamId::new(!self.state.side, dir, x))
     }
 
     #[cfg(fuzzing)]
@@ -208,10 +193,10 @@ impl RecvStream<'_> {
 /// Access to streams
 pub struct SendStream<'a> {
     pub(super) id: StreamId,
-    pub(super) path_id: PathId,
     pub(super) state: &'a mut StreamsState,
     pub(super) pending: &'a mut Retransmits,
     pub(super) conn_state: &'a super::State,
+    pub(super) paths: &'a FxHashSet<PathId>,
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
@@ -262,12 +247,10 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data, Some(self.path_id)))
+            .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
 
-        stream.path_id.is_none().then(|| {
-            stream.path_id = Some(self.path_id);
-        });
+        stream.allowed_paths.extend(self.paths);
 
         if limit == 0 {
             trace!(
@@ -287,10 +270,20 @@ impl<'a> SendStream<'a> {
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state
-                .pending
-                .get_mut(self.path_id)
-                .map(|p| p.push_pending(self.id, stream.priority));
+            if self.paths.is_empty() {
+                // If the list is empty, we consider that all the paths are allowed
+                self.state
+                    .pending
+                    .iter_mut()
+                    .for_each(|(_, p)| p.push_pending(self.id, stream.priority));
+            } else {
+                for path in self.paths {
+                    self.state
+                        .pending
+                        .get_mut(*path)
+                        .map(|p| p.push_pending(self.id, stream.priority));
+                }
+            }
         }
         Ok(written)
     }
@@ -315,20 +308,28 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data, Some(self.path_id)))
+            .map(get_or_insert_send(max_send_data))
             .ok_or(FinishError::ClosedStream)?;
 
-        stream.path_id.is_none().then(|| {
-            stream.path_id = Some(self.path_id);
-        });
+        stream.allowed_paths.extend(self.paths);
 
         let was_pending = stream.is_pending();
         stream.finish()?;
         if !was_pending {
-            self.state
-                .pending
-                .get_mut(self.path_id)
-                .map(|p| p.push_pending(self.id, stream.priority));
+            if self.paths.is_empty() {
+                // If the list is empty, we consider that all the paths are allowed
+                self.state
+                    .pending
+                    .iter_mut()
+                    .for_each(|(_, p)| p.push_pending(self.id, stream.priority));
+            } else {
+                for path in self.paths {
+                    self.state
+                        .pending
+                        .get_mut(*path)
+                        .map(|p| p.push_pending(self.id, stream.priority));
+                }
+            }
         }
 
         Ok(())
@@ -344,12 +345,10 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data, Some(self.path_id)))
+            .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
 
-        stream.path_id.is_none().then(|| {
-            stream.path_id = Some(self.path_id);
-        });
+        stream.allowed_paths.extend(self.paths);
 
         if matches!(stream.state, SendState::ResetSent) {
             // Redundant reset call
@@ -377,12 +376,8 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data, Some(self.path_id)))
+            .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
-
-        stream.path_id.is_none().then(|| {
-            stream.path_id = Some(self.path_id);
-        });
 
         stream.priority = priority;
         Ok(())
@@ -450,6 +445,14 @@ impl PendingStreamsQueue {
             recency: self.recency,
             id,
         });
+    }
+
+    #[allow(dead_code)]
+    fn peek(&self) -> Option<StreamId> {
+        self.next
+            .as_ref()
+            .map(|s| s.id)
+            .or_else(|| self.streams.peek().map(|s| s.id))
     }
 
     fn pop(&mut self) -> Option<PendingStream> {

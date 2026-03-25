@@ -353,7 +353,7 @@ fn finish_stream_simple() {
     );
     // Receive-only streams do not get `StreamFinished` events
     assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
 
     let mut recv = pair.server_recv(server_ch, s);
@@ -387,7 +387,7 @@ fn reset_stream() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(chunks.next(usize::MAX), Err(ReadError::Reset(ERROR)));
@@ -415,7 +415,7 @@ fn stop_stream() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
     assert_matches!(
         pair.client_send(client_ch, s).write(b"foo"),
@@ -946,7 +946,7 @@ fn stream_id_limit() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -981,7 +981,7 @@ fn stream_id_limit() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
 
     let mut recv = pair.server_recv(server_ch, s);
@@ -1012,7 +1012,7 @@ fn key_update_simple() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -1097,7 +1097,7 @@ fn key_update_reordered() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(true).unwrap();
@@ -1507,7 +1507,7 @@ fn stop_opens_bidi() {
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
     assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
     assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 1);
 
     let mut recv = pair.server_recv(server_ch, s);
@@ -1542,21 +1542,9 @@ fn implicit_open() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_eq!(
-        pair.server_streams(server_ch)
-            .accept(Dir::Uni, Some(PATH_ID)),
-        Some(s1)
-    );
-    assert_eq!(
-        pair.server_streams(server_ch)
-            .accept(Dir::Uni, Some(PATH_ID)),
-        Some(s2)
-    );
-    assert_eq!(
-        pair.server_streams(server_ch)
-            .accept(Dir::Uni, Some(PATH_ID)),
-        None
-    );
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(s1));
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(s2));
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), None);
 }
 
 #[test]
@@ -1757,7 +1745,7 @@ fn finish_stream_flow_control_reordered() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -1841,7 +1829,7 @@ fn stop_during_finish() {
     pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
 
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
     info!("stopping and finishing stream");
     const ERROR: VarInt = VarInt(42);
     pair.server_recv(server_ch, s).stop(ERROR).unwrap();
@@ -2119,7 +2107,7 @@ fn finish_acked() {
     );
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
 
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -2186,7 +2174,7 @@ fn finish_retransmit() {
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
     );
 
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PATH_ID)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -2222,11 +2210,7 @@ fn repeated_request_response() {
 
         pair.drive();
 
-        assert_eq!(
-            pair.server_streams(server_ch)
-                .accept(Dir::Bi, Some(PATH_ID)),
-            Some(s)
-        );
+        assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(s));
         let mut recv = pair.server_recv(server_ch, s);
         let mut chunks = recv.read(false).unwrap();
         assert_matches!(

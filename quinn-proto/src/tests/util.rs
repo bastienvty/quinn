@@ -14,6 +14,7 @@ use std::{
 use assert_matches::assert_matches;
 use bytes::BytesMut;
 use lazy_static::lazy_static;
+use rustc_hash::FxHashSet;
 use rustls::{
     KeyLogFile,
     client::WebPkiServerVerifier,
@@ -43,6 +44,8 @@ pub(super) struct Pair {
     /// Number of spin bit flips
     pub(super) spins: u64,
     last_spin: bool,
+    /// Scratch buffer for single-path send helpers to avoid allocating a new HashSet per call
+    paths_scratch: FxHashSet<PathId>,
 }
 
 impl Pair {
@@ -86,6 +89,7 @@ impl Pair {
             spins: 0,
             last_spin: false,
             congestion_experienced: false,
+            paths_scratch: FxHashSet::default(),
         }
     }
 
@@ -270,16 +274,25 @@ impl Pair {
     }
 
     pub(super) fn client_send(&mut self, ch: ConnectionHandle, s: StreamId) -> SendStream<'_> {
-        self.client_conn_mut(ch).send_stream(s, PathId::INITIAL)
+        lazy_static! {
+            static ref EMPTY_PATHS: FxHashSet<PathId> = FxHashSet::default();
+        }
+        self.client_conn_mut(ch).send_stream(s, &EMPTY_PATHS)
     }
 
-    pub(super) fn client_send_on_path(
-        &mut self,
+    pub(super) fn client_send_on_path<'a>(
+        &'a mut self,
         ch: ConnectionHandle,
         s: StreamId,
-        path_id: PathId,
-    ) -> SendStream<'_> {
-        self.client_conn_mut(ch).send_stream(s, path_id)
+        path: PathId,
+    ) -> SendStream<'a> {
+        self.paths_scratch.clear();
+        self.paths_scratch.insert(path);
+        self.client
+            .connections
+            .get_mut(&ch)
+            .unwrap()
+            .send_stream(s, &self.paths_scratch)
     }
 
     pub(super) fn client_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {
@@ -299,16 +312,25 @@ impl Pair {
     }
 
     pub(super) fn server_send(&mut self, ch: ConnectionHandle, s: StreamId) -> SendStream<'_> {
-        self.server_conn_mut(ch).send_stream(s, PathId::INITIAL)
+        lazy_static! {
+            static ref EMPTY_PATHS: FxHashSet<PathId> = FxHashSet::default();
+        }
+        self.server_conn_mut(ch).send_stream(s, &EMPTY_PATHS)
     }
 
-    pub(super) fn server_send_on_path(
-        &mut self,
+    pub(super) fn server_send_on_path<'a>(
+        &'a mut self,
         ch: ConnectionHandle,
         s: StreamId,
-        path_id: PathId,
-    ) -> SendStream<'_> {
-        self.server_conn_mut(ch).send_stream(s, path_id)
+        path: PathId,
+    ) -> SendStream<'a> {
+        self.paths_scratch.clear();
+        self.paths_scratch.insert(path);
+        self.server
+            .connections
+            .get_mut(&ch)
+            .unwrap()
+            .send_stream(s, &self.paths_scratch)
     }
 
     pub(super) fn server_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {

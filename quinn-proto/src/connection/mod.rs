@@ -7,6 +7,7 @@ use bytes::{Bytes, BytesMut};
 use frame::StreamMetaVec;
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use rustc_hash::FxHashSet;
 use tinyvec::TinyVec;
 
 use thiserror::Error;
@@ -542,14 +543,18 @@ impl Connection {
 
     /// Provide control over streams
     #[must_use]
-    pub fn send_stream(&mut self, id: StreamId, path_id: PathId) -> SendStream<'_> {
+    pub fn send_stream<'a>(
+        &'a mut self,
+        id: StreamId,
+        paths: &'a FxHashSet<PathId>,
+    ) -> SendStream<'a> {
         assert!(id.dir() == Dir::Bi || id.initiator() == self.side.side());
         SendStream {
             id,
-            path_id,
             state: &mut self.streams,
             pending: &mut self.spaces[Epoch::Data].pending,
             conn_state: &self.state,
+            paths,
         }
     }
 
@@ -1961,7 +1966,7 @@ impl Connection {
                 path_data.rate_sampler.on_packet_lost(packet, &info);
                 path_data.remove_in_flight(&info);
                 for frame in info.stream_frames {
-                    self.streams.retransmit(frame);
+                    self.streams.retransmit(frame, path_id);
                 }
 
                 self.spaces[epoch].pending |= info.retransmits;
@@ -3421,11 +3426,7 @@ impl Connection {
                         debug!(%path_id, "discarding STREAM frame for unknown path");
                         continue;
                     };
-                    if self
-                        .streams
-                        .received(frame, payload_len, path_id, self.multipath_enabled())?
-                        .should_transmit()
-                    {
+                    if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[Epoch::Data].pending.max_data = true;
                     }
                 }
@@ -3513,18 +3514,13 @@ impl Connection {
                     self.streams.received_max_data(bytes);
                 }
                 Frame::MaxStreamData(frame::MaxStreamData { id, offset }) => {
-                    self.streams
-                        .received_max_stream_data(id, offset, self.multipath_enabled())?;
+                    self.streams.received_max_stream_data(id, offset)?;
                 }
                 Frame::MaxStreams(frame::MaxStreams { dir, count }) => {
                     self.streams.received_max_streams(dir, count)?;
                 }
                 Frame::ResetStream(frame) => {
-                    if self
-                        .streams
-                        .received_reset(frame, self.multipath_enabled())?
-                        .should_transmit()
-                    {
+                    if self.streams.received_reset(frame)?.should_transmit() {
                         self.spaces[Epoch::Data].pending.max_data = true;
                     }
                 }
@@ -3567,8 +3563,7 @@ impl Connection {
                             "STOP_SENDING on unopened stream",
                         ));
                     }
-                    self.streams
-                        .received_stop_sending(id, error_code, self.multipath_enabled());
+                    self.streams.received_stop_sending(id, error_code);
                 }
                 Frame::RetireConnectionId(ret_cid) => {
                     let path_id = ret_cid.path_id.unwrap_or_default();

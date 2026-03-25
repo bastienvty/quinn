@@ -857,7 +857,7 @@ fn paths_available_backup() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(path_one)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
 
     // Server reads the data
     let mut recv = pair.server_recv(server_ch, s);
@@ -920,7 +920,7 @@ fn key_update() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(PathId::INITIAL)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -1068,7 +1068,7 @@ fn zero_rtt() {
         pair.server_conn_mut(server_ch).poll(),
         Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
     );
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi, Some(path_one)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(
@@ -1128,7 +1128,7 @@ fn zero_rtt() {
     );
 
     // Verify server received the 0-RTT data
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, Some(PathId::INITIAL)), Some(stream) if stream == s);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(
@@ -1267,12 +1267,11 @@ fn implicit_open_bi() {
     );
 
     assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Bi, Some(path_one)),
+        pair.server_streams(server_ch).accept(Dir::Bi),
         Some(stream) if stream == s2
     );
     assert_matches!(
-        pair.server_streams(server_ch)
-            .accept(Dir::Bi, Some(path_one)),
+        pair.server_streams(server_ch).accept(Dir::Bi),
         None,
         "s1 should not yet be attributable to path_one"
     );
@@ -1289,14 +1288,10 @@ fn implicit_open_bi() {
     );
 
     assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Bi, Some(path_one)),
+        pair.server_streams(server_ch).accept(Dir::Bi),
         Some(stream) if stream == s1
     );
-    assert_matches!(
-        pair.server_streams(server_ch)
-            .accept(Dir::Bi, Some(path_one)),
-        None
-    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), None);
 
     let mut recv = pair.server_recv(server_ch, s2);
     let mut chunks = recv.read(false).unwrap();
@@ -1345,11 +1340,11 @@ fn implicit_open_uni() {
 
     // Lowered-numbered uni stream are opened implicitly
     assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Uni, None),
+        pair.server_streams(server_ch).accept(Dir::Uni),
         Some(stream) if stream == s1
     );
     assert_matches!(
-        pair.server_streams(server_ch).accept(Dir::Uni, None),
+        pair.server_streams(server_ch).accept(Dir::Uni),
         Some(stream) if stream == s2
     );
 
@@ -1364,7 +1359,7 @@ fn implicit_open_uni() {
         Some(Event::Stream(StreamEvent::Readable { id: stream })) if stream == s1
     );
 
-    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni, None), None);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), None);
 
     let mut recv = pair.server_recv(server_ch, s2);
     let mut chunks = recv.read(false).unwrap();

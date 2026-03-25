@@ -5,7 +5,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
 use super::{
@@ -93,7 +93,7 @@ pub struct StreamsState {
     /// per directionality
     opened: [bool; 2],
     // Next Unidirectional stream to report to the application, once opened
-    pub(super) next_reported_remote_uni: u64,
+    pub(super) next_reported_remote: [u64; 2],
     /// Number of outbound streams
     ///
     /// This differs from `self.send.len()` in that it does not include streams that the peer is
@@ -136,8 +136,6 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
-    pub(super) opened_streams_bi: FxHashMap<PathId, VecDeque<StreamId>>,
-    pending_streams: FxHashSet<StreamId>,
 }
 
 impl StreamsState {
@@ -164,7 +162,7 @@ impl StreamsState {
             flow_control_adjusted: false,
             next_remote: [0, 0],
             opened: [false, false],
-            next_reported_remote_uni: 0,
+            next_reported_remote: [0, 0],
             send_streams: 0,
             pending: PathMap::Single(PendingStreamsQueue::new()),
             events: VecDeque::new(),
@@ -182,8 +180,6 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
-            opened_streams_bi: FxHashMap::default(),
-            pending_streams: FxHashSet::default(),
         };
 
         for dir in Dir::iter() {
@@ -257,8 +253,6 @@ impl StreamsState {
         &mut self,
         frame: frame::Stream,
         payload_len: usize,
-        path_id: PathId,
-        is_multipath: bool,
     ) -> Result<ShouldTransmit, TransportError> {
         let id = frame.id;
         self.validate_receive_id(id).map_err(|e| {
@@ -288,7 +282,7 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
-            self.on_stream_frame(true, id, Some(path_id), is_multipath);
+            self.on_stream_frame(true, id);
             return Ok(ShouldTransmit(false));
         }
 
@@ -309,7 +303,6 @@ impl StreamsState {
     pub fn received_reset(
         &mut self,
         frame: frame::ResetStream,
-        is_multipath: bool,
     ) -> Result<ShouldTransmit, TransportError> {
         let frame::ResetStream {
             id,
@@ -351,7 +344,7 @@ impl StreamsState {
             let rs = self.recv.remove(&id).flatten().unwrap();
             self.stream_recv_freed(id, rs);
         }
-        self.on_stream_frame(!stopped, id, None, is_multipath);
+        self.on_stream_frame(!stopped, id);
 
         // Update connection-level flow control
         Ok(if bytes_read != final_offset.into_inner() {
@@ -367,12 +360,13 @@ impl StreamsState {
 
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
-    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt, is_multipath: bool) {
+    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
         let max_send_data = self.max_send_data(id);
-        let stream = match self.send.get_mut(&id).map(get_or_insert_send(
-            max_send_data,
-            (!is_multipath).then_some(PathId::INITIAL), // control frame does not indicate the pinned path
-        )) {
+        let stream = match self
+            .send
+            .get_mut(&id)
+            .map(get_or_insert_send(max_send_data))
+        {
             Some(ss) => ss,
             None => return,
         };
@@ -380,7 +374,7 @@ impl StreamsState {
         if stream.try_stop(error_code) {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
-            self.on_stream_frame(false, id, None, is_multipath);
+            self.on_stream_frame(false, id);
         }
     }
 
@@ -566,9 +560,10 @@ impl StreamsState {
             let id = stream.id;
 
             let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                Some(s) => s,
-                // Stream was reset with pending data and the reset was acknowledged
-                None => continue,
+                // Empty allowed_paths means "all paths allowed"
+                Some(s) if s.allowed_paths.is_empty() || s.allowed_paths.contains(&path_id) => s,
+                // Stream was reset with pending data and the reset was acknowledged or the stream was removed from a path by the application
+                _ => continue,
             };
 
             // Reset streams aren't removed from the pending list and still exist while the peer
@@ -627,13 +622,7 @@ impl StreamsState {
     }
 
     /// Notify the application that new streams were opened or a stream became readable.
-    fn on_stream_frame(
-        &mut self,
-        notify_readable: bool,
-        stream: StreamId,
-        path_id: Option<PathId>,
-        is_multipath: bool,
-    ) {
+    fn on_stream_frame(&mut self, notify_readable: bool, stream: StreamId) {
         if stream.initiator() == self.side {
             // Notifying about the opening of locally-initiated streams would be redundant.
             if notify_readable {
@@ -643,35 +632,7 @@ impl StreamsState {
         }
         let next = &mut self.next_remote[stream.dir() as usize];
         if stream.index() >= *next {
-            if stream.dir() == Dir::Bi {
-                for i in *next..=stream.index() {
-                    let id = StreamId::new(!self.side, stream.dir(), i);
-                    if is_multipath {
-                        if i == stream.index() && path_id.is_some() {
-                            self.opened_streams_bi
-                                .entry(path_id.unwrap())
-                                .or_insert_with(VecDeque::new)
-                                .push_back(id);
-                        } else {
-                            self.pending_streams.insert(id);
-                        }
-                    } else {
-                        self.opened_streams_bi
-                            .entry(PathId::INITIAL)
-                            .or_insert_with(VecDeque::new)
-                            .push_back(id);
-                    }
-                }
-            }
-
             *next = stream.index() + 1;
-            self.opened[stream.dir() as usize] = true;
-        } else if path_id.is_some() && self.pending_streams.remove(&stream) {
-            assert!(stream.dir() == Dir::Bi);
-            self.opened_streams_bi
-                .entry(path_id.unwrap())
-                .or_insert_with(VecDeque::new)
-                .push_back(stream);
             self.opened[stream.dir() as usize] = true;
         } else if notify_readable {
             self.events.push_back(StreamEvent::Readable { id: stream });
@@ -711,25 +672,15 @@ impl StreamsState {
         self.events.push_back(StreamEvent::Finished { id });
     }
 
-    pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta) {
+    pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta, path_id: PathId) {
         let stream = match self.send.get_mut(&frame.id).and_then(|s| s.as_mut()) {
             // Loss of data on a closed stream is a noop
             None => return,
-            Some(x) => {
-                if x.path_id.is_some() {
-                    x
-                } else {
-                    // TODO(@bastienvty): we should never get here, if we have to retransmit a frame, this means we
-                    // should have pinned the stream to a path
-                    // If the stream isn't pinned to a path, we don't know where to retransmit it, so
-                    // just leave it pending and it'll be picked up by the next call to `write_stream_frames`.
-                    return;
-                }
-            }
+            Some(x) => x,
         };
         if !stream.is_pending() {
             self.pending
-                .get_mut(stream.path_id.unwrap()) // safe because of the check above
+                .get_mut(path_id)
                 .map(|p| p.push_pending(frame.id, stream.priority));
         }
         stream.fin_pending |= frame.fin;
@@ -788,7 +739,6 @@ impl StreamsState {
         &mut self,
         id: StreamId,
         offset: u64,
-        is_multipath: bool,
     ) -> Result<(), TransportError> {
         if id.initiator() != self.side && id.dir() == Dir::Uni {
             debug!("got MAX_STREAM_DATA on recv-only {}", id);
@@ -799,10 +749,11 @@ impl StreamsState {
 
         let write_limit = self.write_limit();
         let max_send_data = self.max_send_data(id);
-        if let Some(ss) = self.send.get_mut(&id).map(get_or_insert_send(
-            max_send_data,
-            (!is_multipath).then_some(PathId::INITIAL),
-        )) {
+        if let Some(ss) = self
+            .send
+            .get_mut(&id)
+            .map(get_or_insert_send(max_send_data))
+        {
             if ss.increase_max_data(offset) {
                 if write_limit > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
@@ -821,7 +772,7 @@ impl StreamsState {
             ));
         }
 
-        self.on_stream_frame(false, id, None, is_multipath);
+        self.on_stream_frame(false, id);
         Ok(())
     }
 
@@ -1049,9 +1000,8 @@ impl StreamsState {
 #[inline]
 pub(super) fn get_or_insert_send(
     max_data: VarInt,
-    path_id: Option<PathId>,
 ) -> impl Fn(&mut Option<Box<Send>>) -> &mut Box<Send> {
-    move |opt| opt.get_or_insert_with(|| Send::new(max_data, path_id))
+    move |opt| opt.get_or_insert_with(|| Send::new(max_data))
 }
 
 #[inline]
@@ -1077,6 +1027,7 @@ mod tests {
         connection::{State as ConnState, Streams},
     };
     use bytes::Bytes;
+    use rustc_hash::FxHashSet;
 
     const PATH_ID: PathId = PathId(0);
 
@@ -1114,8 +1065,6 @@ mod tests {
                         data: Bytes::from_static(&[0; MESSAGE_SIZE]),
                     },
                     2048,
-                    PATH_ID,
-                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1157,8 +1106,6 @@ mod tests {
                         data: Bytes::from_static(&[0; 2048]),
                     },
                     2048,
-                    PATH_ID,
-                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1179,14 +1126,11 @@ mod tests {
         assert_eq!(client.local_max_data - initial_max, 1024);
         assert_eq!(
             client
-                .received_reset(
-                    frame::ResetStream {
-                        id,
-                        error_code: 0u32.into(),
-                        final_offset: 4096u32.into(),
-                    },
-                    false
-                )
+                .received_reset(frame::ResetStream {
+                    id,
+                    error_code: 0u32.into(),
+                    final_offset: 4096u32.into(),
+                })
                 .unwrap(),
             ShouldTransmit(false)
         );
@@ -1225,8 +1169,6 @@ mod tests {
                         data: Bytes::from_static(&[0; 0]),
                     },
                     0,
-                    PATH_ID,
-                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1235,14 +1177,11 @@ mod tests {
         assert_eq!(client.local_max_data - initial_max, 0);
         assert_eq!(
             client
-                .received_reset(
-                    frame::ResetStream {
-                        id,
-                        error_code: 0u32.into(),
-                        final_offset: 4096u32.into(),
-                    },
-                    false
-                )
+                .received_reset(frame::ResetStream {
+                    id,
+                    error_code: 0u32.into(),
+                    final_offset: 4096u32.into(),
+                })
                 .unwrap(),
             ShouldTransmit(false)
         );
@@ -1256,28 +1195,22 @@ mod tests {
         let id = StreamId::new(Side::Server, Dir::Uni, 0);
         assert_eq!(
             client
-                .received_reset(
-                    frame::ResetStream {
-                        id,
-                        error_code: 0u32.into(),
-                        final_offset: 4096u32.into(),
-                    },
-                    false
-                )
+                .received_reset(frame::ResetStream {
+                    id,
+                    error_code: 0u32.into(),
+                    final_offset: 4096u32.into(),
+                })
                 .unwrap(),
             ShouldTransmit(false)
         );
         assert_eq!(client.data_recvd, 4096);
         assert_eq!(
             client
-                .received_reset(
-                    frame::ResetStream {
-                        id,
-                        error_code: 0u32.into(),
-                        final_offset: 4096u32.into(),
-                    },
-                    false
-                )
+                .received_reset(frame::ResetStream {
+                    id,
+                    error_code: 0u32.into(),
+                    final_offset: 4096u32.into(),
+                },)
                 .unwrap(),
             ShouldTransmit(false)
         );
@@ -1299,8 +1232,6 @@ mod tests {
                         data: Bytes::from_static(&[0; 32]),
                     },
                     32,
-                    PATH_ID,
-                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1333,8 +1264,6 @@ mod tests {
                         data: Bytes::from_static(&[0; 16]),
                     },
                     16,
-                    PATH_ID,
-                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1358,8 +1287,6 @@ mod tests {
                         data: Bytes::from_static(&[0; 32])
                     },
                     32,
-                    PATH_ID,
-                    false
                 )
                 .unwrap(),
             ShouldTransmit(false)
@@ -1380,14 +1307,11 @@ mod tests {
         let prev_max = client.max_remote[Dir::Uni as usize];
         assert_eq!(
             client
-                .received_reset(
-                    frame::ResetStream {
-                        id,
-                        error_code: 0u32.into(),
-                        final_offset: 32u32.into(),
-                    },
-                    false
-                )
+                .received_reset(frame::ResetStream {
+                    id,
+                    error_code: 0u32.into(),
+                    final_offset: 32u32.into(),
+                })
                 .unwrap(),
             ShouldTransmit(false)
         );
@@ -1415,14 +1339,14 @@ mod tests {
 
         let mut stream = SendStream {
             id,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
 
         let error_code = 0u32.into();
-        stream.state.received_stop_sending(id, error_code, false);
+        stream.state.received_stop_sending(id, error_code);
         assert!(
             stream
                 .state
@@ -1437,7 +1361,7 @@ mod tests {
         assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
 
         // A duplicate frame is a no-op
-        stream.state.received_stop_sending(id, error_code, false);
+        stream.state.received_stop_sending(id, error_code);
         assert!(stream.state.events.is_empty());
     }
 
@@ -1446,14 +1370,11 @@ mod tests {
         let mut client = make(Side::Client);
         assert_eq!(
             client
-                .received_reset(
-                    frame::ResetStream {
-                        id: StreamId::new(Side::Server, Dir::Uni, 0),
-                        error_code: 0u32.into(),
-                        final_offset: VarInt::MAX,
-                    },
-                    false
-                )
+                .received_reset(frame::ResetStream {
+                    id: StreamId::new(Side::Server, Dir::Uni, 0),
+                    error_code: 0u32.into(),
+                    final_offset: VarInt::MAX,
+                })
                 .unwrap_err()
                 .code,
             TransportErrorCode::FLOW_CONTROL_ERROR
@@ -1482,29 +1403,29 @@ mod tests {
 
         let mut mid = SendStream {
             id: id_mid,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         mid.write(b"mid").unwrap();
 
         let mut low = SendStream {
             id: id_low,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         low.set_priority(-1).unwrap();
         low.write(b"low").unwrap();
 
         let mut high = SendStream {
             id: id_high,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         high.set_priority(1).unwrap();
         high.write(b"high").unwrap();
@@ -1539,20 +1460,20 @@ mod tests {
 
         let mut mid = SendStream {
             id: id_mid,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         assert_eq!(mid.write(b"mid").unwrap(), 3);
         assert_eq!(server.pending_streams_count(), 1);
 
         let mut high = SendStream {
             id: id_high,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         high.set_priority(1).unwrap();
         assert_eq!(high.write(&[0; 200]).unwrap(), 200);
@@ -1563,10 +1484,10 @@ mod tests {
         // switch to low priority
         let mut high = SendStream {
             id: id_high,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         high.set_priority(-1).unwrap();
 
@@ -1611,28 +1532,28 @@ mod tests {
 
             let mut stream_a = SendStream {
                 id: id_a,
-                path_id: PATH_ID,
                 state: &mut server,
                 pending: &mut pending,
                 conn_state: &state,
+                paths: &FxHashSet::default(),
             };
             stream_a.write(&[b'a'; 100]).unwrap();
 
             let mut stream_b = SendStream {
                 id: id_b,
-                path_id: PATH_ID,
                 state: &mut server,
                 pending: &mut pending,
                 conn_state: &state,
+                paths: &FxHashSet::default(),
             };
             stream_b.write(&[b'b'; 100]).unwrap();
 
             let mut stream_c = SendStream {
                 id: id_c,
-                path_id: PATH_ID,
                 state: &mut server,
                 pending: &mut pending,
                 conn_state: &state,
+                paths: &FxHashSet::default(),
             };
             stream_c.write(&[b'c'; 100]).unwrap();
 
@@ -1692,19 +1613,19 @@ mod tests {
 
         let mut stream_a = SendStream {
             id: id_a,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         stream_a.write(&[b'a'; 100]).unwrap();
 
         let mut stream_b = SendStream {
             id: id_b,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         stream_b.write(&[b'b'; 100]).unwrap();
 
@@ -1718,10 +1639,10 @@ mod tests {
         // Queue stream_c which has higher priority
         let mut stream_c = SendStream {
             id: id_c,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         stream_c.set_priority(1).unwrap();
         stream_c.write(&[b'b'; 100]).unwrap();
@@ -1761,8 +1682,6 @@ mod tests {
                     data: Bytes::from_static(&[0; 32]),
                 },
                 32,
-                PATH_ID,
-                false,
             )
             .unwrap();
         let mut pending = Retransmits::default();
@@ -1794,10 +1713,10 @@ mod tests {
         let id = streams.open(Dir::Uni).unwrap();
         let mut stream = SendStream {
             id,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: &FxHashSet::default(),
         };
         stream.write(b"hello").unwrap();
         stream.reset(0u32.into()).unwrap();
@@ -1819,8 +1738,6 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                PATH_ID,
-                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1835,8 +1752,6 @@ mod tests {
                         data: Bytes::from_static(&[]),
                     },
                     0,
-                    PATH_ID,
-                    false
                 )
                 .unwrap_err()
                 .code,
@@ -1862,8 +1777,6 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                PATH_ID,
-                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1882,8 +1795,6 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                PATH_ID,
-                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1898,8 +1809,6 @@ mod tests {
                         data: Bytes::from_static(&[]),
                     },
                     0,
-                    PATH_ID,
-                    false
                 )
                 .unwrap_err()
                 .code,
@@ -1919,8 +1828,6 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                PATH_ID,
-                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1939,8 +1846,6 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                PATH_ID,
-                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -1968,8 +1873,6 @@ mod tests {
                         data: Bytes::from_static(&[]),
                     },
                     0,
-                    PATH_ID,
-                    false
                 )
                 .unwrap_err()
                 .code,
@@ -1978,14 +1881,11 @@ mod tests {
 
         // Free stream 126
         assert_eq!(
-            client.received_reset(
-                frame::ResetStream {
-                    id: StreamId::new(Side::Server, Dir::Uni, 126),
-                    error_code: 0u32.into(),
-                    final_offset: 0u32.into(),
-                },
-                false
-            ),
+            client.received_reset(frame::ResetStream {
+                id: StreamId::new(Side::Server, Dir::Uni, 126),
+                error_code: 0u32.into(),
+                final_offset: 0u32.into(),
+            }),
             Ok(ShouldTransmit(false))
         );
         let mut pending = Retransmits::default();
@@ -2006,8 +1906,6 @@ mod tests {
                     data: Bytes::from_static(&[]),
                 },
                 0,
-                PATH_ID,
-                false
             ),
             Ok(ShouldTransmit(false))
         );
@@ -2121,10 +2019,10 @@ mod tests {
 
         let mut stream = SendStream {
             id: stream_id,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut retransmits,
             conn_state: &conn_state,
+            paths: &FxHashSet::default(),
         };
 
         // Check that the stream accepts `initial_send_window` bytes
@@ -2197,10 +2095,10 @@ mod tests {
 
         let mut stream = SendStream {
             id: stream_id,
-            path_id: PATH_ID,
             state: &mut server,
             pending: &mut retransmits,
             conn_state: &conn_state,
+            paths: &FxHashSet::default(),
         };
 
         let initial_send_len = initial_send_window as usize;
