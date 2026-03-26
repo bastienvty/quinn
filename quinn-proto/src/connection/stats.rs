@@ -1,10 +1,8 @@
 //! Connection statistics
 
-use rustc_hash::FxHashMap;
-
 use crate::{
     Duration,
-    connection::{PathDataState, PathId, PathState},
+    connection::{PathDataState, PathState},
     frame::FrameType,
 };
 
@@ -33,7 +31,7 @@ impl UdpStats {
 }
 
 /// Number of frames transmitted or received of each frame type
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 #[allow(missing_docs)]
 pub struct FrameStats {
@@ -211,6 +209,10 @@ pub struct PathStats {
     pub current_mtu: u16,
     /// Delivery rate statistics for this path
     pub delivery_stats: DeliveryRateStats,
+    /// Statistics about frames transmitted on a connection
+    pub frame_tx: FrameStats,
+    /// Statistics about frames received on a connection
+    pub frame_rx: FrameStats,
 }
 
 impl From<&PathState> for PathStats {
@@ -245,12 +247,6 @@ pub struct ConnectionStats {
     pub udp_tx: UdpStats,
     /// Statistics about UDP datagrams received on a connection
     pub udp_rx: UdpStats,
-    /// Statistics about frames transmitted on a connection
-    pub frame_tx: FrameStats,
-    /// Statistics about frames received on a connection
-    pub frame_rx: FrameStats,
-    /// Statistics of all paths, pending and active, on the connection
-    pub paths: FxHashMap<PathId, PathStats>,
     /// Statistics about currently queued datagrams
     pub queued_datagrams: usize,
     /// Statistics about currently queued datagrams bytes

@@ -506,7 +506,8 @@ impl<'a> Transmitter<'a> {
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that
             // path validation can occur while the link is saturated.
             if builder.buf.num_datagrams() == 1 {
-                let path_data = self.conn.path_data_mut(path_id);
+                let path = self.conn.paths.get_mut(path_id)?;
+                let path_data = path.data.active_mut()?;
                 if let Some((token, remote)) = path_data
                     .path_responses
                     .pop_off_path(path_data.addresses.remote)
@@ -515,7 +516,7 @@ impl<'a> Transmitter<'a> {
                     let dscp = path_data.dscp;
                     builder.write_frame_with_log_msg(
                         frame::PathResponse(token),
-                        &mut self.conn.stats.frame_tx,
+                        &mut path.stats.frame_tx,
                         Some("(off-path)"),
                     );
                     builder.pad_to(MIN_INITIAL_SIZE);
@@ -586,16 +587,18 @@ impl<'a> Transmitter<'a> {
 
             // We implement MTU probes as ping packets padded up to the probe size
             trace!(?probe_size, "writing MTUD probe via PING");
-            builder.write_frame(frame::Ping, &mut self.conn.stats.frame_tx);
+            let mut stats = self.conn.paths.get_mut(path_id)?.stats;
+            builder.write_frame(frame::Ping, &mut stats.frame_tx);
 
             // If supported by the peer, we want no delays to the probe's ACK
             if self.conn.peer_supports_ack_frequency() {
-                builder.write_frame(frame::ImmediateAck, &mut self.conn.stats.frame_tx);
+                builder.write_frame(frame::ImmediateAck, &mut stats.frame_tx);
             }
 
             builder.finish_and_track(self.now, self.conn, PadDatagram::ToSize(probe_size));
 
-            self.conn.paths.get_mut(path_id)?.stats.sent_plpmtud_probes += 1;
+            stats.sent_plpmtud_probes += 1;
+            self.conn.paths.get_mut(path_id)?.stats = stats;
         }
 
         self.conn
@@ -699,6 +702,7 @@ impl<'a> Transmitter<'a> {
             // a better approximate on what data has been processed. This is
             // especially important with ack delay, since the peer might not
             // have gotten any other ACK for the data earlier on.
+            let mut stats = self.conn.paths.get_mut(path_id)?.stats.frame_tx;
             for path_id in self
                 .conn
                 .paths
@@ -708,7 +712,7 @@ impl<'a> Transmitter<'a> {
                 .collect::<Vec<_>>()
             {
                 self.conn
-                    .populate_acks(self.now, path_id, epoch, &mut builder);
+                    .populate_acks(self.now, path_id, epoch, &mut builder, &mut stats);
             }
 
             // Since there only 64 ACK frames there will always be enough space
@@ -744,8 +748,9 @@ impl<'a> Transmitter<'a> {
                         "tried to make a close packet when the connection wasn't closed"
                     ),
                 };
-                builder.write_frame(close.encoder(max_frame_size), &mut self.conn.stats.frame_tx);
+                builder.write_frame(close.encoder(max_frame_size), &mut stats);
             }
+            self.conn.paths.get_mut(path_id)?.stats.frame_tx = stats;
 
             // Finalize the connection if this is the last packet in the highest epoch
             // If it's a Short Header packet, it will be for sure the highest epoch. No need to check.

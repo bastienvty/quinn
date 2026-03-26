@@ -729,7 +729,7 @@ impl Connection {
             PacketBuilder::new(now, Epoch::Data, path_id, *prev_cid, buf, false, self)?;
         builder.write_frame_with_log_msg(
             frame::PathChallenge(token),
-            &mut self.stats.frame_tx,
+            &mut self.paths.get_mut(path_id)?.stats.frame_tx,
             Some("validating previous path"),
         );
 
@@ -1098,10 +1098,6 @@ impl Connection {
             .sum();
         self.stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
 
-        for (path_id, path) in self.paths.iter() {
-            self.stats.paths.insert(path_id, PathStats::from(path));
-        }
-
         (self.stats.queued_streams, self.stats.queued_streams_bytes) =
             self.streams.queued_streams_stats();
 
@@ -1111,6 +1107,14 @@ impl Connection {
     /// Returns statistics for a specific path, or `None` if the path does not exist
     pub fn path_stats(&self, path_id: PathId) -> Option<PathStats> {
         Some(PathStats::from(self.paths.get(path_id)?))
+    }
+
+    /// Returns statistics for all paths
+    pub fn paths_stats(&self) -> Vec<(PathId, PathStats)> {
+        self.paths
+            .iter()
+            .filter_map(|(id, path)| Some((id, PathStats::from(path))))
+            .collect()
     }
 
     /// Ping the remote endpoint through path 0
@@ -2268,7 +2272,7 @@ impl Connection {
     /// Drops the path state, declaring any remaining in-flight packets as lost
     fn drop_path_state(&mut self, path_id: PathId, now: Instant) {
         if let Some(path) = self.paths.get(path_id) {
-            let path_stats = PathStats::from(path);
+            let path_stats = Box::new(PathStats::from(path));
             let data = match path.data.active() {
                 Some(data) => data,
                 None => return,
@@ -2983,7 +2987,9 @@ impl Connection {
                         continue;
                     };
 
-                    self.stats.frame_rx.record(frame.ty());
+                    self.paths
+                        .get_mut(path_id)
+                        .map(|p| p.stats.frame_rx.record(frame.ty()));
 
                     if let Frame::Close(_) = frame {
                         trace!("draining");
@@ -3285,7 +3291,9 @@ impl Connection {
                 _ => Some(trace_span!("frame", ty = %frame.ty())),
             };
 
-            self.stats.frame_rx.record(frame.ty());
+            self.paths
+                .get_mut(PathId::INITIAL)
+                .map(|p| p.stats.frame_rx.record(frame.ty()));
 
             let _guard = span.as_ref().map(|x| x.enter());
             ack_eliciting |= frame.is_ack_eliciting();
@@ -3372,7 +3380,9 @@ impl Connection {
                 _ => Some(trace_span!("frame", ty = %frame.ty())),
             };
 
-            self.stats.frame_rx.record(frame.ty());
+            self.paths
+                .get_mut(path_id)
+                .map(|p| p.stats.frame_rx.record(frame.ty()));
             // Crypto, Stream and Datagram frames are special cased in order no pollute
             // the log with payload data
             match &frame {
@@ -4155,6 +4165,11 @@ impl Connection {
     /// *path_exclusive_only* means to only build frames which can only be sent on this
     /// path. This is used in multipath for backup paths while there is still an active
     /// path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `path_id` does not correspond to an existing path, or if the path is
+    /// not yet active.
     #[hotpath::measure]
     fn populate_packet(
         &mut self,
@@ -4166,6 +4181,12 @@ impl Connection {
     ) {
         let multipath = epoch == Epoch::Data && self.multipath_enabled();
         let path_id_size_bound = if multipath { frame::MP_SIZE_BOUND } else { 0 };
+        let mut stats = self
+            .paths
+            .get_mut(path_id)
+            .expect("path must exist to populate packet")
+            .stats
+            .frame_tx;
 
         // PATH_ABANDON
         while !path_exclusive_only
@@ -4187,7 +4208,7 @@ impl Connection {
                 path_id,
                 error_code,
             };
-            builder.write_frame(frame, &mut self.stats.frame_tx);
+            builder.write_frame(frame, &mut stats);
 
             self.timers.set(
                 Timer::PerPath(path_id, PathTimer::AbandonConfirm),
@@ -4196,30 +4217,27 @@ impl Connection {
             self.spaces[epoch].pending.path_abandons.remove(&path_id);
         }
 
-        let Some(path) = self.paths.get_mut(path_id) else {
-            unreachable!("path must exist to populate packet");
-        };
+        let path = self.paths.get_mut(path_id).unwrap(); // safe: checked existence above
         let (Some(data), pns) = path.data_and_pns_mut(epoch) else {
             unreachable!("path must be active to populate packet");
         };
         let space = &mut self.spaces[epoch];
         let is_0rtt = epoch == Epoch::Data && space.crypto.is_none();
         pns.pending_acks.maybe_ack_non_eliciting();
-        let stats = &mut self.stats.frame_tx;
 
         // HANDSHAKE_DONE
         if !is_0rtt
             && !path_exclusive_only
             && mem::replace(&mut space.pending.handshake_done, false)
         {
-            builder.write_frame(frame::HandshakeDone, stats);
+            builder.write_frame(frame::HandshakeDone, &mut stats);
         }
 
         // PATH_RESPONSE
         if builder.frame_space_remaining() > frame::PathResponse::SIZE_BOUND && epoch == Epoch::Data
         {
             if let Some(token) = data.path_responses.pop_on_path(data.addresses.remote) {
-                builder.write_frame(frame::PathResponse(token), stats);
+                builder.write_frame(frame::PathResponse(token), &mut stats);
                 builder.require_padding();
             }
         }
@@ -4232,19 +4250,19 @@ impl Connection {
             if let Some(token) = data.challenge {
                 // But only send a packet solely for that purpose at most once
                 data.challenge_pending = false;
-                builder.write_frame(frame::PathChallenge(token), stats);
+                builder.write_frame(frame::PathChallenge(token), &mut stats);
                 builder.require_padding();
             }
         }
 
         // PING
         if mem::replace(&mut pns.ping_pending, false) {
-            builder.write_frame(frame::Ping, stats);
+            builder.write_frame(frame::Ping, &mut stats);
         }
 
         // IMMEDIATE_ACK
         if mem::replace(&mut pns.immediate_ack_pending, false) {
-            builder.write_frame(frame::ImmediateAck, stats);
+            builder.write_frame(frame::ImmediateAck, &mut stats);
         }
 
         // ACK
@@ -4258,11 +4276,11 @@ impl Connection {
                     })
                     .collect::<TinyVec<[PathId; 4]>>()
                 {
-                    self.populate_acks(now, path_id, epoch, builder);
+                    self.populate_acks(now, path_id, epoch, builder, &mut stats);
                 }
             } else {
                 if pns.pending_acks.can_send() {
-                    self.populate_acks(now, path_id, epoch, builder);
+                    self.populate_acks(now, path_id, epoch, builder, &mut stats);
                 }
             }
         }
@@ -4272,7 +4290,6 @@ impl Connection {
             .rtt
             .get();
         let space = &mut self.spaces[epoch];
-        let stats = &mut self.stats.frame_tx;
 
         // ACK_FREQUENCY
         if !path_exclusive_only && mem::replace(&mut space.pending.ack_frequency, false) {
@@ -4292,7 +4309,7 @@ impl Connection {
                 request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
                 reordering_threshold: config.reordering_threshold,
             };
-            builder.write_frame(frame, stats);
+            builder.write_frame(frame, &mut stats);
 
             self.ack_frequency
                 .ack_frequency_sent(builder.exact_number, max_ack_delay);
@@ -4328,7 +4345,7 @@ impl Connection {
                 offset: frame.offset,
                 data,
             };
-            builder.write_frame(truncated, stats);
+            builder.write_frame(truncated, &mut stats);
             if !frame.data.is_empty() {
                 frame.offset += len as u64;
                 space.pending.crypto.push_front(frame);
@@ -4338,7 +4355,7 @@ impl Connection {
         // CONTROL STREAM frames
         if epoch == Epoch::Data {
             self.streams
-                .write_control_frames(builder, &mut space.pending, stats);
+                .write_control_frames(builder, &mut space.pending, &mut stats);
         }
 
         // 1-RTT MPQUIC frames
@@ -4360,19 +4377,19 @@ impl Connection {
                 };
                 let status = data.path_status.local_status();
                 let next_sequence = data.path_status.next_sequence();
-                builder.write_frame(status.to_frame(path_id, next_sequence), stats);
+                builder.write_frame(status.to_frame(path_id, next_sequence), &mut stats);
             }
 
             // MAX_PATH_ID
             if space.pending.max_path_id && builder.frame_space_remaining() > path_id_size_bound {
                 space.pending.max_path_id = false;
-                builder.write_frame(frame::MaxPathId(self.local_max_path_id), stats);
+                builder.write_frame(frame::MaxPathId(self.local_max_path_id), &mut stats);
             }
 
             // PATHS_BLOCKED
             if space.pending.paths_blocked && builder.frame_space_remaining() > path_id_size_bound {
                 space.pending.paths_blocked = false;
-                builder.write_frame(frame::PathsBlocked(self.rem_max_path_id), stats);
+                builder.write_frame(frame::PathsBlocked(self.rem_max_path_id), &mut stats);
             }
 
             // PATH_CIDS_BLOCKED
@@ -4391,7 +4408,7 @@ impl Connection {
                     path_id: blocked_path_id,
                     next_sequence,
                 };
-                builder.write_frame(frame, stats);
+                builder.write_frame(frame, &mut stats);
             }
         }
 
@@ -4420,7 +4437,7 @@ impl Connection {
                 id: issued.id,
                 reset_token: issued.reset_token,
             };
-            builder.write_frame(frame, stats);
+            builder.write_frame(frame, &mut stats);
             builder.retransmits_mut().new_cids.push(issued);
         }
 
@@ -4437,7 +4454,7 @@ impl Connection {
                 path_id: multipath.then_some(ret.0),
                 sequence: ret.1,
             };
-            builder.write_frame(frame, stats);
+            builder.write_frame(frame, &mut stats);
         }
 
         // DATAGRAM
@@ -4446,7 +4463,7 @@ impl Connection {
             && builder.frame_space_remaining() > frame::Datagram::SIZE_BOUND
             && epoch == Epoch::Data
         {
-            match self.datagrams.write(path_id, builder, stats) {
+            match self.datagrams.write(path_id, builder, &mut stats) {
                 true => {
                     sent_datagrams = true;
                 }
@@ -4497,16 +4514,21 @@ impl Connection {
                     break;
                 }
 
-                builder.write_frame(new_token, stats);
+                builder.write_frame(new_token, &mut stats);
                 builder.retransmits_mut().new_tokens.push(remote_addr);
             }
         }
 
         // STREAM
         if !path_exclusive_only && epoch == Epoch::Data {
-            self.streams
-                .write_stream_frames(builder, path_id, self.config.send_fairness, stats);
+            self.streams.write_stream_frames(
+                builder,
+                path_id,
+                self.config.send_fairness,
+                &mut stats,
+            );
         }
+        self.paths.get_mut(path_id).unwrap().stats.frame_tx = stats;
     }
 
     /// Write pending ACKs into a buffer
@@ -4520,6 +4542,7 @@ impl Connection {
         path_id: PathId,
         epoch: Epoch,
         builder: &mut PacketBuilder,
+        stats: &mut FrameStats,
     ) {
         let multipath = epoch == Epoch::Data && self.multipath_enabled();
 
@@ -4569,7 +4592,8 @@ impl Connection {
             #[cfg(feature = "recv-ts")]
             recv_timestamps,
         );
-        builder.write_frame(ack, &mut self.stats.frame_tx);
+
+        builder.write_frame(ack, stats);
     }
 
     fn close_common(&mut self) {

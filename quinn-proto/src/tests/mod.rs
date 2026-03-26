@@ -1310,7 +1310,12 @@ fn connection_close_sends_acks() {
     let mut pair = Pair::default();
     let (client_ch, _server_ch) = pair.connect();
 
-    let client_acks = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let client_acks = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
 
     pair.client_conn_mut(client_ch).ping();
     pair.drive_client();
@@ -1321,7 +1326,12 @@ fn connection_close_sends_acks() {
 
     pair.drive();
 
-    let client_acks_2 = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let client_acks_2 = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
     assert!(
         client_acks_2 > client_acks,
         "Connection close should send pending ACKs"
@@ -1354,7 +1364,7 @@ fn migration() {
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
 
-    let client_stats_after_connect = pair.client_conn_mut(client_ch).stats();
+    let client_stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     pair.client.addr = SocketAddr::new(
         Ipv6Addr::LOCALHOST.into(),
@@ -1387,7 +1397,7 @@ fn migration() {
 
     // Assert that the client's response to the PATH_CHALLENGE was an IMMEDIATE_ACK, instead of a
     // second ping
-    let client_stats_after_migrate = pair.client_conn_mut(client_ch).stats();
+    let client_stats_after_migrate = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         client_stats_after_migrate.frame_tx.ping - client_stats_after_connect.frame_tx.ping,
         1
@@ -1951,7 +1961,7 @@ fn tail_loss_small_segment_size() {
     let (client_ch, server_ch) = pair.connect();
 
     // No datagrams frames received in the handshake.
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(server_stats.frame_rx.datagram, 0);
 
     const DGRAM_LEN: usize = 1000; // Below INITIAL_MTU after packet overhead.
@@ -1970,7 +1980,7 @@ fn tail_loss_small_segment_size() {
     pair.step();
 
     // Still no datagrams frames received by the server.
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(server_stats.frame_rx.datagram, 0);
 
     // Now we can send another batch of datagrams, so the PTO can send them instead of
@@ -1988,7 +1998,7 @@ fn tail_loss_small_segment_size() {
     pair.drive();
 
     // Finally the server should have received some datagrams.
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(server_stats.frame_rx.datagram, DGRAM_NUM);
 }
 
@@ -2434,7 +2444,7 @@ fn loss_probe_requests_immediate_ack() {
     let (client_ch, _) = pair.connect();
     pair.drive();
 
-    let stats_after_connect = pair.client_conn_mut(client_ch).stats();
+    let stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     // Lose a ping
     let default_mtu = mem::replace(&mut pair.mtu, 0);
@@ -2446,7 +2456,7 @@ fn loss_probe_requests_immediate_ack() {
     pair.drive();
 
     // Assert that two IMMEDIATE_ACKs were sent (two loss probes)
-    let stats_after_recovery = pair.client_conn_mut(client_ch).stats();
+    let stats_after_recovery = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_recovery.frame_tx.immediate_ack - stats_after_connect.frame_tx.immediate_ack,
         2
@@ -2666,7 +2676,7 @@ fn mtud_probes_include_immediate_ack() {
     let path_stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(path_stats.sent_plpmtud_probes, 4);
 
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     // Each probe contains a ping and an immediate ack
     assert_eq!(stats.frame_tx.ping, 4);
     assert_eq!(stats.frame_tx.immediate_ack, 4);
@@ -2728,7 +2738,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
     let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
     pair.drive();
 
-    let stats_after_connect = pair.client_conn_mut(client_ch).stats();
+    let stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     let start = pair.time;
     pair.client_conn_mut(client_ch).ping();
@@ -2739,7 +2749,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
     // Sanity check: the time hasn't advanced in the meantime)
     assert_eq!(pair.time, start);
 
-    let stats_after_ping = pair.client_conn_mut(client_ch).stats();
+    let stats_after_ping = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_ping.frame_tx.ping - stats_after_connect.frame_tx.ping,
         1
@@ -2751,7 +2761,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 
     pair.client.capture_inbound_packets = true;
     pair.drive();
-    let stats_after_drive = pair.client_conn_mut(client_ch).stats();
+    let stats_after_drive = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_drive.frame_rx.acks - stats_after_ping.frame_rx.acks,
         1
@@ -2797,14 +2807,24 @@ fn immediate_ack_triggers_ack() {
     let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
     pair.drive();
 
-    let acks_after_connect = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let acks_after_connect = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
 
     pair.client_conn_mut(client_ch).immediate_ack(PATH_ID);
     pair.drive_client(); // Send immediate ack
     pair.drive_server(); // Process immediate ack
     pair.drive_client(); // Give the client a chance to process the ack
 
-    let acks_after_ping = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let acks_after_ping = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
 
     assert_eq!(acks_after_ping - acks_after_connect, 1);
 }
@@ -2818,8 +2838,8 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
 
     let default_mtu = pair.mtu;
 
-    let client_stats_after_connect = pair.client_conn_mut(client_ch).stats();
-    let server_stats_after_connect = pair.server_conn_mut(server_ch).stats();
+    let client_stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
+    let server_stats_after_connect = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
 
     // Send a packet that won't arrive right away (it will be dropped and be re-sent later)
     pair.mtu = 0;
@@ -2827,7 +2847,8 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
     pair.drive_client();
 
     // Sanity check (ping sent, no ACK received)
-    let client_stats_after_first_ping = pair.client_conn_mut(client_ch).stats();
+    let client_stats_after_first_ping =
+        pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         client_stats_after_first_ping.frame_tx.ping - client_stats_after_connect.frame_tx.ping,
         1
@@ -2845,7 +2866,8 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
     pair.drive_client();
 
     // Client sanity check (ping sent, one ACK received)
-    let client_stats_after_second_ping = pair.client_conn_mut(client_ch).stats();
+    let client_stats_after_second_ping =
+        pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         client_stats_after_second_ping.frame_tx.ping - client_stats_after_connect.frame_tx.ping,
         2
@@ -2856,7 +2878,8 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
     );
 
     // Server checks (single ping received, ACK sent)
-    let server_stats_after_second_ping = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after_second_ping =
+        pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after_second_ping.frame_rx.ping - server_stats_after_connect.frame_rx.ping,
         1
@@ -2874,7 +2897,7 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
     pair.drive();
 
-    let stats_after_connect = pair.client_conn_mut(client_ch).stats();
+    let stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     let path_stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     let start = pair.time;
@@ -2891,7 +2914,7 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     // Sanity check: the time hasn't advanced in the meantime)
     assert_eq!(pair.time, start);
 
-    let stats_after_ping = pair.client_conn_mut(client_ch).stats();
+    let stats_after_ping = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     let path_stats_after_ping = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_ping.frame_tx.ping - stats_after_connect.frame_tx.ping,
@@ -2925,12 +2948,20 @@ fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle,
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
+            .path_stats(PATH_ID)
+            .unwrap()
             .frame_tx
             .ack_frequency,
         1
     );
-    assert_eq!(pair.client_conn_mut(client_ch).stats().frame_tx.ping, 0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path_stats(PATH_ID)
+            .unwrap()
+            .frame_tx
+            .ping,
+        0
+    );
     (pair, client_ch, server_ch)
 }
 
@@ -2955,9 +2986,9 @@ fn ack_frequency_ack_delayed_from_first_of_flight() {
 
     pair.time += Duration::from_millis(5);
     // Server: receive the first ping and send no ACK
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -2969,9 +3000,9 @@ fn ack_frequency_ack_delayed_from_first_of_flight() {
 
     // Server: receive the second and third pings and send no ACK
     pair.time += Duration::from_millis(10);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         2
@@ -2983,9 +3014,9 @@ fn ack_frequency_ack_delayed_from_first_of_flight() {
 
     // Server: Send an ACK after ACK delay expires
     pair.time += Duration::from_millis(20);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_tx.acks - server_stats_before.frame_tx.acks,
         1
@@ -3004,9 +3035,9 @@ fn ack_frequency_ack_sent_after_max_ack_delay() {
 
     // Server: receive the ping, send no ACK
     pair.time += pair.latency;
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3018,9 +3049,9 @@ fn ack_frequency_ack_sent_after_max_ack_delay() {
 
     // Server: send an ack after max_ack_delay has elapsed
     pair.time += max_ack_delay;
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         0
@@ -3052,9 +3083,9 @@ fn ack_frequency_ack_sent_after_packets_above_threshold() {
 
     // Server: receive the first ping, send no ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3066,9 +3097,9 @@ fn ack_frequency_ack_sent_after_packets_above_threshold() {
 
     // Server: receive the remaining pings, send ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         11
@@ -3107,9 +3138,9 @@ fn ack_frequency_ack_sent_after_reordered_packets_below_threshold() {
 
     // Server: receive first ping, send no ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3121,9 +3152,9 @@ fn ack_frequency_ack_sent_after_reordered_packets_below_threshold() {
 
     // Server: receive second ping, send no ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3159,9 +3190,9 @@ fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
 
     // Server: receive first ping, send no ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3173,9 +3204,9 @@ fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
 
     // Server: receive remaining ping, send ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3194,7 +3225,8 @@ fn ack_frequency_update_max_delay() {
     // Ack frequency was sent initially
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
+            .path_stats(PATH_ID)
+            .unwrap()
             .frame_rx
             .ack_frequency,
         1
@@ -3208,7 +3240,8 @@ fn ack_frequency_update_max_delay() {
     // No change in ACK frequency
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
+            .path_stats(PATH_ID)
+            .unwrap()
             .frame_rx
             .ack_frequency,
         1
@@ -3223,7 +3256,8 @@ fn ack_frequency_update_max_delay() {
     // ACK frequency updated
     assert!(
         pair.server_conn_mut(server_ch)
-            .stats()
+            .path_stats(PATH_ID)
+            .unwrap()
             .frame_rx
             .ack_frequency
             >= 2
@@ -3252,7 +3286,12 @@ fn pure_sender_voluntarily_acks() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
 
-    let receiver_acks_initial = pair.server_conn_mut(server_ch).stats().frame_rx.acks;
+    let receiver_acks_initial = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
 
     for _ in 0..100 {
         const MSG: &[u8] = b"hello";
@@ -3263,7 +3302,12 @@ fn pure_sender_voluntarily_acks() {
         assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), MSG);
     }
 
-    let receiver_acks_final = pair.server_conn_mut(server_ch).stats().frame_rx.acks;
+    let receiver_acks_final = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
     assert!(receiver_acks_final > receiver_acks_initial);
 }
 

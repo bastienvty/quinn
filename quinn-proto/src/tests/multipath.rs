@@ -120,8 +120,22 @@ fn path_acks() {
     let (mut pair, client_ch, _) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
     let client_conn = pair.client_conn_mut(client_ch);
-    assert!(client_conn.stats().frame_rx.path_acks > 0);
-    assert!(client_conn.stats().frame_tx.path_acks > 0);
+    assert!(
+        client_conn
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .frame_rx
+            .path_acks
+            > 0
+    );
+    assert!(
+        client_conn
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .frame_tx
+            .path_acks
+            > 0
+    );
 }
 
 #[test]
@@ -179,13 +193,19 @@ fn path_status() {
     );
     assert!(server_conn.poll().is_none());
 
-    let client_stats = pair.client_conn_mut(client_ch).stats();
+    let client_stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(client_stats.frame_tx.path_status_available, 1);
     assert_eq!(client_stats.frame_tx.path_status_backup, 1);
     assert_eq!(client_stats.frame_rx.path_status_available, 1);
     assert_eq!(client_stats.frame_rx.path_status_backup, 0);
 
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(server_stats.frame_tx.path_status_available, 1);
     assert_eq!(server_stats.frame_tx.path_status_backup, 0);
     assert_eq!(server_stats.frame_rx.path_status_available, 1);
@@ -225,7 +245,10 @@ fn max_path_id() {
 
     // Server should have sent 4 PATH_NEW_CONNECTION_ID frames because the first CID is emitted during handshake
     let mut server_new_cids = CidQueue::LEN as u64 - 1;
-    let stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.max_path_id, 0);
     assert_eq!(stats.frame_tx.path_new_connection_id, server_new_cids);
 
@@ -237,7 +260,10 @@ fn max_path_id() {
     pair.server_conn_mut(server_ch)
         .set_max_path_id(Instant::now(), MAX_ADD_PATHS);
     pair.drive();
-    let stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
 
     // Server should have sent MAX_PATH_ID and new CIDs
     server_new_cids += (MAX_ADD_PATHS as u64) * CidQueue::LEN as u64;
@@ -252,7 +278,10 @@ fn max_path_id() {
     pair.client_conn_mut(client_ch)
         .set_max_path_id(Instant::now(), MAX_ADD_PATHS + 1);
     pair.drive();
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
 
     // Server and client should not have sent any new CIDs
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -275,7 +304,10 @@ fn paths_blocked() {
     pair.drive();
 
     // Client should have sent a PATHS_BLOCKED frame that the server ignores
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 1);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
 
@@ -285,7 +317,7 @@ fn paths_blocked() {
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.stats();
+    let stats = server_conn.path_stats(PathId::INITIAL).unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 1);
 
@@ -300,7 +332,10 @@ fn paths_blocked() {
 
     // Client should have sent a PATHS_BLOCKED frame that the server ignores
     // with a MAX_PATH_ID frame that does not trigger new CIDs as server's max is still 0
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 2);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -312,7 +347,7 @@ fn paths_blocked() {
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.stats();
+    let stats = server_conn.path_stats(PathId::INITIAL).unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 2);
     assert_eq!(stats.frame_tx.max_path_id, 0);
@@ -333,12 +368,18 @@ fn paths_blocked() {
     pair.drive();
 
     // Client should have not sent any PATHS_BLOCKED frame as the blockage comes from itself
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 2);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
     assert_eq!(stats.frame_tx.max_path_id, 1);
     assert_eq!(stats.frame_rx.max_path_id, 1);
-    let stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 2);
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -369,14 +410,16 @@ fn path_cids_blocked() {
     // The server will issue an entire batch of CIDs for the path.
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
+            .path_stats(PathId::INITIAL)
+            .unwrap()
             .frame_tx
             .path_cids_blocked,
         1
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
+            .path_stats(PathId::INITIAL)
+            .unwrap()
             .frame_rx
             .path_cids_blocked,
         1
@@ -389,7 +432,10 @@ fn cid_initial_issued() {
     const ACTIVE_CID_LIMIT: u64 = CidQueue::LEN as _;
     let (mut pair, client_ch, _server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
-    let client_stats = pair.client_conn_mut(client_ch).stats();
+    let client_stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
 
     // Peers do not send NEW_CONNECTION_ID frames when multipath is enabled
     assert_eq!(client_stats.frame_tx.new_connection_id, 0);
@@ -489,7 +535,10 @@ fn cid_rotation() {
     // Decrement by 1 because only complete rounds are counted
     round -= 1;
 
-    let stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     dbg!(&stats);
 
     // Peers should never send any NEW_CONNECTION_ID or RETIRE_CONNECTION_ID frames when multipath is enabled.
@@ -690,13 +739,13 @@ fn path_abandon_unconfirmed() {
 #[test]
 fn close_path() {
     let _guard = subscribe();
-    const PATH_ID: PathId = PathId(0);
+    const PATH_CLOSE: PathId = PathId(0);
 
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
-    let _path_id = pair
+    let path_one = pair
         .client_conn_mut(client_ch)
         .open_path(client_addr, server_addr, Instant::now())
         .unwrap();
@@ -704,16 +753,16 @@ fn close_path() {
 
     let client_conn = pair.client_conn_mut(client_ch);
     client_conn.poll().unwrap(); // Validated
-    assert!(client_conn.close_path(Instant::now(), PATH_ID).is_ok());
+    assert!(client_conn.close_path(Instant::now(), PATH_CLOSE).is_ok());
     pair.drive();
     let client_conn = pair.client_conn_mut(client_ch);
     assert_matches!(
         client_conn.poll().unwrap(),
-        Event::Path(PathEvent::Closed { id, error_code: TransportErrorCode::APPLICATION_ABANDON_PATH }) if id == PATH_ID
+        Event::Path(PathEvent::Closed { id, error_code: TransportErrorCode::APPLICATION_ABANDON_PATH }) if id == PATH_CLOSE
     );
     assert_matches!(
         client_conn.poll().unwrap(),
-        Event::Path(PathEvent::Abandoned { id, .. }) if id == PATH_ID
+        Event::Path(PathEvent::Abandoned { id, .. }) if id == PATH_CLOSE
     );
     assert!(client_conn.poll().is_none());
 
@@ -721,15 +770,15 @@ fn close_path() {
     server_conn.poll().unwrap(); // Opened
     server_conn.poll().unwrap(); // Validated
     assert_matches!(server_conn.poll().unwrap(),
-        Event::Path(PathEvent::Closed { id, error_code: TransportErrorCode::APPLICATION_ABANDON_PATH }) if id == PATH_ID
+        Event::Path(PathEvent::Closed { id, error_code: TransportErrorCode::APPLICATION_ABANDON_PATH }) if id == PATH_CLOSE
     );
     assert_matches!(
         server_conn.poll().unwrap(),
-        Event::Path(PathEvent::Abandoned { id, .. }) if id == PATH_ID
+        Event::Path(PathEvent::Abandoned { id, .. }) if id == PATH_CLOSE
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.stats();
+    let stats = server_conn.path_stats(path_one).unwrap();
     assert_eq!(stats.frame_tx.path_abandon, 1);
     assert_eq!(stats.frame_rx.path_abandon, 1);
 }
