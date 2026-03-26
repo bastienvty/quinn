@@ -1253,6 +1253,17 @@ impl Connection {
                         .pending_acks
                         .on_max_ack_delay_timeout()
                 }
+                Timer::BlackHoleDetection => {
+                    if self.path.mtud.confirm_black_hole(now) {
+                        self.stats.path.black_holes_detected += 1;
+                        self.path
+                            .congestion
+                            .on_mtu_update(self.path.mtud.current_mtu());
+                        if let Some(max_datagram_size) = self.datagrams().max_size() {
+                            self.datagrams.drop_oversized(max_datagram_size);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1534,6 +1545,7 @@ impl Connection {
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
+                self.sync_black_hole_timer();
                 if mtu_updated {
                     self.path
                         .congestion
@@ -1850,15 +1862,8 @@ impl Connection {
                 self.path.mtud.on_non_probe_lost(packet, info.size);
             }
 
-            if self.path.mtud.black_hole_detected(now) {
-                self.stats.path.black_holes_detected += 1;
-                self.path
-                    .congestion
-                    .on_mtu_update(self.path.mtud.current_mtu());
-                if let Some(max_datagram_size) = self.datagrams().max_size() {
-                    self.datagrams.drop_oversized(max_datagram_size);
-                }
-            }
+            self.path.mtud.black_hole_detected(now, self.path.rtt.get());
+            self.sync_black_hole_timer();
 
             // Don't apply congestion penalty for lost ack-only packets
             let lost_ack_eliciting = old_bytes_in_flight != self.path.in_flight.bytes;
@@ -3912,6 +3917,13 @@ impl Connection {
     /// Set the dscp to use for packets sent by this connection
     pub fn set_dscp(&mut self, dscp: Option<u8>) {
         self.dscp = dscp;
+    }
+
+    fn sync_black_hole_timer(&mut self) {
+        match self.path.mtud.black_hole_detection_timeout() {
+            Some(t) => self.timers.set(Timer::BlackHoleDetection, t),
+            None => self.timers.stop(Timer::BlackHoleDetection),
+        }
     }
 }
 
