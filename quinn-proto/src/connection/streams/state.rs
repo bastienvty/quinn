@@ -610,13 +610,18 @@ impl StreamsState {
     }
 
     #[cfg(test)]
-    fn write_frames_for_test(&mut self, capacity: usize, fair: bool) -> frame::StreamMetaVec {
+    fn write_frames_for_test(
+        &mut self,
+        path_id: PathId,
+        capacity: usize,
+        fair: bool,
+    ) -> frame::StreamMetaVec {
         let buf = &mut Vec::with_capacity(capacity);
         let mut tbuf = crate::connection::TransmitBuf::new(buf, std::num::NonZeroUsize::MIN, 1_200);
         tbuf.start_new_datagram_with_size(capacity);
         let builder = &mut PacketBuilder::simple_data_buf(&mut tbuf);
         let stats = &mut FrameStats::default();
-        self.write_stream_frames(builder, PathId::INITIAL, fair, stats);
+        self.write_stream_frames(builder, path_id, fair, stats);
         builder.sent_frames().stream_frames.clone()
     }
 
@@ -1028,7 +1033,7 @@ mod tests {
     use bytes::Bytes;
     use rustc_hash::FxHashSet;
 
-    const PATH_ID: PathId = PathId(0);
+    const PATH_ID: PathId = PathId::INITIAL;
 
     fn make(side: Side) -> StreamsState {
         StreamsState::new(
@@ -1429,7 +1434,7 @@ mod tests {
         high.set_priority(1).unwrap();
         high.write(b"high").unwrap();
 
-        let meta = server.write_frames_for_test(40, true);
+        let meta = server.write_frames_for_test(PATH_ID, 40, true);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
         assert_eq!(meta[2].id, id_low);
@@ -1490,7 +1495,7 @@ mod tests {
         };
         high.set_priority(-1).unwrap();
 
-        let meta = server.write_frames_for_test(40, true);
+        let meta = server.write_frames_for_test(PATH_ID, 40, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_high);
 
@@ -1498,7 +1503,7 @@ mod tests {
         assert_eq!(server.pending_streams_count(), 2);
 
         // Send the remaining data. The initial mid priority one should go first now
-        let meta = server.write_frames_for_test(1000 - 40, true);
+        let meta = server.write_frames_for_test(PATH_ID, 1000 - 40, true);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
@@ -1560,7 +1565,7 @@ mod tests {
 
             // loop until all the streams are written
             loop {
-                let meta = server.write_frames_for_test(40, fair);
+                let meta = server.write_frames_for_test(PATH_ID, 40, fair);
                 if meta.is_empty() {
                     break;
                 }
@@ -1631,7 +1636,7 @@ mod tests {
         let mut metas = vec![];
 
         // Write the first chunk of stream_a
-        let meta = server.write_frames_for_test(40, false);
+        let meta = server.write_frames_for_test(PATH_ID, 40, false);
         assert!(!meta.is_empty());
         metas.extend(meta);
 
@@ -1648,7 +1653,7 @@ mod tests {
 
         // loop until all the streams are written
         loop {
-            let meta = server.write_frames_for_test(40, false);
+            let meta = server.write_frames_for_test(PATH_ID, 40, false);
             if meta.is_empty() {
                 break;
             }
@@ -2145,5 +2150,82 @@ mod tests {
         // Assert that only `smaller_send_window` bytes are accepted
         assert_eq!(stream.write(&data), Ok(smaller_send_window as usize));
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
+    }
+
+    #[test]
+    fn path_stream_pinning() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 3u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        server.promote_send(PathId(1));
+        server.new_path(PathId(1));
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        // No pin so all paths are used
+        let no_pin: FxHashSet<PathId> = [].into_iter().collect();
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+            paths: &no_pin,
+        };
+        stream.write(&[0u8; 200]).unwrap();
+
+        // Stream should be queued on all paths
+        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+
+        let meta = server.write_frames_for_test(PathId(1), 100, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+
+        // Pin to path 0
+        let pin_0: FxHashSet<PathId> = [PathId(0)].into_iter().collect();
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+            paths: &pin_0,
+        };
+        stream.update_paths().unwrap();
+
+        // stream still in pending queues but will only be sent on path 0
+        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+
+        // no duplicate
+        assert_eq!(
+            server
+                .pending
+                .get(PathId(0))
+                .unwrap()
+                .iter()
+                .filter(|s| s.id == id)
+                .count(),
+            1
+        );
+
+        // trying to write on path 1 for stream will fail/drop it from the queue
+        let meta = server.write_frames_for_test(PathId(1), 100, true);
+        assert!(meta.is_empty());
+        let meta = server.write_frames_for_test(PathId(0), 100, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+
+        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
     }
 }
