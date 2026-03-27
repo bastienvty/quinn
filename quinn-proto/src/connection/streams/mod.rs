@@ -407,6 +407,33 @@ impl<'a> SendStream<'a> {
             .ok_or(ClosedStream { _private: () })?;
 
         stream.allowed_paths.clone_from(self.paths);
+
+        // If the stream already has buffered data, eagerly enqueue it on the newly
+        // allowed paths so it becomes schedulable there immediately. We use
+        // `contains` to avoid inserting duplicates (O(n) scan, acceptable because
+        // the pending queue is small and `set_paths` is infrequent).
+        //
+        // Stale entries that remain in old paths' queues (paths the stream is no
+        // longer pinned to) are harmless: `write_stream_frames` checks
+        // `allowed_paths` on pop and discards mismatches.
+        if stream.is_pending() {
+            let priority = stream.priority;
+            if self.paths.is_empty() {
+                self.state.pending.iter_mut().for_each(|(_, p)| {
+                    if !p.contains(self.id) {
+                        p.push_pending(self.id, priority);
+                    }
+                });
+            } else {
+                for path in self.paths.iter() {
+                    self.state.pending.get_mut(*path).map(|p| {
+                        if !p.contains(self.id) {
+                            p.push_pending(self.id, priority);
+                        }
+                    });
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -479,6 +506,11 @@ impl PendingStreamsQueue {
 
     fn iter(&self) -> impl Iterator<Item = &PendingStream> {
         self.next.iter().chain(self.streams.iter())
+    }
+
+    /// Whether the queue contains an entry for the given stream
+    fn contains(&self, id: StreamId) -> bool {
+        self.next.as_ref().is_some_and(|s| s.id == id) || self.streams.iter().any(|s| s.id == id)
     }
 
     #[cfg(test)]

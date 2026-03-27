@@ -594,11 +594,11 @@ impl<'a> Transmitter<'a> {
             if self.conn.peer_supports_ack_frequency() {
                 builder.write_frame(frame::ImmediateAck, &mut stats.frame_tx);
             }
+            self.conn.paths.get_mut(path_id)?.stats = stats;
 
             builder.finish_and_track(self.now, self.conn, PadDatagram::ToSize(probe_size));
 
-            stats.sent_plpmtud_probes += 1;
-            self.conn.paths.get_mut(path_id)?.stats = stats;
+            self.conn.paths.get_mut(path_id)?.stats.sent_plpmtud_probes += 1;
         }
 
         self.conn
