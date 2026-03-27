@@ -60,9 +60,9 @@ impl<'a> DatagramBuilder<'a> {
 
     /// Start a new datagram in the GSO batch
     ///
-    /// If `loss_probe` is true, the datagram size is clamped to
-    /// `min(INITIAL_MTU, segment_size)` so loss probes can get through even if
-    /// the path MTU has shrunk.
+    /// When `kind` is [`DatagramKind::LossProbe`], the datagram size is clamped
+    /// to `min(INITIAL_MTU, segment_size)` so loss probes can get through even
+    /// if the path MTU has shrunk.
     pub(super) fn start_new_datagram(&mut self, kind: DatagramKind) {
         match kind {
             DatagramKind::Normal => self.buf.start_new_datagram(),
@@ -618,6 +618,14 @@ impl std::ops::BitOrAssign for PadDatagram {
 impl std::ops::BitOr for PadDatagram {
     type Output = Self;
 
+    /// Combine two padding requirements, picking the strictest.
+    ///
+    /// `ToSegmentSize` always wins over `ToMinMtu` because in QUIC the segment size
+    /// (path MTU) is guaranteed to be >= 1200 bytes (`MIN_INITIAL_SIZE`):
+    /// - The `min_mtu` config is clamped to `INITIAL_MTU` (1200).
+    /// - After GSO segment-size clipping (`TransmitBuf::new_datagram_inner`),
+    ///   `ToMinMtu` can only appear on the first datagram in a batch (Initial epoch),
+    ///   where segment size still equals the original MTU.
     fn bitor(self, rhs: Self) -> Self::Output {
         match (self, rhs) {
             (Self::No, rhs) | (rhs, Self::No) => rhs,
