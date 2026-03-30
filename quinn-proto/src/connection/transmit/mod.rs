@@ -277,7 +277,7 @@ impl<'a> Transmitter<'a> {
                 builder.coalesce_allowed = true;
             }
 
-            builder.assert_coalesce_space();
+            builder.debug_assert_coalesce_space();
 
             //
             // From here on, we've determined that a packet will definitely be sent.
@@ -640,7 +640,7 @@ impl<'a> Transmitter<'a> {
             }
 
             // Check if we can coalesce another packet
-            builder.assert_coalesce_space();
+            builder.debug_assert_coalesce_space();
 
             builder.epoch_pad(epoch, false, self.conn);
 
@@ -976,6 +976,8 @@ impl<'a> Transmitter<'a> {
             };
             builder.write_frame(frame, &mut stats);
 
+            // Handle any potential in-transit packets: wait at least 3 PTOs before dropping the path.
+            // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-21#spurious-stateless-reset
             self.conn.timers.set(
                 Timer::PerPath(path_id, PathTimer::AbandonConfirm),
                 now + 3 * self.conn.pto_max_path(Epoch::Data),
@@ -1157,19 +1159,20 @@ impl<'a> Transmitter<'a> {
             }
 
             // MAX_PATH_ID
-            if space.pending.max_path_id && builder.frame_space_remaining() > path_id_size_bound {
+            if space.pending.max_path_id && builder.frame_space_remaining() > frame::MP_SIZE_BOUND {
                 space.pending.max_path_id = false;
                 builder.write_frame(frame::MaxPathId(self.conn.local_max_path_id), &mut stats);
             }
 
             // PATHS_BLOCKED
-            if space.pending.paths_blocked && builder.frame_space_remaining() > path_id_size_bound {
+            if space.pending.paths_blocked && builder.frame_space_remaining() > frame::MP_SIZE_BOUND
+            {
                 space.pending.paths_blocked = false;
                 builder.write_frame(frame::PathsBlocked(self.conn.rem_max_path_id), &mut stats);
             }
 
             // PATH_CIDS_BLOCKED
-            while builder.frame_space_remaining() > path_id_size_bound + 8 {
+            while builder.frame_space_remaining() > frame::PathCidsBlocked::SIZE_BOUND {
                 let blocked_path_id = match space.pending.path_cids_blocked.iter().next() {
                     Some(x) => *x,
                     None => break,
@@ -1559,6 +1562,7 @@ impl<'a> Transmitter<'a> {
         let pn = path.pns(Epoch::Data).peek();
         let frame_space_1rtt =
             packet_size.saturating_sub(self.conn.predict_1rtt_overhead(Some((pn, path_id))));
+
         if self.conn.spaces[epoch].crypto.is_none()
             && (epoch != Epoch::Data
                 || self.conn.zero_rtt_crypto.is_none()
@@ -1584,6 +1588,7 @@ impl<'a> Transmitter<'a> {
                 path_exclusive,
             }
         };
+
         if epoch == Epoch::Data {
             can_send |= self.can_send_1rtt(path_id, frame_space_1rtt, is_backup);
         }

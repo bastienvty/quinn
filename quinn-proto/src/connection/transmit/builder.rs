@@ -122,7 +122,7 @@ impl<'a> DatagramBuilder<'a> {
     }
 
     /// Assert that coalesced packets have enough space
-    pub(super) fn assert_coalesce_space(&self) {
+    pub(super) fn debug_assert_coalesce_space(&self) {
         if self.buf.datagram_start_offset() < self.buf.len() {
             debug_assert!(self.buf.remaining_mut() >= MIN_PACKET_SPACE);
         }

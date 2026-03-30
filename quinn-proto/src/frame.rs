@@ -1249,8 +1249,8 @@ impl Encodable for ImmediateAck {
     }
 }
 
-// VarInt as 0x15228cXX (4) + 8 bytes for PathId
-pub(crate) const MP_SIZE_BOUND: usize = 4 + 8;
+// VarInt as 0x3e75-0x3e7c (2) + 8 bytes for PathId
+pub(crate) const MP_SIZE_BOUND: usize = 2 + 8;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, derive_more::Display)]
 #[display("PATH_ABANDON path_id: {} with error code: {:?}", path_id, error_code)]
@@ -1392,6 +1392,10 @@ impl Encodable for PathCidsBlocked {
         buf.write(self.path_id);
         buf.write_var(self.next_sequence);
     }
+}
+
+impl FrameStruct for PathCidsBlocked {
+    const SIZE_BOUND: usize = MP_SIZE_BOUND + 8;
 }
 
 pub(crate) struct Iter {
