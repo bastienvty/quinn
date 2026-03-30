@@ -129,6 +129,7 @@ impl MtuDiscovery {
             trace!(current_mtu = self.current_mtu, "new MTU detected");
 
             self.black_hole_detector.on_probe_acked(pn, len);
+            self.detection_timer = None;
             true
         } else {
             if self.black_hole_detector.on_non_probe_acked(pn, len) {
@@ -170,7 +171,6 @@ impl MtuDiscovery {
     ///
     /// Always returns `false`. The verdict is delivered via [`MtuDiscovery::confirm_black_hole`]
     /// when the timer fires.
-    // TODO(annen): since the purpose of this function changed, how we should call it?
     pub(crate) fn black_hole_detected(&mut self, now: Instant, rtt: Duration) -> bool {
         if !self.black_hole_detector.finish_and_check() {
             return false;
@@ -411,7 +411,7 @@ impl SearchState {
 /// minimum MTU or (b) smaller than a more recent acknowledged packet, because such a burst could be
 /// fully explained by a reduction in MTU.
 ///
-/// When the number of suspicious loss bursts exceeds [`BlackHoleDetector::black_hole_threshold`], we judge the
+/// When the number of suspicious loss bursts exceeds the black hole threshold, we judge the
 /// evidence for an MTU black hole to be sufficient.
 #[derive(Clone)]
 struct BlackHoleDetector {
