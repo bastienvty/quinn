@@ -1280,6 +1280,6 @@ fn datagram_send_on_path() {
     assert_matches!(
         pair.client_datagrams(client_ch)
             .send_on_path(PathId(0xFF), b"nope".as_ref().into(), false),
-        Err(SendDatagramError::UnsupportedByPath)
+        Err(SendDatagramError::PathNotFound)
     );
 }

@@ -465,7 +465,7 @@ impl Connection {
                 UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
                 Disabled => SendDatagramError::Disabled,
                 TooLarge => SendDatagramError::TooLarge,
-                UnsupportedByPath => SendDatagramError::UnsupportedByPath,
+                PathNotFound => SendDatagramError::PathNotFound,
             }),
         }
     }
@@ -1130,7 +1130,7 @@ impl Future for SendDatagram<'_> {
                 UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
                 Disabled => SendDatagramError::Disabled,
                 TooLarge => SendDatagramError::TooLarge,
-                UnsupportedByPath => SendDatagramError::UnsupportedByPath,
+                PathNotFound => SendDatagramError::PathNotFound,
             })),
         }
     }
@@ -1862,9 +1862,9 @@ pub enum SendDatagramError {
     /// The connection was lost
     #[error("connection lost")]
     ConnectionLost(#[from] ConnectionError),
-    /// The path specified does not support datagrams or is not active
-    #[error("path does not support datagrams")]
-    UnsupportedByPath,
+    /// The path specified does not exist or is not active yet
+    #[error("path not found")]
+    PathNotFound,
 }
 
 /// The maximum amount of datagrams which will be produced in a single `drive_transmit` call

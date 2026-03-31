@@ -1309,6 +1309,7 @@ impl<'a> Transmitter<'a> {
                 &mut stats,
             );
         }
+        // safe: the path must exist to populate a packet and was checked at the start + is never removed while populating
         self.conn.paths.get_mut(path_id).unwrap().stats.frame_tx = stats;
     }
 

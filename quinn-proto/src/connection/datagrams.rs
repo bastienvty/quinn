@@ -35,18 +35,18 @@ impl Datagrams<'_> {
     /// Queue an unreliable, unordered datagram for transmission on a specific path
     ///
     /// Like [`send`](Self::send), but the datagram will only be sent on the specified `path_id`.
-    /// Returns [`SendDatagramError::UnsupportedByPath`] if the path does not exist.
+    /// Returns [`SendDatagramError::PathNotFound`] if the path does not exist.
     pub fn send_on_path(
         &mut self,
         path_id: PathId,
         data: Bytes,
         drop: bool,
     ) -> Result<(), SendDatagramError> {
-        if self.conn.datagrams.outgoing.get(path_id).is_none() {
-            return Err(SendDatagramError::UnsupportedByPath);
-        }
         if self.conn.config.datagram_receive_buffer_size.is_none() {
             return Err(SendDatagramError::Disabled);
+        }
+        if self.conn.datagrams.outgoing.get(path_id).is_none() {
+            return Err(SendDatagramError::PathNotFound);
         }
         let max = self
             .max_size(None)
@@ -309,7 +309,7 @@ pub enum SendDatagramError {
     /// Send would block
     #[error("datagram send blocked")]
     Blocked(Bytes),
-    /// The path specified does not support datagrams or is not active
-    #[error("path does not support datagrams")]
-    UnsupportedByPath,
+    /// The path specified by the caller does not exist or is not currently active
+    #[error("path not found")]
+    PathNotFound,
 }

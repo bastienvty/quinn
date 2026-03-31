@@ -428,11 +428,6 @@ impl StreamsState {
             .unwrap_or(0)
     }
 
-    #[allow(unused)] // TODO(@bastienvty): use when pinning
-    pub(crate) fn stream_pending_bytes(&self, id: StreamId) -> Option<usize> {
-        self.send.get(&id)?.as_ref().map(|s| s.pending.len())
-    }
-
     pub(in crate::connection) fn write_control_frames(
         &mut self,
         builder: &mut PacketBuilder,

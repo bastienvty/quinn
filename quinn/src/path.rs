@@ -238,7 +238,7 @@ impl Path {
                 UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
                 Disabled => SendDatagramError::Disabled,
                 TooLarge => SendDatagramError::TooLarge,
-                UnsupportedByPath => SendDatagramError::UnsupportedByPath,
+                PathNotFound => SendDatagramError::PathNotFound,
             }),
         }
     }
