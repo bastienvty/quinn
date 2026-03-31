@@ -54,12 +54,22 @@ impl MtuDiscovery {
     }
 
     fn with_state(current_mtu: u16, min_mtu: u16, state: Option<EnabledMtuDiscovery>) -> Self {
-        let black_hole_threshold = state
-            .as_ref()
-            .map_or(3, |mtud| mtud.config.black_hole_threshold);
+        let MtuDiscoveryConfig {
+            black_hole_threshold: default_black_hole_threshold,
+            black_hole_detection_delay: default_black_hole_detection_delay,
+            ..
+        } = MtuDiscoveryConfig::default();
+
+        let black_hole_threshold = state.as_ref().map_or(default_black_hole_threshold, |mtud| {
+            mtud.config.black_hole_threshold
+        });
+
         let detection_delay = state
             .as_ref()
-            .map_or(1.5, |s| s.config.black_hole_detection_delay);
+            .map_or(default_black_hole_detection_delay, |s| {
+                s.config.black_hole_detection_delay
+            });
+
         Self {
             current_mtu,
             state,
@@ -76,11 +86,18 @@ impl MtuDiscovery {
             self.on_peer_max_udp_payload_size_received(state.peer_max_udp_payload_size);
         }
 
+        let MtuDiscoveryConfig {
+            black_hole_threshold: default_black_hole_threshold,
+            ..
+        } = MtuDiscoveryConfig::default();
+
         self.black_hole_detector = BlackHoleDetector::new(
             min_mtu,
             self.state
                 .as_ref()
-                .map_or(3, |mtud| mtud.config.black_hole_threshold),
+                .map_or(default_black_hole_threshold, |mtud| {
+                    mtud.config.black_hole_threshold
+                }),
         );
         self.detection_timer = None;
     }
