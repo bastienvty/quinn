@@ -45,6 +45,8 @@ recv-ts = []
 # Enable hotpath profiling
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+# Expose internals for benchmarking
+bench = []
 
 [dependencies]
 arbitrary = { workspace = true, optional = true }
@@ -94,6 +96,12 @@ rcgen = { workspace = true }
 tracing-subscriber = { workspace = true }
 lazy_static = "1"
 wasm-bindgen-test = { workspace = true }
+criterion = { version = "0.8", default-features = false }
+
+[[bench]]
+name = "timer"
+harness = false
+required-features = ["bench"]
 
 [lints.rust]
 # https://rust-fuzz.github.io/book/cargo-fuzz/guide.html#cfgfuzzing

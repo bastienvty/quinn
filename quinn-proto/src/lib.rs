@@ -107,6 +107,12 @@ pub(crate) use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(crate) use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Helpers for benchmarking internals
+#[cfg(feature = "bench")]
+pub mod bench {
+    pub use crate::connection::timer::bench_helpers::*;
+}
+
 #[cfg(fuzzing)]
 pub mod fuzzing {
     pub use crate::connection::{Retransmits, State as ConnectionState, StreamsState};

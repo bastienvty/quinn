@@ -368,6 +368,60 @@ where
     }
 }
 
+/// Helpers for benchmarking timer internals from outside the crate
+#[cfg(feature = "bench")]
+#[allow(unreachable_pub)]
+pub mod bench_helpers {
+    use super::*;
+    use crate::Instant;
+
+    /// Opaque wrapper around [`TimerTable`] for use in benchmarks
+    #[derive(Clone)]
+    pub struct BenchTimerTable(TimerTable);
+
+    /// Creates a [`BenchTimerTable`] populated with `num_paths` paths, each with all path timers
+    /// set at staggered offsets from `base`. Connection timers are also all set.
+    pub fn populated_timer_table(base: Instant, num_paths: usize) -> BenchTimerTable {
+        use std::time::Duration;
+
+        let mut table = TimerTable::default();
+        for (i, timer) in ConnTimer::VALUES.iter().enumerate() {
+            table.set(
+                Timer::Conn(*timer),
+                base + Duration::from_millis((i as u64 + 1) * 10),
+            );
+        }
+        for p in 0..num_paths {
+            let path_id = PathId(p as u32);
+            for (i, timer) in PathTimer::VALUES.iter().enumerate() {
+                table.set(
+                    Timer::PerPath(path_id, *timer),
+                    base + Duration::from_millis((p as u64 * 100) + (i as u64 + 1) * 10),
+                );
+            }
+        }
+        BenchTimerTable(table)
+    }
+
+    /// Calls [`TimerTable::peek`]
+    pub fn peek(table: &BenchTimerTable) -> Option<Instant> {
+        table.0.peek()
+    }
+
+    /// Calls [`TimerTable::set`]
+    pub fn set(table: &mut BenchTimerTable, path: u32, timer_idx: usize, time: Instant) {
+        table.0.set(
+            Timer::PerPath(PathId(path), PathTimer::VALUES[timer_idx]),
+            time,
+        );
+    }
+
+    /// Calls [`TimerTable::expire_before`]
+    pub fn expire_before(table: &mut BenchTimerTable, now: Instant) {
+        table.0.expire_before(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

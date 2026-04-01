@@ -82,6 +82,10 @@ pub use streams::{
     ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
+#[cfg(feature = "bench")]
+#[allow(unreachable_pub)]
+pub mod timer;
+#[cfg(not(feature = "bench"))]
 mod timer;
 use timer::{ConnTimer, PathTimer, Timer, TimerTable};
 
