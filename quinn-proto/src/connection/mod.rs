@@ -1163,6 +1163,9 @@ impl Connection {
     }
 
     /// Sets the local address of a path
+    ///
+    /// The caller is responsible for ensuring that `local` is a valid address on the host (e.g. by
+    /// binding a UDP socket to it first).
     pub fn set_path_local_address(
         &mut self,
         path_id: PathId,
@@ -1171,7 +1174,6 @@ impl Connection {
         if !self.multipath_enabled() {
             return Err(PathError::MultipathNotNegotiated);
         }
-        // TODO(@bastienvty): handle conversion errors better
         let path = self.paths.get_mut(path_id).ok_or(PathError::NotFound)?;
         path.data
             .active_mut()
@@ -1413,6 +1415,7 @@ impl Connection {
         let mut next_ts = timestamps.next();
 
         // Take sent_packets temporarily to break the borrow conflict without heap-allocating a Vec
+        // TODO(@bastienvty): allocate an empty SortedIndexBuffer, find a better way to break borrow conflict
         let mut sent_packets = mem::take(&mut pns.sent_packets);
 
         for packet in newly_acked.elts() {

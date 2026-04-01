@@ -1883,5 +1883,4 @@ impl SentFrames {
 
 // The exact threshold is a bit arbitrary and might benefit from further tuning, though there's
 // no universally optimal value.
-// TODO: make it configurable
 const MAX_PADDING: usize = 32;

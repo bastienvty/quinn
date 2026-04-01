@@ -98,6 +98,8 @@ impl PathTimerTable {
 /// Keeps track of the nearest timeout for each `Timer`
 ///
 /// The [`TimerTable`] is advanced with [`TimerTable::expire_before`].
+// TODO(@bastienvty): consider sorting timers by expiry or caching the nearest timeout in an
+// Option to avoid iterating all timers on every peek
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TimerTable {
     generic: [Option<Instant>; ConnTimer::VALUES.len()],
