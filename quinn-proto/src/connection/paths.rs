@@ -1378,6 +1378,9 @@ pub enum PathError {
     /// The path is pending validation, or has not yet begin its opening
     #[error("pending")]
     Pending,
+    /// The peer has disabled active migration to its handshake address
+    #[error("active migration disabled")]
+    ActiveMigrationDisabled,
 }
 
 /// Errors triggered when the max path ID is reached

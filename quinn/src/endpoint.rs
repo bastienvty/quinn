@@ -36,7 +36,7 @@ use crate::{
     connection::Connecting, incoming::Incoming, work_limiter::WorkLimiter,
 };
 
-/// Wrapper around Arc<dyn AsyncUdpSocket> that implements Hash and Eq based on pointer equality
+/// Wrapper around `Arc<dyn AsyncUdpSocket>` that implements Hash and Eq based on pointer equality
 #[derive(Debug, Clone)]
 pub(crate) struct SocketWrapper(pub(crate) Arc<dyn AsyncUdpSocket>);
 
@@ -767,6 +767,8 @@ impl EndpointInner {
 
 #[derive(Debug)]
 pub(crate) struct State {
+    // TODO(@bastienvty): indexset for deterministic rotation order?
+    // https://crates.io/crates/indexset
     sockets: FxHashSet<SocketWrapper>,
     inner: proto::Endpoint,
     recv_state: RecvState,
@@ -790,14 +792,14 @@ pub(crate) struct Shared {
 
 impl State {
     fn drive_recv(&mut self, cx: &mut Context, now: Instant) -> Result<bool, io::Error> {
-        let mut idx = self.socket_rotation_idx;
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
 
         let mut keep_going = false;
 
+        let start = self.socket_rotation_idx;
         for i in 0..self.sockets.len() {
-            idx = (idx + i) % self.sockets.len();
+            let idx = (start + i) % self.sockets.len();
             // safe: will always be Some as idx is in range
             let socket = self.sockets.iter().nth(idx).unwrap();
             let poll_res = self.recv_state.poll_socket(
@@ -809,10 +811,10 @@ impl State {
             )?;
             keep_going |= poll_res;
             if poll_res {
+                self.socket_rotation_idx = (idx + 1) % self.sockets.len();
                 break;
             }
         }
-        self.socket_rotation_idx = (idx + 1) % self.sockets.len();
 
         self.recv_state.recv_limiter.finish_cycle(get_time);
 

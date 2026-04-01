@@ -1219,7 +1219,7 @@ impl SocketRegistry {
     ) -> io::Result<SocketWrapper> {
         // Check if we have an available socket at this address
         if let Some(socket) = self.available.remove(&addr) {
-            self.active.insert(path_id, socket.clone());
+            self.assign(path_id, socket.clone());
             return Ok(socket);
         }
 
@@ -1232,7 +1232,7 @@ impl SocketRegistry {
             .cloned();
 
         if let Some(socket) = existing_socket {
-            self.active.insert(path_id, socket.clone());
+            self.assign(path_id, socket.clone());
             return Ok(socket);
         }
 
@@ -1760,12 +1760,12 @@ impl State {
         if let Some(x) = self.on_handshake_data.take() {
             let _ = x.send(());
         }
-        if let Some((_, x)) = self.pending_path_validations.drain().next() {
+        self.pending_path_validations.drain().for_each(|(_, x)| {
             let _ = x.send(Err(PathError::ValidationFailed));
-        }
-        if let Some((_, x)) = self.pending_path_closes.drain().next() {
+        });
+        self.pending_path_closes.drain().for_each(|(_, x)| {
             let _ = x.send(Err(ClosePathError::AlreadyClosed));
-        }
+        });
         wake_all(&mut self.blocked_writers);
         wake_all(&mut self.blocked_readers);
         shared.stream_budget_available[Dir::Uni as usize].notify_waiters();

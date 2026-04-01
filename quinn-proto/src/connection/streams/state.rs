@@ -670,16 +670,28 @@ impl StreamsState {
         self.events.push_back(StreamEvent::Finished { id });
     }
 
-    pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta, path_id: PathId) {
+    pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta) {
         let stream = match self.send.get_mut(&frame.id).and_then(|s| s.as_mut()) {
             // Loss of data on a closed stream is a noop
             None => return,
             Some(x) => x,
         };
         if !stream.is_pending() {
-            self.pending
-                .get_mut(path_id)
-                .map(|p| p.push_pending(frame.id, stream.priority));
+            if stream.allowed_paths.is_empty() {
+                self.pending.values_mut().for_each(|p| {
+                    if !p.contains(frame.id) {
+                        p.push_pending(frame.id, stream.priority);
+                    }
+                });
+            } else {
+                stream.allowed_paths.iter().for_each(|&path_id| {
+                    self.pending.get_mut(path_id).map(|p| {
+                        if !p.contains(frame.id) {
+                            p.push_pending(frame.id, stream.priority);
+                        }
+                    });
+                });
+            }
         }
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);

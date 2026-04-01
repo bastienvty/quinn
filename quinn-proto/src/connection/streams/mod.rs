@@ -419,7 +419,7 @@ impl<'a> SendStream<'a> {
         if stream.is_pending() {
             let priority = stream.priority;
             if self.paths.is_empty() {
-                self.state.pending.iter_mut().for_each(|(_, p)| {
+                self.state.pending.values_mut().for_each(|p| {
                     if !p.contains(self.id) {
                         p.push_pending(self.id, priority);
                     }

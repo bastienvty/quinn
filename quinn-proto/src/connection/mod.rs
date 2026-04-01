@@ -195,6 +195,9 @@ pub struct Connection {
     authentication_failures: u64,
     /// Why the connection was lost, if it has been
     error: Option<ConnectionError>,
+    /// Remote address used during the handshake, stored so that `disable_active_migration`
+    /// can be enforced even after the initial path is closed for the client
+    handshake_remote: SocketAddr,
 
     close: bool,
 
@@ -334,6 +337,7 @@ impl Connection {
             timers: TimerTable::default(),
             authentication_failures: 0,
             error: None,
+            handshake_remote: addresses.remote,
 
             close: false,
 
@@ -1087,6 +1091,13 @@ impl Connection {
             return Err(PathError::ServerNotAllowed);
         }
 
+        // MPQUIC spec forbids establishing new paths to the peer's handshake
+        // address when the peer advertised disable_active_migration. Paths to other
+        // addresses (e.g. preferred_address) remain allowed.
+        if self.peer_params.disable_active_migration && remote == self.handshake_remote {
+            return Err(PathError::ActiveMigrationDisabled);
+        }
+
         // Find the first Pending path (CIDs allocated but not yet opened)
         let path_id = self
             .paths
@@ -1762,7 +1773,7 @@ impl Connection {
                 path_data.rate_sampler.on_packet_lost(packet, &info);
                 path_data.remove_in_flight(&info);
                 for frame in info.stream_frames {
-                    self.streams.retransmit(frame, path_id);
+                    self.streams.retransmit(frame);
                 }
 
                 self.spaces[epoch].pending |= info.retransmits;
@@ -2307,6 +2318,7 @@ impl Connection {
                         min_ack_delay: None,
                         ack_delay_exponent: TransportParameters::default().ack_delay_exponent,
                         max_ack_delay: TransportParameters::default().max_ack_delay,
+                        initial_max_path_id: None,
                         ..params
                     };
                     self.set_peer_params(params);
@@ -3620,6 +3632,10 @@ impl Connection {
                     let path_data = match self.path_mut(path_id) {
                         Some(path) => path,
                         None => {
+                            if self.abandoned_paths.contains(&path_id) {
+                                // The path is already abandoned, so we ignore the status update.
+                                continue;
+                            }
                             return Err(TransportError::PROTOCOL_VIOLATION(
                                 "PATH_STATUS for unknown path ID",
                             ));
@@ -3647,7 +3663,7 @@ impl Connection {
                             PathId(old_max.0 + 1),
                             self.negotiated_max_path_id().unwrap(), // safe: multipath is enabled
                         );
-                    } else {
+                    } else if max_path_id < old_max {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "MAX_PATH_ID frame violates monotonicity with a lower value",
                         ));
