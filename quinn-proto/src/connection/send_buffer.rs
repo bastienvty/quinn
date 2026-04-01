@@ -4,6 +4,8 @@ use bytes::{Buf, Bytes};
 
 use crate::{VarInt, range_set::RangeSet};
 
+pub(crate) const STREAM_OVERHEAD: usize = 8 + 8; // max varint size for offset + length
+
 /// Buffer of outgoing retransmittable stream data
 #[derive(Default, Debug)]
 pub(super) struct SendBuffer {
@@ -87,7 +89,7 @@ impl SendBuffer {
     ///   in the STREAM frames metadata (`true`), or whether it can be omitted
     ///   since the selected range will fill the whole packet.
     pub(super) fn poll_transmit(&mut self, mut max_len: usize) -> (Range<u64>, bool) {
-        debug_assert!(max_len >= 8 + 8);
+        debug_assert!(max_len >= STREAM_OVERHEAD);
         let mut encode_length = false;
 
         if let Some(range) = self.retransmits.pop_min() {
@@ -161,6 +163,11 @@ impl SendBuffer {
         self.retransmits.insert(range);
     }
 
+    #[allow(dead_code)]
+    pub(super) fn has_retransmit(&self) -> bool {
+        !self.retransmits.is_empty()
+    }
+
     pub(super) fn retransmit_all_for_0rtt(&mut self) {
         debug_assert_eq!(self.offset, self.unacked_len as u64);
         self.unsent = 0;
@@ -187,6 +194,16 @@ impl SendBuffer {
     /// Compute the amount of data that hasn't been acknowledged
     pub(super) fn unacked(&self) -> u64 {
         self.unacked_len as u64 - self.acks.iter().map(|x| x.end - x.start).sum::<u64>()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        let unsent = (self.offset - self.unsent) as usize;
+        let retransmit: usize = self
+            .retransmits
+            .iter()
+            .map(|r| (r.end - r.start) as usize)
+            .sum();
+        unsent + retransmit
     }
 }
 

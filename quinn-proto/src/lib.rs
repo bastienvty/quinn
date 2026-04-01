@@ -43,8 +43,8 @@ pub use crate::connection::{
     Chunk, Chunks, ClosePathError, ClosedStream, Connection, ConnectionError, ConnectionStats,
     Datagrams, Event, FinishError, FrameStats, MaxPathIdError, PathError, PathEvent, PathId,
     PathStats, PathStatusType, RateSampler, ReadError, ReadableError, RecvStream, RttEstimator,
-    SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError,
-    Written,
+    SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, Transmitter, UdpStats,
+    WriteError, Written,
 };
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;
@@ -64,7 +64,7 @@ pub mod crypto;
 
 mod frame;
 use crate::frame::Frame;
-pub use crate::frame::{ApplicationClose, ConnectionClose, Datagram, FrameType};
+pub use crate::frame::{ApplicationClose, ConnectionClose, Datagram, FrameType, MaybeFrame};
 
 mod endpoint;
 pub use crate::endpoint::{
@@ -291,12 +291,15 @@ impl From<StreamId> for u64 {
     }
 }
 
-impl coding::Codec for StreamId {
-    fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {
-        VarInt::decode(buf).map(|x| Self(x.into_inner()))
-    }
+impl coding::Encodable for StreamId {
     fn encode<B: bytes::BufMut>(&self, buf: &mut B) {
         VarInt::from_u64(self.0).unwrap().encode(buf);
+    }
+}
+
+impl coding::Decodable for StreamId {
+    fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {
+        VarInt::decode(buf).map(|x| Self(x.into_inner()))
     }
 }
 
@@ -304,6 +307,8 @@ impl coding::Codec for StreamId {
 #[derive(Debug)]
 #[must_use]
 pub struct Transmit {
+    /// The socket this datagram should be sent from
+    pub source: SocketAddr,
     /// The socket this datagram should be sent to
     pub destination: SocketAddr,
     /// DSCP
@@ -315,10 +320,18 @@ pub struct Transmit {
     /// The segment size if this transmission contains multiple datagrams.
     /// This is `None` if the transmit only contains a single datagram
     pub segment_size: Option<usize>,
-    /// The socket this datagram should be sent from
-    pub source: SocketAddr,
     /// The path ID this datagram is associated with
     pub path_id: PathId,
+}
+
+/// Identifies a connection by the combination of remote and local addresses
+///
+/// Including the local ensures good behavior when the host has multiple IP addresses on the same
+/// subnet and zero-length connection IDs are in use.
+#[derive(Hash, Eq, PartialEq, Debug, Copy, Clone)]
+pub(crate) struct FourTuple {
+    pub(crate) remote: SocketAddr,
+    pub(crate) local: SocketAddr,
 }
 
 //

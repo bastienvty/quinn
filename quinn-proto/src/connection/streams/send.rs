@@ -1,7 +1,8 @@
 use bytes::Bytes;
+use rustc_hash::FxHashSet;
 use thiserror::Error;
 
-use crate::{VarInt, connection::send_buffer::SendBuffer, frame};
+use crate::{PathId, VarInt, connection::send_buffer::SendBuffer, frame};
 
 #[derive(Debug)]
 pub(super) struct Send {
@@ -15,6 +16,7 @@ pub(super) struct Send {
     pub(super) connection_blocked: bool,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
     pub(super) stop_reason: Option<VarInt>,
+    pub(super) allowed_paths: FxHashSet<PathId>,
 }
 
 impl Send {
@@ -27,6 +29,7 @@ impl Send {
             fin_pending: false,
             connection_blocked: false,
             stop_reason: None,
+            allowed_paths: FxHashSet::default(),
         })
     }
 

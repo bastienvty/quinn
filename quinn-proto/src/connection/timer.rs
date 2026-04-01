@@ -1,79 +1,465 @@
-use crate::{Instant, connection::PathId};
-use rustc_hash::FxHashMap;
+use identity_hash::{IdentityHashable, IntMap};
+
+use super::PathId;
+use crate::{
+    Instant,
+    // connection::qlog::{QlogSink, QlogSinkWithTime}, // TODO(@bastienvty): when rebase with quinn, re-enable qlog
+};
+
+/// For how many paths we keep the timers on the stack, before spilling onto the heap.
+const STACK_TIMERS: usize = 4;
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
 pub(crate) enum Timer {
-    /// When to send an ack-eliciting probe packet or declare unacked packets lost
-    LossDetection(PathId),
-    /// When to close the connection after no activity
-    Idle,
-    /// When the close timer expires, the connection has been gracefully terminated.
-    Close,
-    /// When keys are discarded because they should not be needed anymore
-    KeyDiscard,
-    /// When to give up on validating a new path to the peer
-    PathValidation(PathId),
-    /// When to send a `PING` frame to keep the connection alive
-    KeepAlive,
-    /// When pacing will allow us to send a packet
-    Pacing,
-    /// When to invalidate old CID and proactively push new one via NEW_CONNECTION_ID frame
-    PushNewCid(PathId),
-    /// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
-    MaxAckDelay(PathId),
-    /// When to confirm a suspected MTU black hole after the RTT-delay window
-    BlackHoleDetection(PathId),
-    /// When to remove all path state after receiving a PATH_ABANDON frame
-    PathAbandon(PathId),
-    /// When the peer failed to confirm the closure a path
-    PathNotAbandon(PathId),
+    /// Per connection timers.
+    Conn(ConnTimer),
+    /// Per path timers.
+    PerPath(PathId, PathTimer),
 }
 
-/// A table of data associated with each distinct kind of `Timer`
+#[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+pub(crate) enum ConnTimer {
+    /// When to close the connection after no activity
+    Idle = 0,
+    /// When the close timer expires, the connection has been gracefully terminated.
+    Close = 1,
+    /// When keys are discarded because they should not be needed anymore
+    KeyDiscard = 2,
+    /// When to send a `PING` frame to keep the connection alive
+    KeepAlive = 3,
+}
+
+impl ConnTimer {
+    const VALUES: [Self; 4] = [Self::Idle, Self::Close, Self::KeyDiscard, Self::KeepAlive];
+}
+
+#[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+pub(crate) enum PathTimer {
+    /// When to send an ack-eliciting probe packet or declare unacked packets lost
+    LossDetection = 0,
+    /// When pacing will allow us to send a packet
+    Pacing = 1,
+    /// When to give up on validating a new path to the peer
+    PathValidation = 2,
+    /// When to invalidate old CID and proactively push new one via NEW_CONNECTION_ID frame
+    PushNewCid = 3,
+    /// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
+    MaxAckDelay = 4,
+    /// When to confirm a suspected MTU black hole after the RTT-delay window
+    BlackHoleDetection = 5,
+    /// When to remove all path state after receiving a PATH_ABANDON frame
+    Abandon = 6,
+    /// When the peer failed to confirm the closure a path
+    AbandonConfirm = 7,
+    // PathKeepAlive = 8, // TODO(@bastienvty): KeepAlive per path?
+}
+
+impl PathTimer {
+    pub(super) const VALUES: [Self; 8] = [
+        Self::LossDetection,
+        Self::Pacing,
+        Self::PathValidation,
+        Self::PushNewCid,
+        Self::MaxAckDelay,
+        Self::BlackHoleDetection,
+        Self::Abandon,
+        Self::AbandonConfirm,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PathTimerTable {
+    timers: [Option<Instant>; PathTimer::VALUES.len()],
+}
+
+impl PathTimerTable {
+    fn set(&mut self, timer: PathTimer, time: Instant) {
+        self.timers[timer as usize] = Some(time);
+    }
+
+    fn stop(&mut self, timer: PathTimer) {
+        self.timers[timer as usize] = None;
+    }
+
+    /// Remove the next timer up until `now`, including it
+    fn expire_before(&mut self, now: Instant) -> Option<(PathTimer, Instant)> {
+        for timer in PathTimer::VALUES {
+            if self.timers[timer as usize].is_some()
+                && self.timers[timer as usize].expect("checked") <= now
+            {
+                return self.timers[timer as usize].take().map(|time| (timer, time));
+            }
+        }
+
+        None
+    }
+}
+
+/// Keeps track of the nearest timeout for each `Timer`
+///
+/// The [`TimerTable`] is advanced with [`TimerTable::expire_before`].
+// TODO(@bastienvty): consider sorting timers by expiry or caching the nearest timeout in an
+// Option to avoid iterating all timers on every peek
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TimerTable {
-    timers: FxHashMap<Timer, Instant>,
+    generic: [Option<Instant>; ConnTimer::VALUES.len()],
+    path_timers: SmallMap<PathId, PathTimerTable, STACK_TIMERS>,
 }
 
 impl TimerTable {
+    /// Sets the timer unconditionally.
+    ///
+    /// If the timer is already set, this will change the timer's value.
     pub(super) fn set(&mut self, timer: Timer, time: Instant) {
-        self.timers.insert(timer, time);
+        match timer {
+            Timer::Conn(timer) => {
+                self.generic[timer as usize] = Some(time);
+            }
+            Timer::PerPath(path_id, timer) => match self.path_timers.get_mut(&path_id) {
+                None => {
+                    let mut table = PathTimerTable::default();
+                    table.set(timer, time);
+                    self.path_timers.insert(path_id, table);
+                }
+                Some(table) => {
+                    table.set(timer, time);
+                }
+            },
+        }
     }
 
-    pub(super) fn get(&self, timer: Timer) -> Option<Instant> {
-        self.timers.get(&timer).copied()
+    pub(super) fn set_or_stop(&mut self, timer: Timer, time: Option<Instant>) {
+        match time {
+            Some(time) => self.set(timer, time),
+            None => self.stop(timer),
+        }
     }
 
     pub(super) fn stop(&mut self, timer: Timer) {
-        self.timers.remove(&timer);
+        match timer {
+            Timer::Conn(timer) => {
+                self.generic[timer as usize] = None;
+            }
+            Timer::PerPath(path_id, timer) => {
+                if let Some(e) = self.path_timers.get_mut(&path_id) {
+                    e.stop(timer);
+                }
+            }
+        }
     }
 
-    pub(super) fn reset(&mut self, timer: Timer, new_time: Instant) {
-        self.timers
-            .remove(&timer)
-            .map(|_| self.timers.insert(timer, new_time));
+    /// Stops all per-path timers
+    pub(super) fn stop_per_path(&mut self, path_id: PathId) {
+        self.path_timers.remove(&path_id);
     }
 
-    pub(super) fn next_timeout(&self) -> Option<Instant> {
-        self.timers.values().copied().min()
+    /// Get the next queued timeout
+    pub(super) fn peek(&self) -> Option<Instant> {
+        // TODO: this is currently linear in the number of paths
+
+        let min_generic = self.generic.iter().filter_map(|&x| x).min();
+        let min_path = self
+            .path_timers
+            .values()
+            .flat_map(|p| p.timers.iter().filter_map(|&x| x))
+            .min();
+
+        match (min_generic, min_path) {
+            (None, None) => None,
+            (Some(val), None) => Some(val),
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (None, Some(val)) => Some(val),
+        }
     }
 
-    /// Clear all timers
+    /// Remove the next timer up until `now`, including it
+    pub(super) fn expire_before(&mut self, now: Instant) -> Option<(Timer, Instant)> {
+        let (timer, instant) = self.expire_before_inner(now)?;
+        Some((timer, instant))
+    }
+
+    fn expire_before_inner(&mut self, now: Instant) -> Option<(Timer, Instant)> {
+        // TODO: this is currently linear in the number of paths
+
+        for timer in ConnTimer::VALUES {
+            if self.generic[timer as usize].is_some()
+                && self.generic[timer as usize].expect("checked") <= now
+            {
+                return self.generic[timer as usize]
+                    .take()
+                    .map(|time| (Timer::Conn(timer), time));
+            }
+        }
+
+        let mut res = None;
+        for (path_id, timers) in self.path_timers.iter_mut() {
+            if let Some((timer, time)) = timers.expire_before(now) {
+                res = Some((Timer::PerPath(*path_id, timer), time));
+                break;
+            }
+        }
+
+        // Only clean up the entry whose last timer was just consumed
+        if res.is_some() {
+            self.path_timers
+                .retain(|_path_id, timers| timers.timers.iter().any(|t| t.is_some()));
+        }
+        res
+    }
+
     pub(super) fn clear(&mut self) {
-        self.timers.clear();
+        for timer in ConnTimer::VALUES {
+            self.generic[timer as usize] = None;
+        }
+        self.path_timers.clear();
     }
 
-    pub(super) fn clear_path(&mut self, path_id: PathId) {
-        self.timers
-            .retain(|&t, _| !matches!(t, Timer::LossDetection(p) | Timer::PathValidation(p) | Timer::PushNewCid(p) | Timer::MaxAckDelay(p) | Timer::PathAbandon(p) | Timer::PathNotAbandon(p) if p == path_id));
+    #[cfg(test)]
+    pub(super) fn values(&self) -> Vec<(Timer, Instant)> {
+        let mut values = Vec::new();
+
+        for timer in ConnTimer::VALUES {
+            if let Some(time) = self.generic[timer as usize] {
+                values.push((Timer::Conn(timer), time));
+            }
+        }
+
+        for timer in PathTimer::VALUES {
+            for (path_id, timers) in self.path_timers.iter() {
+                if let Some(time) = timers.timers[timer as usize] {
+                    values.push((Timer::PerPath(*path_id, timer), time));
+                }
+            }
+        }
+
+        values
     }
 }
 
-impl<'a> IntoIterator for &'a TimerTable {
-    type Item = (&'a Timer, &'a Instant);
-    type IntoIter = std::collections::hash_map::Iter<'a, Timer, Instant>;
+/// Works like a `HashMap` but stores up to `SIZE` items on the stack.
+#[derive(Debug, Clone)]
+struct SmallMap<K, V, const SIZE: usize> {
+    stack: [Option<(K, V)>; SIZE],
+    heap: Option<IntMap<K, V>>,
+}
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.timers.iter()
+impl<K, V, const SIZE: usize> Default for SmallMap<K, V, SIZE> {
+    fn default() -> Self {
+        Self {
+            stack: [const { None }; SIZE],
+            heap: None,
+        }
+    }
+}
+
+impl<K, V, const SIZE: usize> SmallMap<K, V, SIZE>
+where
+    K: std::cmp::Eq + std::hash::Hash + IdentityHashable,
+{
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        // check stack for space
+        for el in self.stack.iter_mut() {
+            match el {
+                Some((k, v)) => {
+                    if *k == key {
+                        let old_value = std::mem::replace(v, value);
+                        return Some(old_value);
+                    }
+                }
+                None => {
+                    // make sure to remove a potentially old value from the heap
+                    let old_heap = self.heap.as_mut().and_then(|h| h.remove(&key));
+                    *el = Some((key, value));
+
+                    return old_heap;
+                }
+            }
+        }
+
+        // No space on the stack, use the heap
+        let heap = self.heap.get_or_insert_default();
+        heap.insert(key, value)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        for el in self.stack.iter_mut() {
+            if let Some((k, _)) = el {
+                if k == key {
+                    return el.take().map(|(_, v)| v);
+                }
+            }
+        }
+
+        self.heap.as_mut().and_then(|h| h.remove(key))
+    }
+
+    #[cfg(test)]
+    fn get(&self, key: &K) -> Option<&V> {
+        for (k, v) in self.stack.iter().filter_map(|v| v.as_ref()) {
+            if k == key {
+                return Some(v);
+            }
+        }
+
+        self.heap.as_ref().and_then(|h| h.get(key))
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        for (k, v) in self.stack.iter_mut().filter_map(|v| v.as_mut()) {
+            if k == key {
+                return Some(v);
+            }
+        }
+
+        self.heap.as_mut().and_then(|h| h.get_mut(key))
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        let a = self
+            .stack
+            .iter()
+            .filter_map(|v| v.as_ref().map(|(k, v)| (k, v)));
+        let b = self.heap.iter().flat_map(|h| h.iter());
+        a.chain(b)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        let a = self.stack.iter().filter_map(|v| v.as_ref().map(|(_, v)| v));
+        let b = self.heap.iter().flat_map(|h| h.values());
+        a.chain(b)
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
+        let a = self
+            .stack
+            .iter_mut()
+            .filter_map(|v| v.as_mut().map(|(k, v)| (&*k, v)));
+        let b = self.heap.iter_mut().flat_map(|h| h.iter_mut());
+        a.chain(b)
+    }
+
+    fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        let mut to_remove = [false; SIZE];
+        for (i, el) in self.stack.iter_mut().enumerate() {
+            if let Some((key, value)) = el {
+                to_remove[i] = !f(key, value);
+            }
+        }
+        for (i, to_remove) in to_remove.into_iter().enumerate() {
+            if to_remove {
+                self.stack[i] = None;
+            }
+        }
+
+        if let Some(ref mut heap) = self.heap {
+            heap.retain(f);
+        }
+    }
+
+    fn clear(&mut self) {
+        for el in self.stack.iter_mut() {
+            *el = None;
+        }
+        self.heap = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    // use crate::connection::qlog::QlogSink;
+
+    use super::*;
+
+    #[test]
+    fn timer_table() {
+        let mut timers = TimerTable::default();
+        let sec = Duration::from_secs(1);
+        let now = Instant::now() + Duration::from_secs(10);
+        timers.set(Timer::Conn(ConnTimer::Idle), now - 3 * sec);
+        timers.set(Timer::Conn(ConnTimer::Close), now - 2 * sec);
+
+        assert_eq!(timers.peek(), Some(now - 3 * sec));
+        assert_eq!(
+            timers.expire_before(now),
+            Some((Timer::Conn(ConnTimer::Idle), now - 3 * sec))
+        );
+        assert_eq!(
+            timers.expire_before(now),
+            Some((Timer::Conn(ConnTimer::Close), now - 2 * sec))
+        );
+        assert_eq!(timers.expire_before(now), None);
+    }
+
+    #[test]
+    fn test_small_map() {
+        let mut map = SmallMap::<usize, usize, 2>::default();
+
+        // inserts only on the stack
+        assert_eq!(map.insert(1, 1), None);
+        assert!(map.heap.is_none());
+        assert_eq!(map.insert(2, 2), None);
+        assert!(map.heap.is_none());
+
+        // replace on the stack
+        assert_eq!(map.insert(1, 2), Some(1));
+
+        assert_eq!(map.remove(&1), Some(2));
+        assert_eq!(map.insert(3, 3), None);
+        assert!(map.heap.is_none());
+
+        // spill
+        assert_eq!(map.insert(4, 4), None);
+        assert!(map.heap.is_some());
+
+        assert_eq!(
+            map.iter()
+                .map(|(&a, &b)| (a, b))
+                .collect::<Vec<(usize, usize)>>(),
+            vec![(3, 3), (2, 2), (4, 4)]
+        );
+        assert_eq!(
+            map.iter()
+                .map(|(a, b)| (*a, *b))
+                .collect::<Vec<(usize, usize)>>(),
+            map.iter_mut()
+                .map(|(a, b)| (*a, *b))
+                .collect::<Vec<(usize, usize)>>(),
+        );
+
+        assert_eq!(map.heap.as_ref().unwrap().len(), 1);
+
+        for i in 0..10 {
+            map.insert(10 + i, 10 + i);
+        }
+        assert_eq!(map.heap.as_ref().unwrap().len(), 11);
+        map.retain(|k, _v| *k < 10);
+
+        assert_eq!(map.heap.as_ref().unwrap().len(), 1);
+
+        assert_eq!(
+            map.iter()
+                .map(|(&a, &b)| (a, b))
+                .collect::<Vec<(usize, usize)>>(),
+            vec![(3, 3), (2, 2), (4, 4)]
+        );
+
+        assert_eq!(
+            map.iter()
+                .map(|(a, b)| (*a, *b))
+                .collect::<Vec<(usize, usize)>>(),
+            map.iter_mut()
+                .map(|(a, b)| (*a, *b))
+                .collect::<Vec<(usize, usize)>>(),
+        );
+
+        map.clear();
+        assert_eq!(map.iter().collect::<Vec<_>>(), Vec::new());
+        assert!(map.heap.is_none());
     }
 }

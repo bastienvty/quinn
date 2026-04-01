@@ -1,29 +1,21 @@
-use crate::{
-    PathId, RttEstimator,
-    scheduler::{PacketScheduler, PacketSchedulerFactory},
-};
+use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
+use crate::PathId;
 use std::sync::Arc;
 
 /// A packet scheduler that selects the path with the minimum RTT.
 ///
-/// This scheduler chooses the path with the lowest minimum RTT observed,
+/// This scheduler chooses the path with the lowest minimum RTT observed among ready paths,
 /// which typically provides the fastest packet delivery for latency-sensitive traffic.
 #[derive(Debug)]
 pub struct MinRTTScheduler;
 
 impl PacketScheduler for MinRTTScheduler {
-    fn schedule(&mut self, paths: Vec<(PathId, &RttEstimator)>) -> Result<PathId, ()> {
-        if paths.is_empty() {
-            return Err(());
-        }
-
-        let selected_path = paths
-            .into_iter()
-            .min_by_key(|(_, rtt_estimator)| rtt_estimator.get())
-            .map(|(path_id, _)| path_id)
-            .unwrap(); // Safe because we already checked paths is not empty
-
-        Ok(selected_path)
+    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
+        paths
+            .iter()
+            .filter(|p| p.is_ready)
+            .min_by_key(|p| p.rtt.get())
+            .map(|p| p.path_id)
     }
 }
 

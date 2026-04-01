@@ -3,12 +3,14 @@
 
 use rand::Rng;
 use rustc_hash::{FxHashMap, FxHashSet};
+use sorted_index_buffer::SortedIndexBuffer;
 use std::{
     cmp,
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     mem,
     ops::{Bound, Index, IndexMut},
 };
+use tinyvec::TinyVec;
 use tracing::trace;
 
 use super::assembler::Assembler;
@@ -27,145 +29,22 @@ pub(super) struct PacketSpace {
     pub(super) crypto_stream: Assembler,
     /// Current offset of outgoing cryptographic handshake stream
     pub(super) crypto_offset: u64,
+    /// Number of packets sent in the current key phase
+    pub(super) sent_with_keys: u64,
 
     /// Data to send
     pub(super) pending: Retransmits,
-    /// Packet number space
-    pub(super) pns: FxHashMap<PathId, PacketNumberSpace>,
 }
 
 impl PacketSpace {
-    pub(super) fn new(now: Instant, epoch: Epoch, rng: &mut (impl Rng + ?Sized)) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             crypto: None,
             crypto_stream: Assembler::new(),
             crypto_offset: 0,
+            sent_with_keys: 0,
 
             pending: Retransmits::default(),
-            pns: FxHashMap::from_iter([(PathId::new(0), PacketNumberSpace::new(now, epoch, rng))]),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
-        Self {
-            crypto: None,
-            crypto_stream: Assembler::new(),
-            crypto_offset: 0,
-
-            pending: Retransmits::default(),
-            pns: FxHashMap::from_iter([(
-                PathId::new(0),
-                PacketNumberSpace::new_deterministic(now, epoch),
-            )]),
-        }
-    }
-
-    /// Get immutable reference to a packet space
-    #[inline]
-    pub(super) fn pns(&self, path_id: PathId) -> Option<&PacketNumberSpace> {
-        self.pns.get(&path_id)
-    }
-
-    /// Get mutable reference to a packet space
-    #[inline]
-    pub(super) fn pns_mut(&mut self, path_id: PathId) -> Option<&mut PacketNumberSpace> {
-        self.pns.get_mut(&path_id)
-    }
-
-    pub(super) fn ensure_pns(
-        &mut self,
-        epoch: Epoch,
-        path_id: PathId,
-        rng: &mut (impl Rng + ?Sized),
-    ) -> &mut PacketNumberSpace {
-        let now = Instant::now();
-        self.pns
-            .entry(path_id)
-            .or_insert_with(|| PacketNumberSpace::new(now, epoch, rng))
-    }
-
-    /// Get mutable iterator over all packet number spaces
-    pub(super) fn pns_values_mut(&mut self) -> impl Iterator<Item = &mut PacketNumberSpace> {
-        self.pns.values_mut()
-    }
-
-    /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
-    ///
-    /// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never
-    /// deem a packet lost until we receive an ACK that should have included it, but if a trailing
-    /// run of packets (or their ACKs) are lost, this might not happen in a timely fashion. We send
-    /// probe packets to force an ACK, and exempt them from congestion control to prevent a deadlock
-    /// when the congestion window is filled with lost tail packets.
-    ///
-    /// We prefer to send new data, to make the most efficient use of bandwidth. If there's no data
-    /// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
-    /// in-flight data either, we're probably a client guarding against a handshake
-    /// anti-amplification deadlock and we just make something up.
-    pub(super) fn maybe_queue_probe(
-        &mut self,
-        path_id: PathId,
-        request_immediate_ack: bool,
-        streams: &StreamsState,
-    ) {
-        let Some(pns) = self.pns(path_id) else {
-            return;
-        };
-
-        // If we are here, we know for sure that there is a packet number space for this path ID
-
-        if pns.loss_probes == 0 {
-            return;
-        }
-
-        if request_immediate_ack {
-            // The probe should be ACKed without delay (should only be used in the Data space and
-            // when the peer supports the acknowledgement frequency extension)
-            self.pns_mut(path_id).unwrap().immediate_ack_pending = true;
-        }
-
-        if !self.pending.is_empty(streams) {
-            // There's real data to send here, no need to make something up
-            return;
-        }
-
-        // Retransmit the data of the oldest in-flight packet
-        for packet in self
-            .pns
-            .values_mut()
-            .flat_map(|s| s.sent_packets.values_mut())
-        {
-            if !packet.retransmits.is_empty(streams) {
-                // Remove retransmitted data from the old packet so we don't end up retransmitting
-                // it *again* even if the copy we're sending now gets acknowledged.
-                self.pending |= mem::take(&mut packet.retransmits);
-                return;
-            }
-        }
-
-        // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
-        // happen in rare cases during the handshake when the server becomes blocked by
-        // anti-amplification.
-        let pns = self.pns_mut(path_id).unwrap();
-        if !pns.immediate_ack_pending {
-            pns.ping_pending.insert(path_id);
-        }
-    }
-
-    pub(super) fn can_send(
-        &self,
-        path_id: PathId,
-        streams: &StreamsState,
-        is_backup: bool,
-    ) -> SendableFrames {
-        let Some(pns) = self.pns(path_id) else {
-            return SendableFrames::empty();
-        };
-
-        SendableFrames {
-            acks: pns.pending_acks.can_send(),
-            other: !is_backup && !self.pending.is_empty(streams),
-            path_exclusive: pns.ping_pending.contains(&path_id) || pns.immediate_ack_pending,
         }
     }
 }
@@ -201,9 +80,8 @@ pub(super) struct PacketNumberSpace {
     pub(super) largest_ack_eliciting_sent: u64,
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
-    /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
-    pub(super) sent_packets: BTreeMap<u64, SentPacket>,
+    /// Transmitted but not acked packets, indexed by packet number
+    pub(super) sent_packets: SortedIndexBuffer<SentPacket>,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
     /// Recent ECN counters sent by the peer in ACK frames
@@ -222,10 +100,20 @@ pub(super) struct PacketNumberSpace {
     pub(super) loss_time: Option<Instant>,
     /// Number of tail loss probes to send
     pub(super) loss_probes: u32,
-    pub(super) ping_pending: FxHashSet<PathId>,
+    /// Needs to send a PING frame on this path to elicit an ACK and probe for loss
+    pub(super) ping_pending: bool,
+    /// Whether an IMMEDIATE_ACK frame should be sent in the next packet
+    ///
+    /// When set, the next packet on this path will include an IMMEDIATE_ACK frame,
+    /// requesting the peer to acknowledge without delay. This is used for:
+    /// - Tail loss probes: to quickly detect if probed data was lost
+    /// - MTU probes: to get fast feedback on path MTU discovery
+    /// - Explicit requests via [`Connection::immediate_ack`]
+    ///
+    /// Requires the peer to support the ACK Frequency extension.
+    ///
+    /// [`Connection::immediate_ack`]: super::Connection::immediate_ack
     pub(super) immediate_ack_pending: bool,
-    /// Number of packets sent in the current key phase
-    pub(super) sent_with_keys: u64,
 
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
     pn_filter: Option<PacketNumberFilter>,
@@ -248,23 +136,22 @@ impl PacketNumberSpace {
             largest_acked_packet_sent: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: BTreeMap::new(),
+            sent_packets: SortedIndexBuffer::new(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
 
             time_of_last_ack_eliciting_packet: None,
             loss_time: None,
             loss_probes: 0,
-            ping_pending: FxHashSet::default(),
+            ping_pending: false,
             immediate_ack_pending: false,
-            sent_with_keys: 0,
 
             pn_filter,
         }
     }
 
     #[cfg(test)]
-    fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
+    pub(super) fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
         let pn_filter = match epoch {
             Epoch::Initial | Epoch::Handshake => None,
             Epoch::Data => Some(PacketNumberFilter::disabled()),
@@ -280,16 +167,15 @@ impl PacketNumberSpace {
             largest_acked_packet_sent: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: BTreeMap::new(),
+            sent_packets: SortedIndexBuffer::new(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
 
             time_of_last_ack_eliciting_packet: None,
             loss_time: None,
             loss_probes: 0,
-            ping_pending: FxHashSet::default(),
+            ping_pending: false,
             immediate_ack_pending: false,
-            sent_with_keys: 0,
 
             pn_filter,
         }
@@ -304,7 +190,6 @@ impl PacketNumberSpace {
         assert!(self.next_packet_number < 2u64.pow(62));
         let x = self.next_packet_number;
         self.next_packet_number += 1;
-        self.sent_with_keys += 1;
         x
     }
 
@@ -333,22 +218,16 @@ impl PacketNumberSpace {
     }
 
     pub(super) fn peek(&self) -> u64 {
-        match &self.pn_filter {
-            Some(filter) => {
-                let n = self.next_packet_number;
-                if n != filter.next_skipped_packet_number {
-                    return n;
-                }
-                n + 1
+        let pn = self.next_packet_number;
+        if let Some(ref filter) = self.pn_filter {
+            if pn == filter.next_skipped_packet_number {
+                return pn + 1;
             }
-            None => self.next_packet_number,
         }
+        pn
     }
 
-    pub(super) fn check_ack(
-        &self,
-        range: std::ops::RangeInclusive<u64>,
-    ) -> Result<(), TransportError> {
+    pub(super) fn check_ack(&self, range: std::ops::Range<u64>) -> Result<(), TransportError> {
         if let Some(pn_filter) = &self.pn_filter {
             if pn_filter
                 .prev_skipped_packet_number
@@ -395,7 +274,7 @@ impl PacketNumberSpace {
 
     /// Stop tracking sent packet `number`, and return what we knew about it
     pub(super) fn take(&mut self, number: u64) -> Option<SentPacket> {
-        let packet = self.sent_packets.remove(&number)?;
+        let packet = self.sent_packets.remove(number)?;
         if !packet.ack_eliciting && number > self.largest_ack_eliciting_sent {
             self.unacked_non_ack_eliciting_tail =
                 self.unacked_non_ack_eliciting_tail.checked_sub(1).unwrap();
@@ -418,22 +297,21 @@ impl PacketNumberSpace {
             self.unacked_non_ack_eliciting_tail = 0;
             self.largest_ack_eliciting_sent = number;
         } else if self.unacked_non_ack_eliciting_tail > MAX_UNACKED_NON_ACK_ELICTING_TAIL {
-            let oldest_after_ack_eliciting = *self
+            let oldest_after_ack_eliciting = self
                 .sent_packets
-                .range((
+                .keys_range((
                     Bound::Excluded(self.largest_ack_eliciting_sent),
                     Bound::Unbounded,
                 ))
                 .next()
-                .unwrap()
-                .0;
+                .unwrap();
             // Per https://www.rfc-editor.org/rfc/rfc9000.html#name-frames-and-frame-types,
             // non-ACK-eliciting packets must only contain PADDING, ACK, and CONNECTION_CLOSE
             // frames, which require no special handling on ACK or loss beyond removal from
             // in-flight counters if padded.
             let packet = self
                 .sent_packets
-                .remove(&oldest_after_ack_eliciting)
+                .remove(oldest_after_ack_eliciting)
                 .unwrap();
             debug_assert!(!packet.ack_eliciting);
             forgotten = Some(packet);
@@ -468,7 +346,7 @@ pub(super) struct SentPacket {
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
     /// The largest packet number acknowledged by this packet
-    pub(super) largest_acked: Option<u64>,
+    pub(super) largest_acked: TinyVec<[(PathId, u64); 4]>,
     /// Data which needs to be retransmitted in case the packet is lost.
     /// The data is boxed to minimize `SentPacket` size for the typical case of
     /// packets only containing ACKs and STREAM frames.
@@ -662,6 +540,7 @@ pub(super) struct Dedup {
 type Window = u128;
 
 /// Number of packets tracked by `Dedup`.
+// TODO(@bastienvty): Starlink seems to reorder packets a lot, we might want to increase this size.
 const WINDOW_SIZE: u64 = 1 + mem::size_of::<Window>() as u64 * 8;
 
 impl Dedup {
@@ -769,8 +648,15 @@ impl Dedup {
 /// Indicates which data is available for sending
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct SendableFrames {
+    /// Whether there ACK frames to send, these are not ack-eliciting
     pub(super) acks: bool,
+    /// Whether there are any other frames to send, these are ack-eliciting
     pub(super) other: bool,
+    /// Whether there are frames to send, which can only be sent on the path queried
+    ///
+    /// These are ack-eliciting, and a subset of [`SendableFrames::other`].  This is useful
+    /// for QUIC-MULTIPATH, which may desire not to send any frames on a backup path, which
+    /// can also be sent on an active path.
     pub(super) path_exclusive: bool,
 }
 
@@ -857,6 +743,10 @@ impl PendingAcks {
 
     pub(super) fn set_immediate_ack_required(&mut self) {
         self.immediate_ack_required = true;
+    }
+
+    pub(super) fn immediate_ack_required(&self) -> bool {
+        self.immediate_ack_required
     }
 
     pub(super) fn on_max_ack_delay_timeout(&mut self) {
@@ -981,7 +871,7 @@ impl PendingAcks {
     pub(super) fn insert_one(&mut self, packet: u64, now: Instant) {
         self.ranges.insert_one(packet);
 
-        if self.largest_packet.map_or(true, |(pn, _)| packet > pn) {
+        if self.largest_packet.is_none_or(|(pn, _)| packet > pn) {
             self.largest_packet = Some((packet, now));
         }
 
@@ -1259,6 +1149,7 @@ mod test {
     fn sent_packet_size() {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
-        assert!(std::mem::size_of::<SentPacket>() <= 160);
+        let size = std::mem::size_of::<SentPacket>();
+        assert!(size <= 224, "SentPacket is {size} bytes, expected <= 224");
     }
 }

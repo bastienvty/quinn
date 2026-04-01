@@ -13,6 +13,7 @@ use hex_literal::hex;
 use rand::RngCore;
 #[cfg(feature = "ring")]
 use ring::hmac;
+use rustc_hash::FxHashSet;
 #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
 use rustls::crypto::aws_lc_rs::default_provider;
 #[cfg(feature = "rustls-ring")]
@@ -46,6 +47,8 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 // Unfortunately it's either-or: Enable this and you can run in the browser, disable to run in nodejs.
 // #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 // wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+const PATH_ID: PathId = PathId::INITIAL;
 
 #[test]
 fn version_negotiate_server() {
@@ -333,9 +336,13 @@ fn finish_stream_simple() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     assert_eq!(pair.client_streams(client_ch).send_streams(), 1);
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     pair.drive();
 
     assert_matches!(
@@ -373,12 +380,16 @@ fn reset_stream() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     info!("resetting stream");
     const ERROR: VarInt = VarInt(42);
-    pair.client_send(client_ch, s).reset(ERROR).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .reset(ERROR)
+        .unwrap();
     pair.drive();
 
     assert_matches!(
@@ -401,7 +412,9 @@ fn stop_stream() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     info!("stopping stream");
@@ -416,11 +429,13 @@ fn stop_stream() {
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
     assert_matches!(
-        pair.client_send(client_ch, s).write(b"foo"),
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(b"foo"),
         Err(WriteError::Stopped(ERROR))
     );
     assert_matches!(
-        pair.client_send(client_ch, s).finish(),
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .finish(),
         Err(FinishError::Stopped(ERROR))
     );
 }
@@ -522,14 +537,19 @@ fn congestion() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     // Send data without receiving ACKs until the congestion state falls below target
     while pair.client_conn_mut(client_ch).congestion_window() > TARGET {
-        let n = pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
+        let n = pair
+            .client_send(client_ch, s, &FxHashSet::default())
+            .write(&[42; 1024])
+            .unwrap();
         assert_eq!(n, 1024);
         pair.drive_client();
     }
     // Ensure that the congestion state recovers after receiving the ACKs
     pair.drive();
     assert!(pair.client_conn_mut(client_ch).congestion_window() >= TARGET);
-    pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(&[42; 1024])
+        .unwrap();
 }
 
 #[test]
@@ -571,7 +591,9 @@ fn zero_rtt_happypath() {
     assert!(pair.client_conn_mut(client_ch).has_0rtt());
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"Hello, 0-RTT!";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     assert_matches!(
@@ -609,9 +631,7 @@ fn zero_rtt_happypath() {
     let _ = chunks.finalize();
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -670,7 +690,9 @@ fn zero_rtt_rejection() {
     assert!(pair.client_conn_mut(client_ch).has_0rtt());
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"Hello, 0-RTT!";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive();
     assert!(!pair.client_conn_mut(client_ch).accepted_0rtt());
     let server_ch = pair.server.assert_accept();
@@ -692,9 +714,7 @@ fn zero_rtt_rejection() {
     let _ = chunks.finalize();
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -737,7 +757,7 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     let client_ch = pair.begin_connect(config);
     assert!(pair.client_conn_mut(client_ch).has_0rtt());
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s)
+    pair.client_send(client_ch, s, &FxHashSet::default())
         .write(&vec![0; CLIENT_WRITES])
         .unwrap();
     pair.drive();
@@ -790,9 +810,7 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     let _ = chunks.finalize();
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         EXPECTED_DROPPED
@@ -934,8 +952,12 @@ fn stream_id_limit() {
     );
     // Generate some activity to allow the server to see the stream
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     pair.drive();
     assert_matches!(
         pair.client_conn_mut(client_ch).poll(),
@@ -978,7 +1000,9 @@ fn stream_id_limit() {
         .streams()
         .open(Dir::Uni)
         .expect("didn't get stream id budget");
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     pair.drive();
     // Make sure the server actually processes data on the newly-available stream
     assert_matches!(
@@ -1009,7 +1033,9 @@ fn key_update_simple() {
         .expect("couldn't open first stream");
 
     const MSG1: &[u8] = b"hello1";
-    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG1)
+        .unwrap();
     pair.drive();
 
     assert_matches!(
@@ -1030,7 +1056,9 @@ fn key_update_simple() {
     pair.client_conn_mut(client_ch).force_key_update();
 
     const MSG2: &[u8] = b"hello2";
-    pair.client_send(client_ch, s).write(MSG2).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG2)
+        .unwrap();
     pair.drive();
 
     assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
@@ -1045,18 +1073,14 @@ fn key_update_simple() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -1078,7 +1102,9 @@ fn key_update_reordered() {
         .expect("couldn't open first stream");
 
     const MSG1: &[u8] = b"1";
-    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG1)
+        .unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
     assert!(!pair.client.outbound.is_empty());
@@ -1088,7 +1114,9 @@ fn key_update_reordered() {
     info!("updated keys");
 
     const MSG2: &[u8] = b"two";
-    pair.client_send(client_ch, s).write(MSG2).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG2)
+        .unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
     pair.client.finish_delay();
@@ -1096,9 +1124,7 @@ fn key_update_reordered() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -1119,18 +1145,14 @@ fn key_update_reordered() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets,
         0
@@ -1288,7 +1310,12 @@ fn connection_close_sends_acks() {
     let mut pair = Pair::default();
     let (client_ch, _server_ch) = pair.connect();
 
-    let client_acks = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let client_acks = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
 
     pair.client_conn_mut(client_ch).ping();
     pair.drive_client();
@@ -1299,7 +1326,12 @@ fn connection_close_sends_acks() {
 
     pair.drive();
 
-    let client_acks_2 = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let client_acks_2 = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
     assert!(
         client_acks_2 > client_acks,
         "Connection close should send pending ACKs"
@@ -1332,7 +1364,7 @@ fn migration() {
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
 
-    let client_stats_after_connect = pair.client_conn_mut(client_ch).stats();
+    let client_stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     pair.client.addr = SocketAddr::new(
         Ipv6Addr::LOCALHOST.into(),
@@ -1358,14 +1390,14 @@ fn migration() {
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .remote_address(None)
+            .remote_address(PATH_ID)
             .unwrap(),
         pair.client.addr
     );
 
     // Assert that the client's response to the PATH_CHALLENGE was an IMMEDIATE_ACK, instead of a
     // second ping
-    let client_stats_after_migrate = pair.client_conn_mut(client_ch).stats();
+    let client_stats_after_migrate = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         client_stats_after_migrate.frame_tx.ping - client_stats_after_connect.frame_tx.ping,
         1
@@ -1392,14 +1424,21 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
     // Stream reset before read
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     info!("writing");
-    assert_eq!(pair.client_send(client_ch, s).write(&msg), Ok(window_size));
     assert_eq!(
-        pair.client_send(client_ch, s).write(&msg[window_size..]),
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(&msg),
+        Ok(window_size)
+    );
+    assert_eq!(
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(&msg[window_size..]),
         Err(WriteError::Blocked)
     );
     pair.drive();
     info!("resetting");
-    pair.client_send(client_ch, s).reset(VarInt(42)).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .reset(VarInt(42))
+        .unwrap();
     pair.drive();
 
     let mut recv = pair.server_recv(server_ch, s);
@@ -1413,9 +1452,14 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
     // Happy path
     info!("writing");
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    assert_eq!(pair.client_send(client_ch, s).write(&msg), Ok(window_size));
     assert_eq!(
-        pair.client_send(client_ch, s).write(&msg[window_size..]),
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(&msg),
+        Ok(window_size)
+    );
+    assert_eq!(
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(&msg[window_size..]),
         Err(WriteError::Blocked)
     );
 
@@ -1445,9 +1489,14 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
     assert_eq!(cursor, window_size);
     pair.drive();
     info!("writing");
-    assert_eq!(pair.client_send(client_ch, s).write(&msg), Ok(window_size));
     assert_eq!(
-        pair.client_send(client_ch, s).write(&msg[window_size..]),
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(&msg),
+        Ok(window_size)
+    );
+    assert_eq!(
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(&msg[window_size..]),
         Err(WriteError::Blocked)
     );
 
@@ -1530,7 +1579,8 @@ fn stop_opens_bidi() {
     let _ = chunks.finalize();
 
     assert_matches!(
-        pair.server_send(server_ch, s).write(b"foo"),
+        pair.server_send(server_ch, s, &FxHashSet::default())
+            .write(b"foo"),
         Err(WriteError::Stopped(ERROR))
     );
     assert_matches!(
@@ -1550,7 +1600,9 @@ fn implicit_open() {
     let (client_ch, server_ch) = pair.connect();
     let s1 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s2).write(b"hello").unwrap();
+    pair.client_send(client_ch, s2, &FxHashSet::default())
+        .write(b"hello")
+        .unwrap();
     pair.drive();
     assert_matches!(
         pair.server_conn_mut(server_ch).poll(),
@@ -1668,7 +1720,7 @@ fn cid_rotation() {
         let _bound = (left_bound, right_bound);
         assert_matches!(
             pair.server_conn_mut(server_ch)
-                .active_local_cid_seq(PathId::INITIAL),
+                .active_local_cid_seq(PATH_ID),
             _bound
         );
         round += 1;
@@ -1686,14 +1738,13 @@ fn cid_retirement() {
 
     // Server retires current active remote CIDs
     pair.server_conn_mut(server_ch)
-        .rotate_local_cid(PathId::INITIAL, 1, Instant::now());
+        .rotate_local_cid(PATH_ID, 1, Instant::now());
     pair.drive();
     // Any unexpected behavior may trigger TransportError::CONNECTION_ID_LIMIT_ERROR
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(server_ch).is_closed());
     assert_matches!(
-        pair.client_conn_mut(client_ch)
-            .active_rem_cid_seq(PathId::INITIAL),
+        pair.client_conn_mut(client_ch).active_rem_cid_seq(PATH_ID),
         1
     );
 
@@ -1705,18 +1756,14 @@ fn cid_retirement() {
     let next_retire_prior_to = active_cid_num + 1;
     pair.client_conn_mut(client_ch).ping();
     // Server retires all valid remote CIDs
-    pair.server_conn_mut(server_ch).rotate_local_cid(
-        PathId::INITIAL,
-        next_retire_prior_to,
-        Instant::now(),
-    );
+    pair.server_conn_mut(server_ch)
+        .rotate_local_cid(PATH_ID, next_retire_prior_to, Instant::now());
     pair.drive();
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(server_ch).is_closed());
 
     assert_eq!(
-        pair.client_conn_mut(client_ch)
-            .active_rem_cid_seq(PathId::INITIAL),
+        pair.client_conn_mut(client_ch).active_rem_cid_seq(PATH_ID),
         next_retire_prior_to,
     );
 }
@@ -1730,7 +1777,9 @@ fn finish_stream_flow_control_reordered() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive_client(); // Send stream data
     pair.server
         .drive(pair.time, pair.server.addr, pair.client.addr); // Receive
@@ -1748,7 +1797,9 @@ fn finish_stream_flow_control_reordered() {
         .drive(pair.time, pair.server.addr, pair.client.addr);
     pair.server.delay_outbound(); // Delay it
 
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     pair.drive_client(); // Send FIN
     pair.server
         .drive(pair.time, pair.server.addr, pair.client.addr); // Acknowledge
@@ -1789,8 +1840,12 @@ fn handshake_1rtt_handling() {
     // Send some 1-RTT data which will be received first.
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
 
@@ -1801,9 +1856,7 @@ fn handshake_1rtt_handling() {
 
     assert!(
         pair.client_conn_mut(client_ch)
-            .stats()
-            .paths
-            .get(&PathId::INITIAL)
+            .path_stats(PATH_ID)
             .unwrap()
             .lost_packets
             != 0
@@ -1825,7 +1878,9 @@ fn stop_before_finish() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     info!("stopping stream");
@@ -1834,7 +1889,8 @@ fn stop_before_finish() {
     pair.drive();
 
     assert_matches!(
-        pair.client_send(client_ch, s).finish(),
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .finish(),
         Err(FinishError::Stopped(ERROR))
     );
 }
@@ -1847,7 +1903,9 @@ fn stop_during_finish() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
@@ -1855,7 +1913,9 @@ fn stop_during_finish() {
     const ERROR: VarInt = VarInt(42);
     pair.server_recv(server_ch, s).stop(ERROR).unwrap();
     pair.drive_server();
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     pair.drive_client();
     assert_matches!(
         pair.client_conn_mut(client_ch).poll(),
@@ -1875,7 +1935,10 @@ fn congested_tail_loss() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     // Send data without receiving ACKs until the congestion state falls below target
     while pair.client_conn_mut(client_ch).congestion_window() > TARGET {
-        let n = pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
+        let n = pair
+            .client_send(client_ch, s, &FxHashSet::default())
+            .write(&[42; 1024])
+            .unwrap();
         assert_eq!(n, 1024);
         pair.drive_client();
     }
@@ -1885,7 +1948,9 @@ fn congested_tail_loss() {
     info!("recovering");
     pair.drive();
     assert!(pair.client_conn_mut(client_ch).congestion_window() > TARGET);
-    pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(&[42; 1024])
+        .unwrap();
 }
 
 // Send a tail-loss probe when GSO segment_size is less than INITIAL_MTU
@@ -1896,7 +1961,7 @@ fn tail_loss_small_segment_size() {
     let (client_ch, server_ch) = pair.connect();
 
     // No datagrams frames received in the handshake.
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(server_stats.frame_rx.datagram, 0);
 
     const DGRAM_LEN: usize = 1000; // Below INITIAL_MTU after packet overhead.
@@ -1915,7 +1980,7 @@ fn tail_loss_small_segment_size() {
     pair.step();
 
     // Still no datagrams frames received by the server.
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(server_stats.frame_rx.datagram, 0);
 
     // Now we can send another batch of datagrams, so the PTO can send them instead of
@@ -1933,7 +1998,7 @@ fn tail_loss_small_segment_size() {
     pair.drive();
 
     // Finally the server should have received some datagrams.
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(server_stats.frame_rx.datagram, DGRAM_NUM);
 }
 
@@ -2115,7 +2180,9 @@ fn finish_acked() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     info!("client sends data to server");
     pair.drive_client(); // send data to server
     info!("server acknowledges data");
@@ -2140,7 +2207,9 @@ fn finish_acked() {
     let _ = chunks.finalize();
 
     // Finish before receiving data ack
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     // Send FIN, receive data ack
     info!("client receives ACK, sends FIN");
     pair.drive_client();
@@ -2170,12 +2239,16 @@ fn finish_retransmit() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive_client(); // send data to server
     pair.server.inbound.clear(); // Lose it
 
     // Send FIN
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     pair.drive_client();
     // Process FIN
     pair.drive_server();
@@ -2226,8 +2299,12 @@ fn repeated_request_response() {
     for _ in 0..3 {
         let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
 
-        pair.client_send(client_ch, s).write(REQUEST).unwrap();
-        pair.client_send(client_ch, s).finish().unwrap();
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(REQUEST)
+            .unwrap();
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .finish()
+            .unwrap();
 
         pair.drive();
 
@@ -2241,8 +2318,12 @@ fn repeated_request_response() {
 
         assert_matches!(chunks.next(usize::MAX), Ok(None));
         let _ = chunks.finalize();
-        pair.server_send(server_ch, s).write(RESPONSE).unwrap();
-        pair.server_send(server_ch, s).finish().unwrap();
+        pair.server_send(server_ch, s, &FxHashSet::default())
+            .write(RESPONSE)
+            .unwrap();
+        pair.server_send(server_ch, s, &FxHashSet::default())
+            .finish()
+            .unwrap();
 
         pair.drive();
 
@@ -2363,7 +2444,7 @@ fn loss_probe_requests_immediate_ack() {
     let (client_ch, _) = pair.connect();
     pair.drive();
 
-    let stats_after_connect = pair.client_conn_mut(client_ch).stats();
+    let stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     // Lose a ping
     let default_mtu = mem::replace(&mut pair.mtu, 0);
@@ -2375,7 +2456,7 @@ fn loss_probe_requests_immediate_ack() {
     pair.drive();
 
     // Assert that two IMMEDIATE_ACKs were sent (two loss probes)
-    let stats_after_recovery = pair.client_conn_mut(client_ch).stats();
+    let stats_after_recovery = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_recovery.frame_tx.immediate_ack - stats_after_connect.frame_tx.immediate_ack,
         2
@@ -2406,10 +2487,8 @@ fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
 
-    let stats = pair.client_conn_mut(client_ch).stats();
-    let client_stats = stats.paths.get(&PathId::INITIAL).unwrap();
-    let stats = pair.server_conn_mut(server_ch).stats();
-    let server_stats = stats.paths.get(&PathId::INITIAL).unwrap();
+    let client_stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
+    let server_stats = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
 
     // Sanity check (all MTU probes should have been lost)
     assert_eq!(client_stats.sent_plpmtud_probes, 9);
@@ -2482,7 +2561,7 @@ fn migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size() {
     // Sanity check: the server saw that the client address was updated
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .remote_address(None)
+            .remote_address(PATH_ID)
             .unwrap(),
         pair.client.addr
     );
@@ -2520,14 +2599,12 @@ fn connect_runs_mtud_again_after_600_seconds() {
 
     // Sanity check: the mtu has been discovered
     let client_conn = pair.client_conn_mut(client_ch);
-    let stats = client_conn.stats();
-    let client_stats = stats.paths.get(&PathId::INITIAL).unwrap();
+    let client_stats = client_conn.path_stats(PATH_ID).unwrap();
     assert_eq!(client_conn.path_mtu(), 1389);
     assert_eq!(client_stats.sent_plpmtud_probes, 5);
     assert_eq!(client_stats.lost_plpmtud_probes, 3);
     let server_conn = pair.server_conn_mut(server_ch);
-    let stats = server_conn.stats();
-    let server_stats = stats.paths.get(&PathId::INITIAL).unwrap();
+    let server_stats = server_conn.path_stats(PATH_ID).unwrap();
     assert_eq!(server_conn.path_mtu(), 1389);
     assert_eq!(server_stats.sent_plpmtud_probes, 5);
     assert_eq!(server_stats.lost_plpmtud_probes, 3);
@@ -2567,7 +2644,9 @@ fn blackhole_after_mtu_change_repairs_itself() {
     // be dropped because the link no longer supports that packet size!
     let payload = vec![42; 1300];
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s).write(&payload).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(&payload)
+        .unwrap();
     let out_of_bounds = pair.drive_bounded();
 
     if out_of_bounds {
@@ -2581,13 +2660,7 @@ fn blackhole_after_mtu_change_repairs_itself() {
     assert_eq!(buf.len(), 1300);
 
     // Sanity checks (black hole detected after 3 lost packets)
-    let client_stats = pair
-        .client_conn_mut(client_ch)
-        .stats()
-        .paths
-        .get(&PathId::INITIAL)
-        .unwrap()
-        .clone();
+    let client_stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert!(client_stats.lost_packets >= 3);
     assert!(client_stats.congestion_events >= 3);
     assert_eq!(client_stats.black_holes_detected, 1);
@@ -2600,16 +2673,10 @@ fn mtud_probes_include_immediate_ack() {
     let (client_ch, _) = pair.connect();
     pair.drive();
 
-    let stats = pair.client_conn_mut(client_ch).stats();
-    assert_eq!(
-        stats
-            .paths
-            .get(&PathId::INITIAL)
-            .unwrap()
-            .sent_plpmtud_probes,
-        4
-    );
+    let path_stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
+    assert_eq!(path_stats.sent_plpmtud_probes, 4);
 
+    let stats = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     // Each probe contains a ping and an immediate ack
     assert_eq!(stats.frame_tx.ping, 4);
     assert_eq!(stats.frame_tx.immediate_ack, 4);
@@ -2629,7 +2696,9 @@ fn packet_splitting_with_default_mtu() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
-    pair.client_send(client_ch, s).write(&payload).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(&payload)
+        .unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
     assert_eq!(pair.client.outbound.len(), 2);
@@ -2651,7 +2720,9 @@ fn packet_splitting_not_necessary_after_higher_mtu_discovered() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
-    pair.client_send(client_ch, s).write(&payload).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(&payload)
+        .unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
     assert_eq!(pair.client.outbound.len(), 1);
@@ -2667,7 +2738,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
     let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
     pair.drive();
 
-    let stats_after_connect = pair.client_conn_mut(client_ch).stats();
+    let stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     let start = pair.time;
     pair.client_conn_mut(client_ch).ping();
@@ -2678,7 +2749,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
     // Sanity check: the time hasn't advanced in the meantime)
     assert_eq!(pair.time, start);
 
-    let stats_after_ping = pair.client_conn_mut(client_ch).stats();
+    let stats_after_ping = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_ping.frame_tx.ping - stats_after_connect.frame_tx.ping,
         1
@@ -2690,7 +2761,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 
     pair.client.capture_inbound_packets = true;
     pair.drive();
-    let stats_after_drive = pair.client_conn_mut(client_ch).stats();
+    let stats_after_drive = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_drive.frame_rx.acks - stats_after_ping.frame_rx.acks,
         1
@@ -2707,7 +2778,8 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
     assert_eq!(pair.client.captured_packets.len(), 1);
     let mut frames = frame::Iter::new(
         pair.client.captured_packets.remove(0).into(),
-        cfg!(feature = "recv-ts"),
+        #[cfg(feature = "recv-ts")]
+        true,
     )
     .unwrap()
     .collect::<Result<Vec<_>, _>>()
@@ -2735,15 +2807,24 @@ fn immediate_ack_triggers_ack() {
     let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
     pair.drive();
 
-    let acks_after_connect = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let acks_after_connect = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
 
-    pair.client_conn_mut(client_ch)
-        .immediate_ack(PathId::INITIAL);
+    pair.client_conn_mut(client_ch).immediate_ack(PATH_ID);
     pair.drive_client(); // Send immediate ack
     pair.drive_server(); // Process immediate ack
     pair.drive_client(); // Give the client a chance to process the ack
 
-    let acks_after_ping = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let acks_after_ping = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
 
     assert_eq!(acks_after_ping - acks_after_connect, 1);
 }
@@ -2757,8 +2838,8 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
 
     let default_mtu = pair.mtu;
 
-    let client_stats_after_connect = pair.client_conn_mut(client_ch).stats();
-    let server_stats_after_connect = pair.server_conn_mut(server_ch).stats();
+    let client_stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
+    let server_stats_after_connect = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
 
     // Send a packet that won't arrive right away (it will be dropped and be re-sent later)
     pair.mtu = 0;
@@ -2766,7 +2847,8 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
     pair.drive_client();
 
     // Sanity check (ping sent, no ACK received)
-    let client_stats_after_first_ping = pair.client_conn_mut(client_ch).stats();
+    let client_stats_after_first_ping =
+        pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         client_stats_after_first_ping.frame_tx.ping - client_stats_after_connect.frame_tx.ping,
         1
@@ -2784,7 +2866,8 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
     pair.drive_client();
 
     // Client sanity check (ping sent, one ACK received)
-    let client_stats_after_second_ping = pair.client_conn_mut(client_ch).stats();
+    let client_stats_after_second_ping =
+        pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         client_stats_after_second_ping.frame_tx.ping - client_stats_after_connect.frame_tx.ping,
         2
@@ -2795,7 +2878,8 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
     );
 
     // Server checks (single ping received, ACK sent)
-    let server_stats_after_second_ping = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after_second_ping =
+        pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after_second_ping.frame_rx.ping - server_stats_after_connect.frame_rx.ping,
         1
@@ -2813,7 +2897,8 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
     pair.drive();
 
-    let stats_after_connect = pair.client_conn_mut(client_ch).stats();
+    let stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
+    let path_stats_after_connect = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
 
     let start = pair.time;
 
@@ -2829,7 +2914,8 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     // Sanity check: the time hasn't advanced in the meantime)
     assert_eq!(pair.time, start);
 
-    let stats_after_ping = pair.client_conn_mut(client_ch).stats();
+    let stats_after_ping = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
+    let path_stats_after_ping = pair.client_conn_mut(client_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         stats_after_ping.frame_tx.ping - stats_after_connect.frame_tx.ping,
         1
@@ -2839,16 +2925,7 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
         1
     );
     assert_eq!(
-        stats_after_ping
-            .paths
-            .get(&PathId::INITIAL)
-            .unwrap()
-            .congestion_events
-            - stats_after_connect
-                .paths
-                .get(&PathId::INITIAL)
-                .unwrap()
-                .congestion_events,
+        path_stats_after_ping.congestion_events - path_stats_after_connect.congestion_events,
         1
     );
 }
@@ -2871,12 +2948,20 @@ fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle,
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
+            .path_stats(PATH_ID)
+            .unwrap()
             .frame_tx
             .ack_frequency,
         1
     );
-    assert_eq!(pair.client_conn_mut(client_ch).stats().frame_tx.ping, 0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path_stats(PATH_ID)
+            .unwrap()
+            .frame_tx
+            .ping,
+        0
+    );
     (pair, client_ch, server_ch)
 }
 
@@ -2901,9 +2986,9 @@ fn ack_frequency_ack_delayed_from_first_of_flight() {
 
     pair.time += Duration::from_millis(5);
     // Server: receive the first ping and send no ACK
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -2915,9 +3000,9 @@ fn ack_frequency_ack_delayed_from_first_of_flight() {
 
     // Server: receive the second and third pings and send no ACK
     pair.time += Duration::from_millis(10);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         2
@@ -2929,9 +3014,9 @@ fn ack_frequency_ack_delayed_from_first_of_flight() {
 
     // Server: Send an ACK after ACK delay expires
     pair.time += Duration::from_millis(20);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_tx.acks - server_stats_before.frame_tx.acks,
         1
@@ -2950,9 +3035,9 @@ fn ack_frequency_ack_sent_after_max_ack_delay() {
 
     // Server: receive the ping, send no ACK
     pair.time += pair.latency;
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -2964,9 +3049,9 @@ fn ack_frequency_ack_sent_after_max_ack_delay() {
 
     // Server: send an ack after max_ack_delay has elapsed
     pair.time += max_ack_delay;
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         0
@@ -2998,9 +3083,9 @@ fn ack_frequency_ack_sent_after_packets_above_threshold() {
 
     // Server: receive the first ping, send no ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3012,9 +3097,9 @@ fn ack_frequency_ack_sent_after_packets_above_threshold() {
 
     // Server: receive the remaining pings, send ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         11
@@ -3053,9 +3138,9 @@ fn ack_frequency_ack_sent_after_reordered_packets_below_threshold() {
 
     // Server: receive first ping, send no ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3067,9 +3152,9 @@ fn ack_frequency_ack_sent_after_reordered_packets_below_threshold() {
 
     // Server: receive second ping, send no ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3105,9 +3190,9 @@ fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
 
     // Server: receive first ping, send no ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3119,9 +3204,9 @@ fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
 
     // Server: receive remaining ping, send ACK
     pair.time += Duration::from_millis(5);
-    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    let server_stats_before = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     pair.drive_server();
-    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    let server_stats_after = pair.server_conn_mut(server_ch).path_stats(PATH_ID).unwrap();
     assert_eq!(
         server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
         1
@@ -3140,7 +3225,8 @@ fn ack_frequency_update_max_delay() {
     // Ack frequency was sent initially
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
+            .path_stats(PATH_ID)
+            .unwrap()
             .frame_rx
             .ack_frequency,
         1
@@ -3154,7 +3240,8 @@ fn ack_frequency_update_max_delay() {
     // No change in ACK frequency
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
+            .path_stats(PATH_ID)
+            .unwrap()
             .frame_rx
             .ack_frequency,
         1
@@ -3169,7 +3256,8 @@ fn ack_frequency_update_max_delay() {
     // ACK frequency updated
     assert!(
         pair.server_conn_mut(server_ch)
-            .stats()
+            .path_stats(PATH_ID)
+            .unwrap()
             .frame_rx
             .ack_frequency
             >= 2
@@ -3198,7 +3286,12 @@ fn pure_sender_voluntarily_acks() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
 
-    let receiver_acks_initial = pair.server_conn_mut(server_ch).stats().frame_rx.acks;
+    let receiver_acks_initial = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
 
     for _ in 0..100 {
         const MSG: &[u8] = b"hello";
@@ -3209,7 +3302,12 @@ fn pure_sender_voluntarily_acks() {
         assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), MSG);
     }
 
-    let receiver_acks_final = pair.server_conn_mut(server_ch).stats().frame_rx.acks;
+    let receiver_acks_final = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PATH_ID)
+        .unwrap()
+        .frame_rx
+        .acks;
     assert!(receiver_acks_final > receiver_acks_initial);
 }
 
@@ -3293,9 +3391,13 @@ fn stream_gso() {
     // datagram batches
     info!("sending");
     for _ in 0..20 {
-        pair.client_send(client_ch, s).write(&[0; 1024]).unwrap();
+        pair.client_send(client_ch, s, &FxHashSet::default())
+            .write(&[0; 1024])
+            .unwrap();
     }
-    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .finish()
+        .unwrap();
     pair.drive();
     let final_ios = pair.client_conn_mut(client_ch).stats().udp_tx.ios;
     assert_eq!(final_ios - initial_ios, 2);

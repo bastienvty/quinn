@@ -20,6 +20,7 @@ use crate::{
     crypto::{
         self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
     },
+    frame::MaybeFrame,
     transport_parameters::TransportParameters,
 };
 
@@ -100,7 +101,7 @@ impl crypto::Session for TlsSession {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),
-                    frame: None,
+                    frame: MaybeFrame::None,
                     reason: e.to_string(),
                 }
             } else {

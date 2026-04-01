@@ -190,7 +190,7 @@ impl TransportParameters {
                 .datagram_receive_buffer_size
                 .map(|x| (x.min(u16::MAX.into()) as u16).into()),
             grease_quic_bit: endpoint_config.grease_quic_bit,
-            min_ack_delay: config.ack_frequency_config.is_some().then_some(
+            min_ack_delay: Some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),
             ),
             grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
@@ -203,7 +203,7 @@ impl TransportParameters {
             max_receive_timestamps_per_ack: Some(VarInt(32)),
             #[cfg(feature = "recv-ts")]
             receive_timestamps_exponent: VarInt(2),
-            initial_max_path_id: config.max_additional_paths.map(PathId::from),
+            initial_max_path_id: config.max_additional_paths.map(PathId::new),
             ..Self::default()
         }
     }
@@ -532,7 +532,14 @@ impl TransportParameters {
                     params.max_receive_timestamps_per_ack = Some(r.get().unwrap())
                 }
                 TransportParameterId::InitialMaxPathId => {
-                    params.initial_max_path_id = Some(r.get().unwrap());
+                    if params.initial_max_path_id.is_some() {
+                        return Err(Error::Malformed);
+                    }
+                    let v: PathId = r.get().map_err(|_| Error::IllegalValue)?;
+                    if len != v.size() {
+                        return Err(Error::Malformed);
+                    }
+                    params.initial_max_path_id = Some(v);
                 }
                 _ => {
                     macro_rules! parse {
@@ -570,10 +577,6 @@ impl TransportParameters {
             || params.min_ack_delay.is_some_and(|min_ack_delay| {
                 // min_ack_delay uses microseconds, whereas max_ack_delay uses milliseconds
                 min_ack_delay.0 > params.max_ack_delay.0 * 1_000
-            })
-            // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#section-2.1-5
-            || params.initial_max_path_id.is_some_and(|path_id| {
-                path_id > PathId::MAX
             })
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-8
             || (side.is_server()
@@ -706,7 +709,7 @@ pub(crate) enum TransportParameterId {
     ReceiveTimestampsExponent = 0xff0a003,
 
     // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#transport-parameters
-    InitialMaxPathId = 0x0F739BBC1B666D0D,
+    InitialMaxPathId = 0x3E,
 }
 
 impl TransportParameterId {
@@ -815,13 +818,42 @@ mod test {
             }),
             grease_quic_bit: true,
             min_ack_delay: Some(2_000u32.into()),
-            initial_max_path_id: Some(PathId::MAX),
             ..TransportParameters::default()
         };
         params.write(&mut buf);
         assert_eq!(
             TransportParameters::read(Side::Client, &mut buf.as_slice()).unwrap(),
             params
+        );
+    }
+
+    #[test]
+    fn multipath_coding() {
+        let mut buf = Vec::new();
+        let mut params = TransportParameters {
+            initial_max_path_id: None,
+            ..TransportParameters::default()
+        };
+        params.write(&mut buf);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()),
+            Ok(params)
+        );
+        params.initial_max_path_id = Some(PathId::MAX);
+        buf.clear();
+        params.write(&mut buf);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()).unwrap(),
+            params
+        );
+        buf.clear();
+        buf.write_var(TransportParameterId::InitialMaxPathId as u64);
+        let value = VarInt::from_u64(u64::from(u32::MAX) + 1).unwrap();
+        buf.write_var(value.size() as u64);
+        buf.write(value);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()),
+            Err(Error::IllegalValue)
         );
     }
 

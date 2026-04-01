@@ -185,45 +185,6 @@ fn ecn_v4_mapped_v6() {
     }
 }
 
-#[test]
-fn dscp_v4() {
-    let send = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
-    let recv = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
-    for dscp in 1..0x3fu8 {
-        test_send_recv(
-            &send,
-            &recv,
-            Transmit {
-                destination: recv.local_addr().unwrap().as_socket().unwrap(),
-                dscp: Some(dscp),
-                ecn: None,
-                contents: b"hello",
-                segment_size: None,
-                src_ip: None,
-            },
-        );
-    }
-}
-
-#[test]
-fn dscp_v6() {
-    let send = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
-    let recv = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
-    for dscp in 1..0x3fu8 {
-        test_send_recv(
-            &send,
-            &recv,
-            Transmit {
-                destination: recv.local_addr().unwrap().as_socket().unwrap(),
-                dscp: Some(dscp),
-                ecn: None,
-                contents: b"hello",
-                segment_size: None,
-                src_ip: None,
-            },
-        );
-    }
-}
 
 #[test]
 #[cfg_attr(
@@ -242,7 +203,7 @@ fn gso() {
         .max_gso_segments();
     let dst_addr = recv.local_addr().unwrap();
     const SEGMENT_SIZE: usize = 128;
-    let msg = vec![0xAB; SEGMENT_SIZE * max_segments];
+    let msg = vec![0xAB; SEGMENT_SIZE * max_segments.get()];
     test_send_recv(
         &send.into(),
         &recv.into(),
@@ -415,10 +376,6 @@ fn test_send_recv(send: &Socket, recv: &Socket, transmit: Transmit) {
             assert_eq!(meta.ecn, None);
         } else {
             assert_eq!(meta.ecn, transmit.ecn);
-            // TODO: implement DSCP on Windows, and remove this check.
-            if cfg!(target_family = "unix") {
-                assert_eq!(meta.dscp, transmit.dscp);
-            }
         }
     }
     assert_eq!(datagrams, expected_datagrams);

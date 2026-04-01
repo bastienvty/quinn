@@ -6,7 +6,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use proto::{ClosedStream, ConnectionError, FinishError, StreamId, Written};
+use proto::{ClosedStream, ConnectionError, FinishError, PathId, StreamId, Written};
+use rustc_hash::FxHashSet;
 use thiserror::Error;
 
 use crate::{
@@ -34,6 +35,7 @@ use crate::{
 pub struct SendStream {
     conn: ConnectionRef,
     stream: StreamId,
+    paths: FxHashSet<PathId>,
     is_0rtt: bool,
 }
 
@@ -42,6 +44,7 @@ impl SendStream {
         Self {
             conn,
             stream,
+            paths: FxHashSet::default(),
             is_0rtt,
         }
     }
@@ -148,7 +151,7 @@ impl SendStream {
             return Poll::Ready(Err(WriteError::ConnectionLost(x.clone())));
         }
 
-        let result = match write_fn(&mut conn.inner.send_stream(self.stream)) {
+        let result = match write_fn(&mut conn.inner.send_stream(self.stream, &self.paths)) {
             Ok(result) => result,
             Err(Blocked) => {
                 conn.blocked_writers.insert(self.stream, cx.waker().clone());
@@ -179,7 +182,7 @@ impl SendStream {
     /// incorrect assumptions about the stream's state.
     pub fn finish(&mut self) -> Result<(), ClosedStream> {
         let mut conn = self.conn.state.lock("finish");
-        match conn.inner.send_stream(self.stream).finish() {
+        match conn.inner.send_stream(self.stream, &self.paths).finish() {
             Ok(()) => {
                 conn.wake();
                 Ok(())
@@ -205,7 +208,9 @@ impl SendStream {
         if self.is_0rtt && conn.check_0rtt().is_err() {
             return Ok(());
         }
-        conn.inner.send_stream(self.stream).reset(error_code)?;
+        conn.inner
+            .send_stream(self.stream, &self.paths)
+            .reset(error_code)?;
         conn.wake();
         Ok(())
     }
@@ -219,14 +224,16 @@ impl SendStream {
     /// impact on performance.
     pub fn set_priority(&self, priority: i32) -> Result<(), ClosedStream> {
         let mut conn = self.conn.state.lock("SendStream::set_priority");
-        conn.inner.send_stream(self.stream).set_priority(priority)?;
+        conn.inner
+            .send_stream(self.stream, &self.paths)
+            .set_priority(priority)?;
         Ok(())
     }
 
     /// Get the priority of the send stream
     pub fn priority(&self) -> Result<i32, ClosedStream> {
         let mut conn = self.conn.state.lock("SendStream::priority");
-        conn.inner.send_stream(self.stream).priority()
+        conn.inner.send_stream(self.stream, &self.paths).priority()
     }
 
     /// Completes when the peer stops the stream or reads the stream to completion
@@ -244,6 +251,7 @@ impl SendStream {
     ) -> impl Future<Output = Result<Option<VarInt>, StoppedError>> + Send + Sync + 'static {
         let conn = self.conn.clone();
         let stream = self.stream;
+        let paths = self.paths.clone();
         let is_0rtt = self.is_0rtt;
         async move {
             loop {
@@ -256,7 +264,7 @@ impl SendStream {
                 let notify;
                 {
                     let mut conn = conn.state.lock("SendStream::stopped");
-                    if let Some(output) = send_stream_stopped(&mut conn, stream, is_0rtt) {
+                    if let Some(output) = send_stream_stopped(&mut conn, stream, &paths, is_0rtt) {
                         return output;
                     }
 
@@ -287,6 +295,24 @@ impl SendStream {
     ) -> Poll<Result<usize, WriteError>> {
         pin!(self.get_mut().write(buf)).as_mut().poll(cx)
     }
+
+    /// Pin this stream to a specific set of network paths
+    ///
+    /// Restricts transmission of this stream's data to the given [`PathId`]s. Future writes will
+    /// only be sent over these paths. Passing an empty slice removes all path restrictions,
+    /// allowing data to be sent over any available path (the default behavior).
+    ///
+    /// This replaces the stream's current path set entirely. To add paths incrementally, call
+    /// this method with the full desired set each time.
+    ///
+    /// Returns `Err` if the stream has already been closed.
+    pub fn set_paths(&mut self, paths: &[PathId]) -> Result<(), ClosedStream> {
+        let mut conn = self.conn.state.lock("SendStream::set_paths");
+        self.paths = paths.iter().copied().collect();
+        conn.inner
+            .send_stream(self.stream, &self.paths)
+            .update_paths()
+    }
 }
 
 /// Check if a send stream is stopped.
@@ -296,12 +322,13 @@ impl SendStream {
 fn send_stream_stopped(
     conn: &mut State,
     stream: StreamId,
+    paths: &FxHashSet<PathId>,
     is_0rtt: bool,
 ) -> Option<Result<Option<VarInt>, StoppedError>> {
     if is_0rtt && conn.check_0rtt().is_err() {
         return Some(Err(StoppedError::ZeroRttRejected));
     }
-    match conn.inner.send_stream(stream).stopped() {
+    match conn.inner.send_stream(stream, paths).stopped() {
         Err(ClosedStream { .. }) => Some(Ok(None)),
         Ok(Some(error_code)) => Some(Ok(Some(error_code))),
         Ok(None) => conn.error.clone().map(|error| Err(error.into())),
@@ -351,10 +378,15 @@ impl Drop for SendStream {
         if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
             return;
         }
-        match conn.inner.send_stream(self.stream).finish() {
+        match conn.inner.send_stream(self.stream, &self.paths).finish() {
             Ok(()) => conn.wake(),
             Err(FinishError::Stopped(reason)) => {
-                if conn.inner.send_stream(self.stream).reset(reason).is_ok() {
+                if conn
+                    .inner
+                    .send_stream(self.stream, &self.paths)
+                    .reset(reason)
+                    .is_ok()
+                {
                     conn.wake();
                 }
             }

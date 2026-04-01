@@ -77,6 +77,7 @@ pub(super) fn decrypt_packet_body(
     conn_key_phase: bool,
     prev_crypto: Option<&PrevCrypto>,
     next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
+    rx_packet: u64,
 ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
     if !packet.header.is_protected() {
         // Unprotected packets also don't have packet numbers
@@ -90,12 +91,6 @@ pub(super) fn decrypt_packet_body(
             "Non-data packets must be sent on the initial path",
         )));
     }
-    // Packets that do not belong to known path ids are valid as long as they can be decrypted. In
-    // this case we assume the initial packet number
-    let rx_packet = spaces[epoch]
-        .pns(id)
-        .map(|space| space.rx_packet)
-        .unwrap_or_default();
     let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
     let packet_key_phase = packet.header.key_phase();
 
@@ -106,7 +101,7 @@ pub(super) fn decrypt_packet_body(
         &spaces[epoch].crypto.as_ref().unwrap().packet.remote
     } else if let Some(prev) = prev_crypto.and_then(|crypto| {
         // If this packet comes prior to acknowledgment of the key update by the peer,
-        if crypto.end_packet.map_or(true, |(pn, _)| number < pn) {
+        if crypto.end_packet.is_none_or(|(pn, _)| number < pn) {
             // use the previous keys.
             Some(crypto)
         } else {

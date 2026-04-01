@@ -3,7 +3,7 @@ use std::{convert::TryInto, fmt};
 use bytes::{Buf, BufMut};
 use thiserror::Error;
 
-use crate::coding::{self, Codec, UnexpectedEnd};
+use crate::coding::{self, Decodable, Encodable, UnexpectedEnd};
 
 #[cfg(feature = "arbitrary")]
 use arbitrary::Arbitrary;
@@ -139,7 +139,24 @@ impl<'arbitrary> Arbitrary<'arbitrary> for VarInt {
 #[error("value too large for varint encoding")]
 pub struct VarIntBoundsExceeded;
 
-impl Codec for VarInt {
+impl Encodable for VarInt {
+    fn encode<B: BufMut>(&self, w: &mut B) {
+        let x = self.0;
+        if x < 2u64.pow(6) {
+            w.put_u8(x as u8);
+        } else if x < 2u64.pow(14) {
+            w.put_u16((0b01 << 14) | x as u16);
+        } else if x < 2u64.pow(30) {
+            w.put_u32((0b10 << 30) | x as u32);
+        } else if x < 2u64.pow(62) {
+            w.put_u64((0b11 << 62) | x);
+        } else {
+            unreachable!("malformed VarInt")
+        }
+    }
+}
+
+impl Decodable for VarInt {
     fn decode<B: Buf>(r: &mut B) -> coding::Result<Self> {
         if !r.has_remaining() {
             return Err(UnexpectedEnd);
@@ -174,20 +191,5 @@ impl Codec for VarInt {
             _ => unreachable!(),
         };
         Ok(Self(x))
-    }
-
-    fn encode<B: BufMut>(&self, w: &mut B) {
-        let x = self.0;
-        if x < 2u64.pow(6) {
-            w.put_u8(x as u8);
-        } else if x < 2u64.pow(14) {
-            w.put_u16((0b01 << 14) | x as u16);
-        } else if x < 2u64.pow(30) {
-            w.put_u32((0b10 << 30) | x as u32);
-        } else if x < 2u64.pow(62) {
-            w.put_u64((0b11 << 62) | x);
-        } else {
-            unreachable!("malformed VarInt")
-        }
     }
 }

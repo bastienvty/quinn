@@ -178,7 +178,7 @@ async fn handle_connection(root: Arc<Path>, conn: quinn::Incoming) -> Result<()>
     let connection = conn.await?;
     let span = info_span!(
         "connection",
-        remote = %connection.remote_address(),
+        remote = %connection.remote_address().unwrap(),
         protocol = %connection
             .handshake_data()
             .unwrap()

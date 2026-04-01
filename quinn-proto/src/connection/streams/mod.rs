@@ -4,15 +4,12 @@ use std::{
 };
 
 use bytes::Bytes;
+use rustc_hash::FxHashSet;
 use thiserror::Error;
 use tracing::trace;
 
-use super::spaces::{Retransmits, ThinRetransmits};
-use crate::{
-    Dir, StreamId, VarInt,
-    connection::streams::state::{get_or_insert_recv, get_or_insert_send},
-    frame,
-};
+use super::spaces::Retransmits;
+use crate::{Dir, PathId, StreamId, VarInt, frame};
 
 mod recv;
 use recv::Recv;
@@ -26,6 +23,7 @@ pub use send::{FinishError, WriteError, Written};
 mod state;
 #[allow(unreachable_pub)] // fuzzing only
 pub use state::StreamsState;
+use state::{get_or_insert_recv, get_or_insert_send};
 
 /// Access to streams
 pub struct Streams<'a> {
@@ -198,6 +196,7 @@ pub struct SendStream<'a> {
     pub(super) state: &'a mut StreamsState,
     pub(super) pending: &'a mut Retransmits,
     pub(super) conn_state: &'a super::State,
+    pub(super) paths: &'a FxHashSet<PathId>,
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
@@ -269,7 +268,20 @@ impl<'a> SendStream<'a> {
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            if self.paths.is_empty() {
+                // If the list is empty, we consider that all the paths are allowed
+                self.state
+                    .pending
+                    .iter_mut()
+                    .for_each(|(_, p)| p.push_pending(self.id, stream.priority));
+            } else {
+                for path in self.paths {
+                    self.state
+                        .pending
+                        .get_mut(*path)
+                        .map(|p| p.push_pending(self.id, stream.priority));
+                }
+            }
         }
         Ok(written)
     }
@@ -300,7 +312,20 @@ impl<'a> SendStream<'a> {
         let was_pending = stream.is_pending();
         stream.finish()?;
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            if self.paths.is_empty() {
+                // If the list is empty, we consider that all the paths are allowed
+                self.state
+                    .pending
+                    .iter_mut()
+                    .for_each(|(_, p)| p.push_pending(self.id, stream.priority));
+            } else {
+                for path in self.paths {
+                    self.state
+                        .pending
+                        .get_mut(*path)
+                        .map(|p| p.push_pending(self.id, stream.priority));
+                }
+            }
         }
 
         Ok(())
@@ -365,6 +390,52 @@ impl<'a> SendStream<'a> {
 
         Ok(stream.as_ref().map(|s| s.priority).unwrap_or_default())
     }
+
+    /// Apply the stream's allowed-path set to the underlying send state
+    ///
+    /// Replaces the stream's `allowed_paths` with `self.paths`. An empty set means all paths are
+    /// permitted, a non-empty set restricts transmission to only those paths.
+    ///
+    /// Returns `Err` if the stream has already been closed.
+    pub fn update_paths(&mut self) -> Result<(), ClosedStream> {
+        let max_send_data = self.state.max_send_data(self.id);
+        let stream = self
+            .state
+            .send
+            .get_mut(&self.id)
+            .map(get_or_insert_send(max_send_data))
+            .ok_or(ClosedStream { _private: () })?;
+
+        stream.allowed_paths.clone_from(self.paths);
+
+        // If the stream already has buffered data, eagerly enqueue it on the newly
+        // allowed paths so it becomes schedulable there immediately. We use
+        // `contains` to avoid inserting duplicates (O(n) scan, acceptable because
+        // the pending queue is small and `set_paths` is infrequent).
+        //
+        // Stale entries that remain in old paths' queues (paths the stream is no
+        // longer pinned to) are harmless: `write_stream_frames` checks
+        // `allowed_paths` on pop and discards mismatches.
+        if stream.is_pending() {
+            let priority = stream.priority;
+            if self.paths.is_empty() {
+                self.state.pending.iter_mut().for_each(|(_, p)| {
+                    if !p.contains(self.id) {
+                        p.push_pending(self.id, priority);
+                    }
+                });
+            } else {
+                for path in self.paths.iter() {
+                    self.state.pending.get_mut(*path).map(|p| {
+                        if !p.contains(self.id) {
+                            p.push_pending(self.id, priority);
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A queue of streams with pending outgoing data, sorted by priority
@@ -416,6 +487,14 @@ impl PendingStreamsQueue {
         });
     }
 
+    #[allow(dead_code)]
+    fn peek(&self) -> Option<StreamId> {
+        self.next
+            .as_ref()
+            .map(|s| s.id)
+            .or_else(|| self.streams.peek().map(|s| s.id))
+    }
+
     fn pop(&mut self) -> Option<PendingStream> {
         self.next.take().or_else(|| self.streams.pop())
     }
@@ -427,6 +506,11 @@ impl PendingStreamsQueue {
 
     fn iter(&self) -> impl Iterator<Item = &PendingStream> {
         self.next.iter().chain(self.streams.iter())
+    }
+
+    /// Whether the queue contains an entry for the given stream
+    fn contains(&self, id: StreamId) -> bool {
+        self.next.as_ref().is_some_and(|s| s.id == id) || self.streams.iter().any(|s| s.id == id)
     }
 
     #[cfg(test)]

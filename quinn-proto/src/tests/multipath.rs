@@ -36,6 +36,27 @@ fn multipath_pair(
     let (client_ch, server_ch) = pair.connect_with(client_cfg);
     pair.drive();
     info!("connected");
+
+    let client_conn = pair.client_conn_mut(client_ch);
+    let neg = client_conn.negotiated_max_path_id().unwrap();
+    for _ in 1..=neg.0 {
+        assert_matches!(
+            client_conn.poll().unwrap(),
+            Event::Path(PathEvent::Issued { id: _ })
+        );
+    }
+    assert!(client_conn.poll().is_none());
+
+    let server_conn = pair.server_conn_mut(server_ch);
+    let neg = server_conn.negotiated_max_path_id().unwrap();
+    for _ in 1..=neg.0 {
+        assert_matches!(
+            server_conn.poll().unwrap(),
+            Event::Path(PathEvent::Issued { id: _ })
+        );
+    }
+    assert!(server_conn.poll().is_none());
+
     (pair, client_ch, server_ch)
 }
 
@@ -99,8 +120,22 @@ fn path_acks() {
     let (mut pair, client_ch, _) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
     let client_conn = pair.client_conn_mut(client_ch);
-    assert!(client_conn.stats().frame_rx.path_acks > 0);
-    assert!(client_conn.stats().frame_tx.path_acks > 0);
+    assert!(
+        client_conn
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .frame_rx
+            .path_acks
+            > 0
+    );
+    assert!(
+        client_conn
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .frame_tx
+            .path_acks
+            > 0
+    );
 }
 
 #[test]
@@ -158,13 +193,19 @@ fn path_status() {
     );
     assert!(server_conn.poll().is_none());
 
-    let client_stats = pair.client_conn_mut(client_ch).stats();
+    let client_stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(client_stats.frame_tx.path_status_available, 1);
     assert_eq!(client_stats.frame_tx.path_status_backup, 1);
     assert_eq!(client_stats.frame_rx.path_status_available, 1);
     assert_eq!(client_stats.frame_rx.path_status_backup, 0);
 
-    let server_stats = pair.server_conn_mut(server_ch).stats();
+    let server_stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(server_stats.frame_tx.path_status_available, 1);
     assert_eq!(server_stats.frame_tx.path_status_backup, 0);
     assert_eq!(server_stats.frame_rx.path_status_available, 1);
@@ -204,7 +245,10 @@ fn max_path_id() {
 
     // Server should have sent 4 PATH_NEW_CONNECTION_ID frames because the first CID is emitted during handshake
     let mut server_new_cids = CidQueue::LEN as u64 - 1;
-    let stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.max_path_id, 0);
     assert_eq!(stats.frame_tx.path_new_connection_id, server_new_cids);
 
@@ -214,9 +258,12 @@ fn max_path_id() {
 
     // Server increases MAX_PATH_ID
     pair.server_conn_mut(server_ch)
-        .set_max_path_id(Instant::now(), PathId(MAX_ADD_PATHS));
+        .set_max_path_id(Instant::now(), MAX_ADD_PATHS);
     pair.drive();
-    let stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
 
     // Server should have sent MAX_PATH_ID and new CIDs
     server_new_cids += (MAX_ADD_PATHS as u64) * CidQueue::LEN as u64;
@@ -229,9 +276,12 @@ fn max_path_id() {
 
     // Client increases MAX_PATH_ID, as it is greater than server's, no new CIDs are sent
     pair.client_conn_mut(client_ch)
-        .set_max_path_id(Instant::now(), PathId(MAX_ADD_PATHS + 1));
+        .set_max_path_id(Instant::now(), MAX_ADD_PATHS + 1);
     pair.drive();
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
 
     // Server and client should not have sent any new CIDs
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -254,7 +304,10 @@ fn paths_blocked() {
     pair.drive();
 
     // Client should have sent a PATHS_BLOCKED frame that the server ignores
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 1);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
 
@@ -264,13 +317,13 @@ fn paths_blocked() {
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.stats();
+    let stats = server_conn.path_stats(PathId::INITIAL).unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 1);
 
     // Client increases MAX_PATH_ID to 1 but cannot open a path as server's max is still 0
     let client_conn = pair.client_conn_mut(client_ch);
-    client_conn.set_max_path_id(Instant::now(), PathId(1));
+    client_conn.set_max_path_id(Instant::now(), 1);
     assert_matches!(
         client_conn.open_path(local, remote, Instant::now()),
         Err(PathError::MaxPathIdReached(MaxPathIdError::Remote))
@@ -279,7 +332,10 @@ fn paths_blocked() {
 
     // Client should have sent a PATHS_BLOCKED frame that the server ignores
     // with a MAX_PATH_ID frame that does not trigger new CIDs as server's max is still 0
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 2);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -291,7 +347,7 @@ fn paths_blocked() {
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.stats();
+    let stats = server_conn.path_stats(PathId::INITIAL).unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 2);
     assert_eq!(stats.frame_tx.max_path_id, 0);
@@ -300,8 +356,7 @@ fn paths_blocked() {
     // Server increases MAX_PATH_ID to 2, client can now open a path but cannot open another one
     // as its max is only 1
     let now = Instant::now();
-    pair.server_conn_mut(client_ch)
-        .set_max_path_id(now, PathId(2));
+    pair.server_conn_mut(client_ch).set_max_path_id(now, 2);
     pair.drive();
 
     let client_conn = pair.client_conn_mut(client_ch);
@@ -313,12 +368,18 @@ fn paths_blocked() {
     pair.drive();
 
     // Client should have not sent any PATHS_BLOCKED frame as the blockage comes from itself
-    let stats = pair.client_conn_mut(client_ch).stats();
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 2);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
     assert_eq!(stats.frame_tx.max_path_id, 1);
     assert_eq!(stats.frame_rx.max_path_id, 1);
-    let stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 2);
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -331,7 +392,7 @@ fn path_cids_blocked() {
     let (mut pair, client_ch, server_ch) = multipath_pair(0, 1);
 
     pair.client_conn_mut(client_ch)
-        .set_max_path_id(Instant::now(), PathId(1));
+        .set_max_path_id(Instant::now(), 1);
     pair.drive_client();
 
     // Client will not have received any CIDs before trying to open a path,
@@ -349,14 +410,16 @@ fn path_cids_blocked() {
     // The server will issue an entire batch of CIDs for the path.
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .stats()
+            .path_stats(PathId::INITIAL)
+            .unwrap()
             .frame_tx
             .path_cids_blocked,
         1
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .stats()
+            .path_stats(PathId::INITIAL)
+            .unwrap()
             .frame_rx
             .path_cids_blocked,
         1
@@ -369,7 +432,10 @@ fn cid_initial_issued() {
     const ACTIVE_CID_LIMIT: u64 = CidQueue::LEN as _;
     let (mut pair, client_ch, _server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
-    let client_stats = pair.client_conn_mut(client_ch).stats();
+    let client_stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
 
     // Peers do not send NEW_CONNECTION_ID frames when multipath is enabled
     assert_eq!(client_stats.frame_tx.new_connection_id, 0);
@@ -469,7 +535,10 @@ fn cid_rotation() {
     // Decrement by 1 because only complete rounds are counted
     round -= 1;
 
-    let stats = pair.server_conn_mut(server_ch).stats();
+    let stats = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap();
     dbg!(&stats);
 
     // Peers should never send any NEW_CONNECTION_ID or RETIRE_CONNECTION_ID frames when multipath is enabled.
@@ -660,7 +729,7 @@ fn path_abandon_unconfirmed() {
         Event::ConnectionLost {
             reason: ConnectionError::ConnectionClosed(ConnectionClose {
                 error_code: TransportErrorCode::PROTOCOL_VIOLATION,
-                frame_type: Some(FrameType::PATH_ABANDON),
+                frame_type: frame::MaybeFrame::Known(FrameType::PathAbandon),
                 ..
             })
         }
@@ -670,13 +739,13 @@ fn path_abandon_unconfirmed() {
 #[test]
 fn close_path() {
     let _guard = subscribe();
-    const PATH_ID: PathId = PathId(0);
+    const PATH_CLOSE: PathId = PathId(0);
 
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
-    let _path_id = pair
+    let path_one = pair
         .client_conn_mut(client_ch)
         .open_path(client_addr, server_addr, Instant::now())
         .unwrap();
@@ -684,16 +753,16 @@ fn close_path() {
 
     let client_conn = pair.client_conn_mut(client_ch);
     client_conn.poll().unwrap(); // Validated
-    assert!(client_conn.close_path(Instant::now(), PATH_ID).is_ok());
+    assert!(client_conn.close_path(Instant::now(), PATH_CLOSE).is_ok());
     pair.drive();
     let client_conn = pair.client_conn_mut(client_ch);
     assert_matches!(
         client_conn.poll().unwrap(),
-        Event::Path(PathEvent::Closed { id, error_code: TransportErrorCode::APPLICATION_ABANDON_PATH }) if id == PATH_ID
+        Event::Path(PathEvent::Closed { id, error_code: TransportErrorCode::APPLICATION_ABANDON_PATH }) if id == PATH_CLOSE
     );
     assert_matches!(
         client_conn.poll().unwrap(),
-        Event::Path(PathEvent::Abandoned { id, .. }) if id == PATH_ID
+        Event::Path(PathEvent::Abandoned { id, .. }) if id == PATH_CLOSE
     );
     assert!(client_conn.poll().is_none());
 
@@ -701,15 +770,15 @@ fn close_path() {
     server_conn.poll().unwrap(); // Opened
     server_conn.poll().unwrap(); // Validated
     assert_matches!(server_conn.poll().unwrap(),
-        Event::Path(PathEvent::Closed { id, error_code: TransportErrorCode::APPLICATION_ABANDON_PATH }) if id == PATH_ID
+        Event::Path(PathEvent::Closed { id, error_code: TransportErrorCode::APPLICATION_ABANDON_PATH }) if id == PATH_CLOSE
     );
     assert_matches!(
         server_conn.poll().unwrap(),
-        Event::Path(PathEvent::Abandoned { id, .. }) if id == PATH_ID
+        Event::Path(PathEvent::Abandoned { id, .. }) if id == PATH_CLOSE
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.stats();
+    let stats = server_conn.path_stats(path_one).unwrap();
     assert_eq!(stats.frame_tx.path_abandon, 1);
     assert_eq!(stats.frame_rx.path_abandon, 1);
 }
@@ -827,7 +896,9 @@ fn paths_available_backup() {
     let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     // Server receives the stream opened event
@@ -847,7 +918,9 @@ fn paths_available_backup() {
     let _ = chunks.finalize();
 
     // Server sends response back
-    pair.server_send(server_ch, s).write(MSG).unwrap();
+    pair.server_send(server_ch, s, &FxHashSet::default())
+        .write(MSG)
+        .unwrap();
     pair.drive();
 
     // Client receives the data
@@ -864,4 +937,349 @@ fn paths_available_backup() {
     let _ = chunks.finalize();
 
     // Client SHOULD have sent stream data on path ID 1 but could have received on either path
+}
+
+#[test]
+fn key_update() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+    let client_conn = pair.client_conn_mut(client_ch);
+    let add_path = client_conn
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let s = pair
+        .client_conn_mut(client_ch)
+        .streams()
+        .open(Dir::Bi)
+        .expect("couldn't open first stream");
+
+    const MSG1: &[u8] = b"hello1";
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG1)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG1
+    );
+    let _ = chunks.finalize();
+
+    info!("initiating key update");
+    pair.client_conn_mut(client_ch).force_key_update();
+
+    const MSG2: &[u8] = b"hello2";
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG2)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 6 && chunk.bytes == MSG2
+    );
+    let _ = chunks.finalize();
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .close_path(Instant::now(), PathId::INITIAL)
+            .is_ok()
+    );
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    const MSG3: &[u8] = b"hello3";
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG3)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 12 && chunk.bytes == MSG3
+    );
+    let _ = chunks.finalize();
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path_stats(add_path)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .path_stats(add_path)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+}
+
+#[test]
+fn zero_rtt() {
+    let _guard = subscribe();
+
+    // Build a multipath-enabled pair with address validation (needed for 0-RTT)
+    let multipath_transport_cfg = Arc::new(TransportConfig {
+        max_additional_paths: Some(MAX_ADD_PATHS),
+        packet_scheduler: Some(Arc::new(MinRTTSchedulerConfig)),
+        ..TransportConfig::default()
+    });
+    let server_cfg = Arc::new(ServerConfig {
+        transport: multipath_transport_cfg.clone(),
+        ..server_config()
+    });
+    let server = Endpoint::new(Default::default(), Some(server_cfg), true, None);
+    let client = Endpoint::new(Default::default(), None, true, None);
+
+    let mut pair = Pair::new_from_endpoint(client, server);
+    pair.server.handle_incoming = Box::new(validate_incoming);
+
+    let client_cfg = ClientConfig {
+        transport: multipath_transport_cfg.clone(),
+        ..client_config()
+    };
+
+    // Establish initial multipath connection
+    let (client_ch, server_ch) = pair.connect_with(client_cfg.clone());
+    pair.drive();
+
+    // Drain path Issued events
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Open an additional path
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+    let _path_one = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Close the initial path, keeping only the additional path
+    pair.client_conn_mut(client_ch)
+        .close_path(Instant::now(), PathId::INITIAL)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Send data on the remaining path to confirm it works
+    let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
+    const MSG1: &[u8] = b"before 0rtt";
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG1)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG1
+    );
+    let _ = chunks.finalize();
+
+    // Gracefully close the connection to preserve the session ticket for 0-RTT
+    pair.client
+        .connections
+        .get_mut(&client_ch)
+        .unwrap()
+        .close(pair.time, VarInt(0), [][..].into());
+    pair.drive();
+
+    // Change client address to simulate reconnecting from a different port
+    pair.client.addr = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+
+    // Reconnect with 0-RTT
+    info!("resuming session with 0-RTT");
+    let client_ch = pair.begin_connect(client_cfg);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+
+    // Send 0-RTT data before handshake completes
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    const MSG_0RTT: &[u8] = b"Hello, 0-RTT multipath!";
+    pair.client_send(client_ch, s, &FxHashSet::default())
+        .write(MSG_0RTT)
+        .unwrap();
+    pair.drive();
+
+    // Verify 0-RTT was accepted
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::HandshakeDataReady)
+    );
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::Connected)
+    );
+    assert!(pair.client_conn_mut(client_ch).accepted_0rtt());
+
+    let server_ch = pair.server.assert_accept();
+
+    // Drain all events on the new multipath connection (Issued, HandshakeDataReady, Connected, Stream)
+    let mut got_stream_opened = false;
+    while let Some(ev) = pair.server_conn_mut(server_ch).poll() {
+        if matches!(ev, Event::Stream(StreamEvent::Opened { dir: Dir::Uni })) {
+            got_stream_opened = true;
+        }
+    }
+    assert!(
+        got_stream_opened,
+        "server should have received the 0-RTT stream"
+    );
+
+    // Verify server received the 0-RTT data
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG_0RTT
+    );
+    let _ = chunks.finalize();
+
+    // Drain remaining client events (Issued, etc.)
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+
+    // Verify multipath still works after 0-RTT: open an additional path
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+    let add_path = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+
+    let client_conn = pair.client_conn_mut(client_ch);
+    assert_matches!(
+        client_conn.poll().unwrap(),
+        Event::Path(PathEvent::Validated { id }) if id == add_path
+    );
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .lost_packets,
+        0
+    );
+}
+
+#[test]
+fn datagram_send_on_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // Open and validate a second path
+    let path_id = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    const DATA: &[u8] = b"datagram on second path";
+
+    let rx_initial_before = pair
+        .server_conn_mut(server_ch)
+        .path_stats(PathId::INITIAL)
+        .unwrap()
+        .received_packets;
+    let rx_path_before = pair
+        .server_conn_mut(server_ch)
+        .path_stats(path_id)
+        .unwrap()
+        .received_packets;
+
+    pair.client_datagrams(client_ch)
+        .send_on_path(path_id, DATA.into(), false)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::DatagramReceived)
+    );
+    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA);
+    assert_matches!(pair.server_datagrams(server_ch).recv(), None);
+
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .path_stats(PathId::INITIAL)
+            .unwrap()
+            .received_packets,
+        rx_initial_before
+    );
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .path_stats(path_id)
+            .unwrap()
+            .received_packets
+            > rx_path_before
+    );
+
+    // Sending on a non-existent path must fail
+    assert_matches!(
+        pair.client_datagrams(client_ch)
+            .send_on_path(PathId(0xFF), b"nope".as_ref().into(), false),
+        Err(SendDatagramError::PathNotFound)
+    );
 }

@@ -104,7 +104,7 @@ pub async fn run(opt: Opt) -> Result<()> {
 async fn handle(handshake: quinn::Incoming, opt: Arc<Opt>) -> Result<()> {
     let connection = handshake.await.context("handshake failed")?;
 
-    debug!("{} connected", connection.remote_address());
+    debug!("{} connected", connection.remote_address().unwrap());
     tokio::try_join!(
         drive_uni(connection.clone()),
         drive_bi(connection.clone()),

@@ -6,6 +6,7 @@
 .DS_Store
 .vscode
 .zed
+.worktrees
 
 cargo-test-*
 tarpaulin-report.html

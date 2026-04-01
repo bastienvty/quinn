@@ -20,6 +20,7 @@ enum Commands {
 }
 
 #[tokio::main(flavor = "current_thread")]
+#[hotpath::main]
 async fn main() {
     let opt = Cli::parse();
 

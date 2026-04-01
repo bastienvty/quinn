@@ -4,7 +4,7 @@ use bytes::{Buf, BufMut};
 
 use crate::{
     coding::{self, BufExt, BufMutExt},
-    frame,
+    frame::MaybeFrame,
 };
 
 /// Transport-level errors occur when a peer violates the protocol specification
@@ -13,16 +13,27 @@ pub struct Error {
     /// Type of error
     pub code: Code,
     /// Frame type that triggered the error
-    pub frame: Option<frame::FrameType>,
+    pub frame: MaybeFrame,
     /// Human-readable explanation of the reason
     pub reason: String,
+}
+
+impl Error {
+    /// Construct an error with a code and a reason
+    pub fn new(code: Code, reason: String) -> Self {
+        Self {
+            code,
+            frame: MaybeFrame::None,
+            reason,
+        }
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.code.fmt(f)?;
-        if let Some(frame) = self.frame {
-            write!(f, " in {frame}")?;
+        if self.frame != MaybeFrame::None {
+            write!(f, " in {}", self.frame)?;
         }
         if !self.reason.is_empty() {
             write!(f, ": {}", self.reason)?;
@@ -37,7 +48,7 @@ impl From<Code> for Error {
     fn from(x: Code) -> Self {
         Self {
             code: x,
-            frame: None,
+            frame: MaybeFrame::None,
             reason: "".to_string(),
         }
     }
@@ -54,12 +65,15 @@ impl Code {
     }
 }
 
-impl coding::Codec for Code {
-    fn decode<B: Buf>(buf: &mut B) -> coding::Result<Self> {
-        Ok(Self(buf.get_var()?))
-    }
+impl coding::Encodable for Code {
     fn encode<B: BufMut>(&self, buf: &mut B) {
         buf.write_var(self.0)
+    }
+}
+
+impl coding::Decodable for Code {
+    fn decode<B: Buf>(buf: &mut B) -> coding::Result<Self> {
+        Ok(Self(buf.get_var()?))
     }
 }
 
@@ -75,11 +89,7 @@ macro_rules! errors {
         impl Error {
             $(
             pub(crate) fn $name<T>(reason: T) -> Self where T: Into<String> {
-                Self {
-                    code: Code::$name,
-                    frame: None,
-                    reason: reason.into(),
-                }
+                Self::new(Code::$name, reason.into())
             }
             )*
         }
@@ -129,8 +139,8 @@ errors! {
     KEY_UPDATE_ERROR(0xE) "key update error";
     AEAD_LIMIT_REACHED(0xF) "the endpoint has reached the confidentiality or integrity limit for the AEAD algorithm";
     NO_VIABLE_PATH(0x10) "no viable network path exists";
-    APPLICATION_ABANDON_PATH(0x004150504142414E) "path abandoned at the application's request";
-    PATH_RESOURCE_LIMIT_REACHED(0x0052534C494D4954) "path abandoned due to resource limitations in the transport";
-    PATH_UNSTABLE_OR_POOR(0x00554E5F494E5446) "Path abandoned due to unstable interfaces or poor performance";
-    NO_CID_AVAILABLE_FOR_PATH(0x004E4F5F4349445F) "path abandoned due to no available connection IDs for the path";
+    APPLICATION_ABANDON_PATH(0x3E) "path abandoned at the application's request";
+    PATH_RESOURCE_LIMIT_REACHED(0x3E75) "path abandoned due to resource limitations in the transport";
+    PATH_UNSTABLE_OR_POOR(0x3E76) "Path abandoned due to unstable interfaces or poor performance";
+    NO_CID_AVAILABLE_FOR_PATH(0x3E77) "path abandoned due to no available connection IDs for the path";
 }

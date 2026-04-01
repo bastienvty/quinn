@@ -187,6 +187,10 @@ impl CidState {
         self.cid_lifetime
     }
 
+    pub(crate) fn issued(&self) -> u64 {
+        self.issued
+    }
+
     /// The value for `retire_prior_to` field in `NEW_CONNECTION_ID` frame
     pub(crate) fn retire_prior_to(&self) -> u64 {
         self.retire_seq

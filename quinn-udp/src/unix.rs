@@ -4,6 +4,7 @@ use std::{
     io::{self, IoSliceMut},
     mem::{self, MaybeUninit},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    num::NonZeroUsize,
     os::unix::io::AsRawFd,
     sync::{
         Mutex,
@@ -239,8 +240,11 @@ impl UdpSocketState {
     /// This is 1 if the platform doesn't support GSO. Subject to change if errors are detected
     /// while using GSO.
     #[inline]
-    pub fn max_gso_segments(&self) -> usize {
-        self.max_gso_segments.load(Ordering::Relaxed)
+    pub fn max_gso_segments(&self) -> NonZeroUsize {
+        self.max_gso_segments
+            .load(Ordering::Relaxed)
+            .try_into()
+            .expect("must have non zero GSO segments")
     }
 
     /// The number of segments to read when GRO is enabled. Used as a factor to
@@ -349,7 +353,7 @@ fn send(
                 if let Some(libc::EIO) | Some(libc::EINVAL) = e.raw_os_error() {
                     // Prevent new transmits from being scheduled using GSO. Existing GSO transmits
                     // may already be in the pipeline, so we need to tolerate additional failures.
-                    if state.max_gso_segments() > 1 {
+                    if state.max_gso_segments().get() > 1 {
                         crate::log::info!(
                             "`libc::sendmsg` failed with {e}; halting segmentation offload"
                         );
@@ -497,9 +501,19 @@ fn recv(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> 
             _ => return Err(e),
         }
     };
+
+    let local_port = io
+        .local_addr()?
+        .as_socket()
+        .map(|addr| addr.port())
+        .unwrap_or(0);
     for i in 0..(msg_count as usize) {
-        meta[i] = decode_recv(&names[i], &hdrs[i].msg_hdr, hdrs[i].msg_len as usize);
-        meta[i].dst = io.local_addr()?.as_socket();
+        meta[i] = decode_recv(
+            &names[i],
+            &hdrs[i].msg_hdr,
+            hdrs[i].msg_len as usize,
+            local_port,
+        );
     }
     Ok(msg_count as usize)
 }
@@ -533,9 +547,18 @@ fn recv(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> 
             _ => return Err(e),
         }
     };
+    let local_port = io
+        .local_addr()?
+        .as_socket()
+        .map(|addr| addr.port())
+        .unwrap_or(0);
     for i in 0..(msg_count as usize) {
-        meta[i] = decode_recv(&names[i], &hdrs[i], hdrs[i].msg_datalen as usize);
-        meta[i].dst = io.local_addr()?.as_socket();
+        meta[i] = decode_recv(
+            &names[i],
+            &hdrs[i],
+            hdrs[i].msg_datalen as usize,
+            local_port,
+        );
     }
     Ok(msg_count as usize)
 }
@@ -564,8 +587,12 @@ fn recv(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> 
             _ => return Err(e),
         }
     };
-    meta[0] = decode_recv(&name, &hdr, n as usize);
-    meta[0].dst = io.local_addr()?.as_socket();
+    let local_port = io
+        .local_addr()?
+        .as_socket()
+        .map(|addr| addr.port())
+        .unwrap_or(0);
+    meta[0] = decode_recv(&name, &hdr, n as usize, local_port);
     Ok(1)
 }
 
@@ -706,9 +733,11 @@ fn decode_recv(
     #[cfg(not(apple_fast))] hdr: &libc::msghdr,
     #[cfg(apple_fast)] hdr: &msghdr_x,
     len: usize,
+    local_port: u16,
 ) -> RecvMeta {
     let name = unsafe { name.assume_init() };
     let mut ecn_bits = 0;
+    let mut dst_ip = None;
     #[allow(unused_mut)] // only mutable on Linux
     let mut stride = len;
 
@@ -735,6 +764,22 @@ fn decode_recv(
                     ecn_bits = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as u8;
                 }
             },
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            (libc::IPPROTO_IP, libc::IP_PKTINFO) => unsafe {
+                let pktinfo = cmsg::decode::<libc::in_pktinfo, libc::cmsghdr>(cmsg);
+                dst_ip = Some(IpAddr::V4(Ipv4Addr::from(
+                    pktinfo.ipi_addr.s_addr.to_ne_bytes(),
+                )));
+            },
+            #[cfg(any(bsd, apple, solarish))]
+            (libc::IPPROTO_IP, libc::IP_RECVDSTADDR) => {
+                let in_addr = unsafe { cmsg::decode::<libc::in_addr, libc::cmsghdr>(cmsg) };
+                dst_ip = Some(IpAddr::V4(Ipv4Addr::from(in_addr.s_addr.to_ne_bytes())));
+            }
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
+                let pktinfo = unsafe { cmsg::decode::<libc::in6_pktinfo, libc::cmsghdr>(cmsg) };
+                dst_ip = Some(IpAddr::V6(Ipv6Addr::from(pktinfo.ipi6_addr.s6_addr)));
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             (libc::SOL_UDP, gro::UDP_GRO) => unsafe {
                 stride = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as usize;
@@ -767,6 +812,7 @@ fn decode_recv(
         _ => unreachable!(),
     };
 
+    #[cfg(test)]
     let dscp = if ecn_bits >> 2 != 0 {
         Some(ecn_bits >> 2)
     } else {
@@ -777,9 +823,10 @@ fn decode_recv(
         len,
         stride,
         addr,
+        #[cfg(test)]
         dscp,
         ecn: EcnCodepoint::from_bits(ecn_bits),
-        dst: None,
+        dst: dst_ip.map(|ip| SocketAddr::new(ip, local_port)),
     }
 }
 
@@ -1057,5 +1104,64 @@ const OPTION_ON: libc::c_int = 1;
 mod gro {
     pub(super) fn gro_segments() -> usize {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::IoSliceMut,
+        net::{Ipv4Addr, Ipv6Addr, UdpSocket},
+        slice,
+    };
+
+    use socket2::Socket;
+
+    use super::*;
+
+    fn test_dscp_send_recv(send: &Socket, recv: &Socket) {
+        let send_state = UdpSocketState::new(send.into()).unwrap();
+        let recv_state = UdpSocketState::new(recv.into()).unwrap();
+        recv.set_nonblocking(false).unwrap();
+
+        for dscp in 1..0x3fu8 {
+            let transmit = Transmit {
+                destination: recv.local_addr().unwrap().as_socket().unwrap(),
+                dscp: Some(dscp),
+                ecn: None,
+                contents: b"hello",
+                segment_size: None,
+                src_ip: None,
+            };
+
+            send_state.try_send(send.into(), &transmit).unwrap();
+
+            let mut buf = [0u8; 1024];
+            let mut meta = RecvMeta::default();
+            let n = recv_state
+                .recv(
+                    recv.into(),
+                    &mut [IoSliceMut::new(&mut buf)],
+                    slice::from_mut(&mut meta),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(&buf[..meta.len], b"hello");
+            assert_eq!(meta.dscp, transmit.dscp);
+        }
+    }
+
+    #[test]
+    fn dscp_v4() {
+        let send = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let recv = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        test_dscp_send_recv(&send, &recv);
+    }
+
+    #[test]
+    fn dscp_v6() {
+        let send = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+        let recv = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+        test_dscp_send_recv(&send, &recv);
     }
 }

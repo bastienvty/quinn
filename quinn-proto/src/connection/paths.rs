@@ -1,6 +1,13 @@
-use std::ops::{Deref, DerefMut};
-use std::{cmp, net::SocketAddr};
+use rand::Rng;
+use std::{
+    cmp, fmt,
+    iter::once,
+    mem,
+    net::SocketAddr,
+    ops::{Deref, DerefMut},
+};
 
+use either::Either;
 use thiserror::Error;
 use tracing::trace;
 
@@ -8,12 +15,16 @@ use super::{
     delivery_rate,
     mtud::MtuDiscovery,
     pacing::Pacer,
-    spaces::{PacketSpace, SentPacket},
+    spaces::{PacketNumberSpace, SentPacket},
 };
 use crate::{
-    ConnectionError, ConnectionId, Duration, Instant, PathStats, RateSampler, TIMER_GRANULARITY,
-    TransportConfig, TransportErrorCode, VarInt, coding, congestion, endpoint::FourTuple,
-    frame::PathStatus, packet::Epoch,
+    ConnectionError, ConnectionId, Duration, FourTuple, Instant, PathStats, RateSampler,
+    TIMER_GRANULARITY, TransportConfig, TransportErrorCode, VarInt,
+    cid_queue::CidQueue,
+    coding, congestion,
+    frame::{PathStatus, Status},
+    packet::Epoch,
+    token::ResetToken,
 };
 
 #[cfg(feature = "qlog")]
@@ -21,6 +32,804 @@ use qlog::events::quic::MetricsUpdated;
 
 #[cfg(feature = "recv-ts")]
 use crate::connection::ack_recv_timestamp::AckTimestampBuilder;
+use crate::connection::cid_state::CidState;
+
+/// A unique identifier for a network path.
+///
+/// `PathId` values cannot be constructed directly. They are obtained from the API, e.g. via
+/// [`PathId::INITIAL`], [`Connection::paths()`], or path-related events.
+///
+/// [`Connection::paths()`]: crate::Connection::paths
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub struct PathId(pub(crate) u32);
+
+impl PathId {
+    /// Initial PathId, the only one used if MPQUIC is not enabled.
+    pub const INITIAL: Self = Self(0);
+    /// The maximum value for a PathId
+    #[cfg(test)]
+    pub(crate) const MAX: Self = Self(u32::MAX);
+
+    pub(crate) const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn size(self) -> usize {
+        VarInt::size(self.0.into())
+    }
+
+    /// Get the next [`PathId`]
+    pub(crate) fn next(&self) -> Self {
+        self.saturating_add(Self(1))
+    }
+
+    fn saturating_add(self, rhs: Self) -> Self {
+        let inner = self.0.saturating_add(rhs.0);
+        Self(inner)
+    }
+}
+
+impl std::fmt::Display for PathId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Manual `Hash` impl that writes exactly one integer value, satisfying the
+/// [`IdentityHashable`](identity_hash::IdentityHashable) contract. This allows `PathId` to be
+/// used as a key in [`IntMap`](identity_hash::IntMap), where the raw `u32` is used directly as
+/// the hash (no hashing computation).
+impl std::hash::Hash for PathId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(self.0);
+    }
+}
+
+impl identity_hash::IdentityHashable for PathId {}
+
+impl coding::Encodable for PathId {
+    fn encode<B: bytes::BufMut>(&self, buf: &mut B) {
+        VarInt::from_u32(self.0).encode(buf);
+    }
+}
+
+impl coding::Decodable for PathId {
+    fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {
+        // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath#section-2.1-5
+        let val = VarInt::decode(buf)?;
+        let raw = u32::try_from(val.0).map_err(|_| coding::UnexpectedEnd)?;
+        Ok(Self(raw))
+    }
+}
+
+impl From<PathId> for u32 {
+    fn from(path_id: PathId) -> Self {
+        path_id.0
+    }
+}
+
+/// State associated with a single logical path in a QUIC connection.
+///
+/// Each path tracks its own connection ID pair, packet number spaces and
+/// network-level data. There is one `PathState` per entry in [`PathMap`].
+pub(super) struct PathState {
+    /// State of locally generated connection IDs for this path
+    pub(super) local_cid: CidState,
+    /// Queue of remote connection IDs available for use on this path
+    pub(super) rem_cid: CidQueue,
+    /// Packet number space(s) active on this path
+    space: PathSpace,
+    /// Network-level state of this path
+    pub(super) data: PathDataState,
+    /// Previous path data retained during a connection migration
+    pub(super) prev: Option<(ConnectionId, PathData)>,
+    /// Whether the most recently received packet had an ECN codepoint set for this path
+    pub(super) receiving_ecn: bool,
+    /// Incremented every time we see a new path
+    ///
+    /// Stored separately from `path.generation` to account for aborted migrations
+    pub(super) migration_counter: u64,
+    /// Reset tokens per-path for stateless reset detection
+    ///
+    /// Only one token is stored per path ID as only one active CID is supported per path.
+    /// As soon as a new CID becomes active through rotation or retirement, the previously used
+    /// CID is automatically retired.
+    stateless_reset_token: Option<ResetToken>,
+    pub(super) stats: PathStats,
+}
+
+impl PathState {
+    pub(super) fn new(
+        local_cid: CidState,
+        rem_cid: CidQueue,
+        space: PathSpace,
+        data: Option<PathData>,
+    ) -> Self {
+        Self {
+            local_cid,
+            rem_cid,
+            space,
+            data: match data {
+                Some(data) => PathDataState::Active(data),
+                None => PathDataState::Pending,
+            },
+            prev: None,
+            receiving_ecn: false,
+            migration_counter: 0,
+            stateless_reset_token: None,
+            stats: PathStats::default(),
+        }
+    }
+
+    /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
+    pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) {
+        // Visit known paths from newest to oldest to find the one `pn` was sent on
+        if let PathDataState::Active(data) = &mut self.data {
+            if data.remove_in_flight(packet) {
+                return;
+            }
+        }
+        if let Some((_, prev_data)) = &mut self.prev {
+            prev_data.remove_in_flight(packet);
+        }
+    }
+
+    /// Returns the [`PacketNumberSpace`] for the given epoch.
+    pub(super) fn pns(&self, epoch: Epoch) -> &PacketNumberSpace {
+        self.space.pns(epoch)
+    }
+
+    /// Returns a mutable reference to the [`PacketNumberSpace`] for the given epoch.
+    pub(super) fn pns_mut(&mut self, epoch: Epoch) -> &mut PacketNumberSpace {
+        self.space.pns_mut(epoch)
+    }
+
+    /// Returns the [`PathData`] if the path is active, or `None` if it is still pending.
+    pub(super) fn data_and_pns_mut(
+        &mut self,
+        epoch: Epoch,
+    ) -> (Option<&mut PathData>, &mut PacketNumberSpace) {
+        (self.data.active_mut(), self.space.pns_mut(epoch))
+    }
+
+    /// Transitions the path space when an epoch's keys are discarded.
+    pub(super) fn discard_space(&mut self, epoch: Epoch) {
+        self.space.discard(epoch);
+    }
+
+    /// Resets the Initial packet number space after receiving a Retry packet.
+    pub(super) fn retry(&mut self, now: Instant, rng: &mut (impl Rng + ?Sized)) {
+        self.space.retry(now, rng);
+    }
+
+    /// Iterates over the epochs that have distinct packet number spaces for this path.
+    pub(super) fn iter_spaces(&self) -> impl Iterator<Item = Epoch> {
+        self.space.live_epochs().iter().copied()
+    }
+
+    /// Returns `true` if this path has been fully initialised with network-level data.
+    pub(super) fn is_active(&self) -> bool {
+        matches!(self.data, PathDataState::Active(_))
+    }
+
+    /// Increment the migration counter and return the new value
+    pub(super) fn new_migration(&mut self) -> u64 {
+        self.migration_counter = self.migration_counter.wrapping_add(1);
+        self.migration_counter
+    }
+
+    /// Returns the stateless reset token for this path, if any.
+    pub(super) fn token(&self) -> Option<ResetToken> {
+        self.stateless_reset_token
+    }
+
+    /// Sets the stateless reset token for this path, replacing any previously stored token.
+    pub(super) fn new_token(&mut self, token: ResetToken) {
+        self.stateless_reset_token = Some(token);
+    }
+}
+
+impl fmt::Debug for PathState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PathState")
+            .field("data", &self.data)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The three packet number spaces active during the QUIC handshake.
+///
+/// Boxed inside [`PathSpace::Handshaking`] so that the enum is the size of a single
+/// [`PacketNumberSpace`] in the common steady state rather than three.
+pub(super) struct HandshakeSpace {
+    /// Packet number space for Initial packets.
+    initial: PacketNumberSpace,
+    /// Packet number space for Handshake packets.
+    handshake: PacketNumberSpace,
+    /// Packet number space for 1-RTT (Data) packets.
+    data: PacketNumberSpace,
+}
+
+/// The packet number space(s) for a path, reflecting which QUIC epochs are still active.
+///
+/// Starts as [`PathSpace::Handshaking`] and transitions to [`PathSpace::Data`] once the
+/// handshake completes and the Handshake epoch is discarded (see [`PathSpace::discard`]).
+pub(super) enum PathSpace {
+    /// All three packet number spaces are live (Initial, Handshake, 1-RTT).
+    Handshaking(Box<HandshakeSpace>),
+    /// Only the 1-RTT packet number space remains, after handshake completion.
+    Data(PacketNumberSpace),
+    /// Transient placeholder used inside [`PathSpace::discard`]; never observable outside it.
+    Discarding,
+}
+
+impl PathSpace {
+    /// Creates a new `PathSpace` for the given starting epoch.
+    ///
+    /// Paths beginning at [`Epoch::Initial`] or [`Epoch::Handshake`] start in the
+    /// [`PathSpace::Handshaking`] variant. Paths beginning directly at [`Epoch::Data`]
+    /// (e.g. paths created after the handshake) start in [`PathSpace::Data`].
+    pub(super) fn new(now: Instant, epoch: Epoch, rng: &mut (impl Rng + ?Sized)) -> Self {
+        match epoch {
+            Epoch::Initial | Epoch::Handshake => Self::Handshaking(Box::new(HandshakeSpace {
+                initial: PacketNumberSpace::new(now, Epoch::Initial, rng),
+                handshake: PacketNumberSpace::new(now, Epoch::Handshake, rng),
+                data: PacketNumberSpace::new(now, Epoch::Data, rng),
+            })),
+            Epoch::Data => Self::Data(PacketNumberSpace::new(now, Epoch::Data, rng)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
+        match epoch {
+            Epoch::Initial | Epoch::Handshake => Self::Handshaking(Box::new(HandshakeSpace {
+                initial: PacketNumberSpace::new_deterministic(now, Epoch::Initial),
+                handshake: PacketNumberSpace::new_deterministic(now, Epoch::Handshake),
+                data: PacketNumberSpace::new_deterministic(now, Epoch::Data),
+            })),
+            Epoch::Data => Self::Data(PacketNumberSpace::new_deterministic(now, Epoch::Data)),
+        }
+    }
+
+    /// Returns the [`PacketNumberSpace`] for the given epoch.
+    ///
+    /// Panics (via `unreachable!`) if called on [`PathSpace::Discarding`], which should
+    /// never be observable outside of [`PathSpace::discard`].
+    fn pns(&self, epoch: Epoch) -> &PacketNumberSpace {
+        match self {
+            Self::Handshaking(s) => match epoch {
+                Epoch::Initial => &s.initial,
+                Epoch::Handshake => &s.handshake,
+                Epoch::Data => &s.data,
+            },
+            Self::Data(s) => s,
+            Self::Discarding => unreachable!("path space already discarded"),
+        }
+    }
+
+    /// Returns a mutable reference to the [`PacketNumberSpace`] for the given epoch.
+    ///
+    /// Panics (via `unreachable!`) if called on [`PathSpace::Discarding`], which should
+    /// never be observable outside of [`PathSpace::discard`].
+    fn pns_mut(&mut self, epoch: Epoch) -> &mut PacketNumberSpace {
+        match self {
+            Self::Handshaking(s) => match epoch {
+                Epoch::Initial => &mut s.initial,
+                Epoch::Handshake => &mut s.handshake,
+                Epoch::Data => &mut s.data,
+            },
+            Self::Data(s) => s,
+            Self::Discarding => unreachable!("path space already discarded"),
+        }
+    }
+
+    /// Returns the epochs that have distinct packet number spaces for this path.
+    ///
+    /// A [`PathSpace::Data`] path has a single [`PacketNumberSpace`] shared across all epochs.
+    /// Iterating over all three epochs would cause Initial and Handshake to alias the same PNS,
+    /// producing spurious PTO and loss-time results. This method returns only the epochs that
+    /// correspond to a genuinely distinct PNS entry.
+    fn live_epochs(&self) -> &'static [Epoch] {
+        match self {
+            Self::Handshaking(_) => &[Epoch::Initial, Epoch::Handshake, Epoch::Data],
+            Self::Data(_) => &[Epoch::Data],
+            Self::Discarding => &[],
+        }
+    }
+
+    /// Transitions the path space when an epoch's keys are discarded.
+    ///
+    /// Only [`Epoch::Handshake`] causes a structural change: the path moves from
+    /// [`PathSpace::Handshaking`] to [`PathSpace::Data`], dropping the Initial and
+    /// Handshake packet number spaces and retaining only the 1-RTT space.
+    ///
+    /// Discarding [`Epoch::Initial`] does not change the variant; the caller is
+    /// responsible for clearing in-flight state in the Initial [`PacketNumberSpace`]
+    /// before calling this. [`Epoch::Data`] is never discarded.
+    ///
+    /// This is a no-op if the path is already in [`PathSpace::Data`] (e.g. the epoch
+    /// was already discarded).
+    fn discard(&mut self, epoch: Epoch) {
+        if epoch == Epoch::Handshake {
+            if matches!(self, Self::Handshaking(_)) {
+                let old = mem::replace(self, Self::Discarding);
+                let Self::Handshaking(s) = old else {
+                    unreachable!()
+                };
+                *self = Self::Data(s.data);
+            }
+        }
+    }
+
+    /// Resets the Initial packet number space after receiving a Retry packet.
+    ///
+    /// Preserves `next_packet_number` so that packet numbers already sent in the
+    /// original Initial flight are not reused, as required by RFC 9000 §17.2.5.
+    fn retry(&mut self, now: Instant, rng: &mut (impl Rng + ?Sized)) {
+        if let Self::Handshaking(s) = self {
+            let next_pn = s.initial.next_packet_number;
+            s.initial = PacketNumberSpace::new(now, Epoch::Initial, rng);
+            s.initial.next_packet_number = next_pn;
+        }
+    }
+}
+
+/// Whether a path has been fully initialised with network-level data.
+///
+/// A path always starts in the [`Pending`] state when it has received its
+/// initial CIDs but has not yet been opened and validated. The number of paths
+/// depends on the current negotiated maximum path IDs.
+pub(super) enum PathDataState {
+    /// The path has been allocated but has no network-level data yet.
+    Pending,
+    /// The path is fully initialised and ready for use.
+    Active(PathData),
+}
+
+impl PathDataState {
+    /// Returns the [`PathData`] if the path is active, or `None` if it is still pending.
+    pub(super) fn active(&self) -> Option<&PathData> {
+        match self {
+            Self::Pending => None,
+            Self::Active(data) => Some(data),
+        }
+    }
+
+    /// Returns a mutable reference to the [`PathData`] if the path is active, or `None`
+    /// if it is still pending.
+    pub(super) fn active_mut(&mut self) -> Option<&mut PathData> {
+        match self {
+            Self::Pending => None,
+            Self::Active(data) => Some(data),
+        }
+    }
+}
+
+impl fmt::Debug for PathDataState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending => write!(f, "Pending"),
+            Self::Active(_) => write!(f, "Active"),
+        }
+    }
+}
+
+/// Description of a particular network path
+pub(super) struct PathData {
+    pub(super) addresses: FourTuple,
+    pub(super) rtt: RttEstimator,
+    pub(super) dscp: Option<u8>,
+    /// Whether we're enabling ECN on outgoing packets
+    pub(super) sending_ecn: bool,
+    /// Congestion controller state
+    pub(super) congestion: CongestionType,
+    pub(super) challenge: Option<u64>,
+    pub(super) challenge_pending: bool,
+    /// Whether we're certain the peer can both send and receive on this address
+    ///
+    /// Initially equal to `use_stateless_retry` for servers, and becomes false again on every
+    /// migration. Always true for clients.
+    pub(super) validated: bool,
+    /// Total size of all UDP datagrams sent on this path
+    pub(super) total_sent: u64,
+    /// Total size of all UDP datagrams received on this path
+    pub(super) total_recvd: u64,
+    /// The state of the MTU discovery process
+    pub(super) mtud: MtuDiscovery,
+    /// Packet number of the first packet sent after an RTT sample was collected on this path
+    ///
+    /// Used in persistent congestion determination.
+    pub(super) first_packet_after_rtt_sample: Option<(Epoch, u64)>,
+    pub(super) in_flight: InFlight,
+    //
+    // Queued non-retransmittable 1-RTT data
+    //
+    /// Responses to PATH_CHALLENGE frames
+    pub(super) path_responses: PathResponses,
+    //
+    // Loss Detection
+    //
+    /// The number of times a PTO has been sent without receiving an ack.
+    pub(super) pto_count: u32,
+    pub(super) path_status: PathStatusState,
+    /// Number of the first packet sent on this path
+    ///
+    /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
+    /// a packet was sent on a later path.
+    first_packet: Option<u64>,
+
+    /// Snapshot of the qlog recovery metrics
+    #[cfg(feature = "qlog")]
+    recovery_metrics: RecoveryMetrics,
+
+    /// Tag uniquely identifying a path in a connection
+    generation: u64,
+
+    /// Rate sampler for the path to help cca
+    pub(crate) rate_sampler: delivery_rate::RateSampler,
+
+    #[cfg(feature = "recv-ts")]
+    pub(crate) ack_timestamp_builder: Option<AckTimestampBuilder>,
+    /// Whether the path is currently congested
+    pub(super) congested: bool,
+}
+
+impl PathData {
+    pub(super) fn new(
+        addresses: FourTuple,
+        allow_mtud: bool,
+        peer_max_udp_payload_size: Option<u16>,
+        generation: u64,
+        now: Instant,
+        config: &TransportConfig,
+        path_id: PathId,
+    ) -> Self {
+        Self {
+            addresses,
+            rtt: RttEstimator::new(config.initial_rtt),
+            dscp: None,
+            // TODO(@bastienvty): make this configurable and true by default
+            sending_ecn: true,
+            congestion: CongestionType::new(config, now, path_id),
+            challenge: None,
+            challenge_pending: false,
+            validated: false,
+            total_sent: 0,
+            total_recvd: 0,
+            mtud: config
+                .mtu_discovery_config
+                .as_ref()
+                .filter(|_| allow_mtud)
+                .map_or(
+                    MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
+                    |mtud_config| {
+                        MtuDiscovery::new(
+                            config.get_initial_mtu(),
+                            config.min_mtu,
+                            peer_max_udp_payload_size,
+                            mtud_config.clone(),
+                        )
+                    },
+                ),
+            first_packet_after_rtt_sample: None,
+            in_flight: InFlight::new(),
+            path_responses: PathResponses::default(),
+            pto_count: 0,
+            path_status: PathStatusState::default(),
+            first_packet: None,
+            #[cfg(feature = "qlog")]
+            recovery_metrics: RecoveryMetrics::default(),
+            generation,
+            rate_sampler: delivery_rate::RateSampler::new(now),
+            // TODO(@bastienvty): will always be None for other than initial path
+            #[cfg(feature = "recv-ts")]
+            ack_timestamp_builder: None,
+            congested: false,
+        }
+    }
+
+    pub(super) fn from_previous(
+        remote: SocketAddr,
+        prev: &Self,
+        generation: u64,
+        now: Instant,
+    ) -> Self {
+        let smoothed_rtt = prev.rtt.get();
+        Self {
+            addresses: FourTuple {
+                remote,
+                local: prev.addresses.local,
+            },
+            rtt: prev.rtt,
+            dscp: prev.dscp,
+            sending_ecn: prev.sending_ecn,
+            congestion: prev
+                .congestion
+                .duplicate(smoothed_rtt, prev.current_mtu(), now),
+            challenge: None,
+            challenge_pending: false,
+            validated: false,
+            total_sent: 0,
+            total_recvd: 0,
+            mtud: prev.mtud.clone(),
+            first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
+            in_flight: InFlight::new(),
+            path_responses: PathResponses::default(),
+            pto_count: 0,
+            path_status: prev.path_status.clone(),
+            first_packet: None,
+            #[cfg(feature = "qlog")]
+            recovery_metrics: prev.recovery_metrics.clone(),
+            generation,
+            rate_sampler: prev.rate_sampler.clone(),
+            #[cfg(feature = "recv-ts")]
+            ack_timestamp_builder: prev.ack_timestamp_builder.clone(),
+            congested: prev.congested,
+        }
+    }
+
+    /// Resets RTT, congestion control and MTU states.
+    ///
+    /// This is useful when it is known the underlying path has changed.
+    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig, path_id: PathId) {
+        self.rtt = RttEstimator::new(config.initial_rtt);
+        self.congestion = CongestionType::new(config, now, path_id);
+        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+    }
+
+    /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
+    /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
+    pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
+        !self.validated && self.total_recvd * 3 < self.total_sent + bytes_to_send
+    }
+
+    /// Returns the path's current MTU
+    pub(super) fn current_mtu(&self) -> u16 {
+        self.mtud.current_mtu()
+    }
+
+    /// Account for transmission of `packet` with number `pn` in `space`
+    pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, pns: &mut PacketNumberSpace) {
+        self.in_flight.insert(&packet);
+        if self.first_packet.is_none() {
+            self.first_packet = Some(pn);
+        }
+        if let Some(forgotten) = pns.sent(pn, packet) {
+            self.remove_in_flight(&forgotten);
+        }
+    }
+
+    /// Remove `packet` with number `pn` from this path's congestion control counters, or return
+    /// `false` if `pn` was sent before this path was established.
+    pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) -> bool {
+        if packet.path_generation != self.generation {
+            return false;
+        }
+        self.in_flight.remove(packet);
+        true
+    }
+
+    #[cfg(feature = "qlog")]
+    pub(super) fn qlog_recovery_metrics(&mut self, pto_count: u32) -> Option<MetricsUpdated> {
+        let controller_metrics = self.congestion.metrics();
+
+        let metrics = RecoveryMetrics {
+            min_rtt: Some(self.rtt.min),
+            smoothed_rtt: Some(self.rtt.get()),
+            latest_rtt: Some(self.rtt.latest),
+            rtt_variance: Some(self.rtt.var),
+            pto_count: Some(pto_count),
+            bytes_in_flight: Some(self.in_flight.bytes),
+            packets_in_flight: Some(self.in_flight.ack_eliciting),
+
+            congestion_window: Some(controller_metrics.congestion_window),
+            ssthresh: controller_metrics.ssthresh,
+            pacing_rate: controller_metrics.pacing_rate,
+        };
+
+        let event = metrics.to_qlog_event(&self.recovery_metrics);
+        self.recovery_metrics = metrics;
+        event
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+pub(super) enum PathMap<T> {
+    Single(T),
+    Multi { inner: Vec<Option<T>>, len: usize },
+}
+
+impl<T: Default> Default for PathMap<T> {
+    fn default() -> Self {
+        Self::Single(T::default())
+    }
+}
+
+impl<T> PathMap<T> {
+    pub(super) fn new(max_path_id: PathId) -> Self {
+        Self::Multi {
+            inner: Vec::with_capacity(max_path_id.0 as usize + 1),
+            len: 0,
+        }
+    }
+
+    pub(super) fn get(&self, id: PathId) -> Option<&T> {
+        match self {
+            Self::Single(value) => {
+                if id == PathId::INITIAL {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Self::Multi { inner, .. } => inner.get(id.0 as usize)?.as_ref(),
+        }
+    }
+
+    pub(super) fn get_mut(&mut self, id: PathId) -> Option<&mut T> {
+        match self {
+            Self::Single(value) => {
+                if id == PathId::INITIAL {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Self::Multi { inner, .. } => inner.get_mut(id.0 as usize)?.as_mut(),
+        }
+    }
+
+    pub(super) fn reserve(&mut self, max_path_id: PathId) {
+        if let Self::Multi { inner, .. } = self {
+            inner.reserve_exact(max_path_id.0 as usize + 1 - inner.len());
+        }
+    }
+
+    pub(super) fn insert(&mut self, id: PathId, value: T) {
+        if let Self::Multi { inner, len } = self {
+            let idx = id.0 as usize;
+            if idx >= inner.len() {
+                inner.resize_with(idx + 1, || None);
+            }
+            if inner[idx].is_none() {
+                *len += 1;
+            }
+            inner[idx] = Some(value);
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: PathId) -> Option<T> {
+        if let Self::Multi { inner, len } = self {
+            let idx = id.0 as usize;
+            if idx >= inner.len() {
+                return None;
+            }
+            let removed = inner[idx].take();
+            if removed.is_some() {
+                *len -= 1;
+            }
+            removed
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn contains_key(&self, id: PathId) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = PathId> + '_ {
+        match self {
+            Self::Single(_) => Either::Left(once(PathId::INITIAL)),
+            Self::Multi { inner, .. } => Either::Right(
+                inner
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, value)| value.as_ref().map(|_| PathId(idx as u32))),
+            ),
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (PathId, &T)> {
+        match self {
+            Self::Single(t) => Either::Left(once((PathId::INITIAL, t))),
+            Self::Multi { inner, .. } => Either::Right(
+                inner
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, value)| value.as_ref().map(|v| (PathId(idx as u32), v))),
+            ),
+        }
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (PathId, &mut T)> {
+        match self {
+            Self::Single(t) => Either::Left(once((PathId::INITIAL, t))),
+            Self::Multi { inner, .. } => Either::Right(
+                inner
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(idx, value)| value.as_mut().map(|v| (PathId(idx as u32), v))),
+            ),
+        }
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &T> {
+        match self {
+            Self::Single(t) => Either::Left(once(t)),
+            Self::Multi { inner, .. } => Either::Right(inner.iter().filter_map(|v| v.as_ref())),
+        }
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        match self {
+            Self::Single(t) => Either::Left(once(t)),
+            Self::Multi { inner, .. } => Either::Right(inner.iter_mut().filter_map(|v| v.as_mut())),
+        }
+    }
+
+    pub(super) fn first(&self) -> Option<(PathId, &T)> {
+        self.iter().next()
+    }
+
+    // pub(super) fn first_value<F, R>(&self, f: F) -> Option<R>
+    // where
+    //     F: FnOnce(&T) -> Option<R>,
+    // {
+    //     self.values().next().and_then(f)
+    // }
+
+    pub(super) fn promote(&mut self, max_path_id: PathId) {
+        if let Self::Single(_) = self {
+            let Self::Single(value) = mem::replace(
+                self,
+                Self::Multi {
+                    inner: Vec::with_capacity(max_path_id.0 as usize + 1),
+                    len: 0,
+                },
+            ) else {
+                return;
+            };
+            if let Self::Multi { inner, len } = self {
+                inner.push(Some(value));
+                *len = 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multi { len, .. } => *len,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T> FromIterator<(PathId, T)> for PathMap<T> {
+    fn from_iter<I: IntoIterator<Item = (PathId, T)>>(iter: I) -> Self {
+        let mut map = Self::new(PathId::INITIAL);
+        for (id, value) in iter {
+            map.insert(id, value);
+        }
+        map
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for PathMap<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
 
 /// Abstraction layer for congestion control algorithms that optionally support pacing
 pub(super) enum CongestionType {
@@ -52,11 +861,12 @@ impl DerefMut for CongestionType {
 }
 
 impl CongestionType {
-    fn new(config: &TransportConfig, now: Instant) -> Self {
-        let congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+    fn new(config: &TransportConfig, now: Instant, path_id: PathId) -> Self {
+        let congestion = config.congestion_controller_factory.clone().build_for_path(
+            now,
+            config.get_initial_mtu(),
+            path_id,
+        );
 
         if congestion.handle_pacing() {
             Self::Pacing(congestion)
@@ -109,303 +919,6 @@ impl CongestionType {
             },
             Self::Pacing(cca) => Self::Pacing(cca.clone_box()),
         }
-    }
-}
-/// A unique identifier for a network path.
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct PathId(pub u32);
-
-impl PathId {
-    /// The minimum value for a PathId
-    pub const MIN: Self = Self(0);
-    /// The maximum value for a PathId
-    pub const MAX: Self = Self(u32::MAX);
-    /// Initial PathId, the only one used if MPQUIC is not enabled.
-    pub const INITIAL: Self = Self(0);
-
-    pub(crate) const fn new(id: u32) -> Self {
-        Self(id)
-    }
-
-    pub(crate) fn size(self) -> usize {
-        VarInt::size(self.0.into())
-    }
-
-    pub(crate) fn saturating_add(self, rhs: impl Into<Self>) -> Self {
-        let rhs = rhs.into();
-        let inner = self.0.saturating_add(rhs.0);
-        Self(inner)
-    }
-}
-
-impl std::fmt::Display for PathId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl coding::Codec for PathId {
-    fn decode<B: bytes::Buf>(buf: &mut B) -> coding::Result<Self> {
-        VarInt::decode(buf).map(|v| Self(v.0 as u32))
-    }
-
-    fn encode<B: bytes::BufMut>(&self, buf: &mut B) {
-        VarInt::from_u32(self.0).encode(buf);
-    }
-}
-
-impl From<u32> for PathId {
-    fn from(id: u32) -> Self {
-        Self::new(id)
-    }
-}
-
-impl From<PathId> for u32 {
-    fn from(path_id: PathId) -> Self {
-        path_id.0
-    }
-}
-
-pub(super) struct PathState {
-    pub(super) data: PathData,
-    pub(super) prev: Option<(ConnectionId, PathData)>,
-}
-
-impl PathState {
-    /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
-    pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) {
-        // Visit known paths from newest to oldest to find the one `pn` was sent on
-        for data in [&mut self.data]
-            .into_iter()
-            .chain(self.prev.as_mut().map(|(_, data)| data))
-        {
-            if data.remove_in_flight(packet) {
-                return;
-            }
-        }
-    }
-}
-
-/// Description of a particular network path
-pub(super) struct PathData {
-    pub(super) addresses: FourTuple,
-    pub(super) rtt: RttEstimator,
-    /// Whether we're enabling ECN on outgoing packets
-    pub(super) sending_ecn: bool,
-    /// Congestion controller state
-    pub(super) congestion: CongestionType,
-    pub(super) challenge: Option<u64>,
-    pub(super) challenge_pending: bool,
-    /// Whether we're certain the peer can both send and receive on this address
-    ///
-    /// Initially equal to `use_stateless_retry` for servers, and becomes false again on every
-    /// migration. Always true for clients.
-    pub(super) validated: bool,
-    /// Total size of all UDP datagrams sent on this path
-    pub(super) total_sent: u64,
-    /// Total size of all UDP datagrams received on this path
-    pub(super) total_recvd: u64,
-    /// The state of the MTU discovery process
-    pub(super) mtud: MtuDiscovery,
-    /// Packet number of the first packet sent after an RTT sample was collected on this path
-    ///
-    /// Used in persistent congestion determination.
-    pub(super) first_packet_after_rtt_sample: Option<(Epoch, u64)>,
-    pub(super) in_flight: InFlight,
-    //
-    // Queued non-retransmittable 1-RTT data
-    //
-    /// Responses to PATH_CHALLENGE frames
-    pub(super) path_responses: PathResponses,
-    //
-    // Loss Detection
-    //
-    /// The number of times a PTO has been sent without receiving an ack.
-    pub(super) pto_count: u32,
-    pub(super) path_status: PathStatusState,
-    /// Number of the first packet sent on this path
-    ///
-    /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
-    /// a packet was sent on a later path.
-    first_packet: Option<u64>,
-
-    /// Snapshot of the qlog recovery metrics
-    #[cfg(feature = "qlog")]
-    recovery_metrics: RecoveryMetrics,
-
-    /// Tag uniquely identifying a path in a connection
-    generation: u64,
-
-    /// Rate sampler for the path to help cca
-    pub(crate) rate_sampler: delivery_rate::RateSampler,
-
-    #[cfg(feature = "recv-ts")]
-    pub(crate) ack_timestamp_builder: Option<AckTimestampBuilder>,
-}
-
-impl PathData {
-    pub(super) fn new(
-        addresses: FourTuple,
-        allow_mtud: bool,
-        peer_max_udp_payload_size: Option<u16>,
-        generation: u64,
-        now: Instant,
-        config: &TransportConfig,
-    ) -> Self {
-        Self {
-            addresses,
-            rtt: RttEstimator::new(config.initial_rtt),
-            // TODO(@bastienvty): make this configurable and false by default
-            sending_ecn: false,
-            congestion: CongestionType::new(config, now),
-            challenge: None,
-            challenge_pending: false,
-            validated: false,
-            total_sent: 0,
-            total_recvd: 0,
-            mtud: config
-                .mtu_discovery_config
-                .as_ref()
-                .filter(|_| allow_mtud)
-                .map_or(
-                    MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
-                    |mtud_config| {
-                        MtuDiscovery::new(
-                            config.get_initial_mtu(),
-                            config.min_mtu,
-                            peer_max_udp_payload_size,
-                            mtud_config.clone(),
-                        )
-                    },
-                ),
-            first_packet_after_rtt_sample: None,
-            in_flight: InFlight::new(),
-            path_responses: PathResponses::default(),
-            pto_count: 0,
-            path_status: PathStatusState::default(),
-            first_packet: None,
-            #[cfg(feature = "qlog")]
-            recovery_metrics: RecoveryMetrics::default(),
-            generation,
-            rate_sampler: delivery_rate::RateSampler::new(now),
-            #[cfg(feature = "recv-ts")]
-            // TODO(@bastienvty): will always be None for other than initial path
-            ack_timestamp_builder: None,
-        }
-    }
-
-    pub(super) fn from_previous(
-        remote: SocketAddr,
-        prev: &Self,
-        generation: u64,
-        now: Instant,
-    ) -> Self {
-        let smoothed_rtt = prev.rtt.get();
-        Self {
-            addresses: FourTuple {
-                remote,
-                local: prev.addresses.local,
-            },
-            rtt: prev.rtt,
-            sending_ecn: prev.sending_ecn,
-            congestion: prev
-                .congestion
-                .duplicate(smoothed_rtt, prev.current_mtu(), now),
-            challenge: None,
-            challenge_pending: false,
-            validated: false,
-            total_sent: 0,
-            total_recvd: 0,
-            mtud: prev.mtud.clone(),
-            first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
-            in_flight: InFlight::new(),
-            path_responses: PathResponses::default(),
-            pto_count: 0,
-            path_status: prev.path_status.clone(),
-            first_packet: None,
-            #[cfg(feature = "qlog")]
-            recovery_metrics: prev.recovery_metrics.clone(),
-            generation,
-            rate_sampler: prev.rate_sampler.clone(),
-            #[cfg(feature = "recv-ts")]
-            ack_timestamp_builder: prev.ack_timestamp_builder.clone(),
-        }
-    }
-
-    /// Resets RTT, congestion control and MTU states.
-    ///
-    /// This is useful when it is known the underlying path has changed.
-    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
-        self.rtt = RttEstimator::new(config.initial_rtt);
-        self.congestion = CongestionType::new(config, now);
-        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
-    }
-
-    /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
-    /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
-    pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
-        !self.validated && self.total_recvd * 3 < self.total_sent + bytes_to_send
-    }
-
-    /// Returns the path's current MTU
-    pub(super) fn current_mtu(&self) -> u16 {
-        self.mtud.current_mtu()
-    }
-
-    /// Account for transmission of `packet` with number `pn` in `space`
-    pub(super) fn sent(
-        &mut self,
-        pn: u64,
-        packet: SentPacket,
-        space: &mut PacketSpace,
-        path_id: PathId,
-    ) {
-        if let Some(pns) = space.pns_mut(path_id) {
-            self.in_flight.insert(&packet);
-            if self.first_packet.is_none() {
-                self.first_packet = Some(pn);
-            }
-            if let Some(forgotten) = pns.sent(pn, packet) {
-                self.remove_in_flight(&forgotten);
-            }
-        }
-    }
-
-    /// Remove `packet` with number `pn` from this path's congestion control counters, or return
-    /// `false` if `pn` was sent before this path was established.
-    pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) -> bool {
-        if packet.path_generation != self.generation {
-            return false;
-        }
-        self.in_flight.remove(packet);
-        true
-    }
-
-    #[cfg(feature = "qlog")]
-    pub(super) fn qlog_recovery_metrics(&mut self, pto_count: u32) -> Option<MetricsUpdated> {
-        let controller_metrics = self.congestion.metrics();
-
-        let metrics = RecoveryMetrics {
-            min_rtt: Some(self.rtt.min),
-            smoothed_rtt: Some(self.rtt.get()),
-            latest_rtt: Some(self.rtt.latest),
-            rtt_variance: Some(self.rtt.var),
-            pto_count: Some(pto_count),
-            bytes_in_flight: Some(self.in_flight.bytes),
-            packets_in_flight: Some(self.in_flight.ack_eliciting),
-
-            congestion_window: Some(controller_metrics.congestion_window),
-            ssthresh: controller_metrics.ssthresh,
-            pacing_rate: controller_metrics.pacing_rate,
-        };
-
-        let event = metrics.to_qlog_event(&self.recovery_metrics);
-        self.recovery_metrics = metrics;
-        event
-    }
-
-    pub(super) fn generation(&self) -> u64 {
-        self.generation
     }
 }
 
@@ -482,7 +995,7 @@ impl RecoveryMetrics {
 }
 
 /// RTT estimation for a particular network path
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub struct RttEstimator {
     /// The most recent RTT measurement made when receiving an ack for a previously unacked packet
     latest: Duration,
@@ -512,6 +1025,11 @@ impl RttEstimator {
     /// The lastest raw RTT.
     pub fn latest(&self) -> Duration {
         self.latest
+    }
+
+    /// The RTT variance.
+    pub fn var(&self) -> Duration {
+        self.var
     }
 
     /// Conservative estimate of RTT
@@ -737,7 +1255,7 @@ pub enum PathStatusType {
 
 impl PathStatusType {
     pub(super) fn to_frame(&self, path_id: PathId, sequence: u64) -> PathStatus {
-        let status = crate::frame::Status {
+        let status = Status {
             path_id,
             path_status_sequence: sequence,
         };
@@ -751,6 +1269,14 @@ impl PathStatusType {
 /// Application events about paths
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathEvent {
+    /// CIDs for a path have been received and the path can now be used
+    ///
+    /// This event is emitted when the first CID for a path is received from the peer,
+    /// indicating that the path is ready to be opened.
+    Issued {
+        /// Which path has been issued
+        id: PathId,
+    },
     /// Server received a path opening request from a client
     Opened {
         /// Which path has been opened
@@ -786,7 +1312,7 @@ pub enum PathEvent {
         /// The final path stats, they are no longer available via [`Connection::stats`]
         ///
         /// [`Connection::stats`]: super::Connection::stats
-        path_stats: PathStats,
+        path_stats: Box<PathStats>,
     },
     /// The remote changed the status of the path
     ///
@@ -849,6 +1375,9 @@ pub enum PathError {
     /// The path does not exist or was closed
     #[error("not found")]
     NotFound,
+    /// The path is pending validation, or has not yet begin its opening
+    #[error("pending")]
+    Pending,
 }
 
 /// Errors triggered when the max path ID is reached

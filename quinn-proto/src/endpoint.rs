@@ -15,10 +15,10 @@ use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    Duration, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken,
-    Side, Transmit, TransportConfig, TransportError,
+    Duration, FourTuple, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE,
+    ResetToken, Side, Transmit, TransportConfig, TransportError,
     cid_generator::ConnectionIdGenerator,
-    coding::BufMutExt,
+    coding::{BufMutExt, Encodable},
     config::{ClientConfig, EndpointConfig, ServerConfig},
     connection::{Connection, ConnectionError, PathId, SideArgs},
     crypto::{self, Keys, UnsupportedVersion},
@@ -166,12 +166,6 @@ impl Endpoint {
         data: BytesMut,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
-        // debug!(
-        //     "Receiving datagram on {:?} with ip {:?} from {:?}",
-        //     local,
-        //     local.ip(),
-        //     remote
-        // );
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
         let addresses = FourTuple { remote, local };
@@ -215,12 +209,12 @@ impl Endpoint {
                     buf.write(version);
                 }
                 return Some(DatagramEvent::Response(Transmit {
+                    source: local,
                     destination: remote,
                     dscp: self.default_dscp,
                     ecn: None,
                     size: buf.len(),
                     segment_size: None,
-                    source: local,
                     path_id: PathId::INITIAL,
                 }));
             }
@@ -343,12 +337,12 @@ impl Endpoint {
         debug_assert!(buf.len() < inciting_dgram_len);
 
         Some(Transmit {
+            source: addresses.local,
             destination: addresses.remote,
             dscp: self.default_dscp,
             ecn: None,
             size: buf.len(),
             segment_size: None,
-            source: addresses.local,
             path_id: PathId::INITIAL, // No path ID for stateless resets, it will be ignored
         })
     }
@@ -795,12 +789,12 @@ impl Endpoint {
         encode.finish(None, buf, &*incoming.crypto.header.local, None);
 
         Ok(Transmit {
+            source: incoming.addresses.local,
             destination: incoming.addresses.remote,
             dscp: self.default_dscp,
             ecn: None,
             size: buf.len(),
             segment_size: None,
-            source: incoming.addresses.local,
             path_id: PathId::INITIAL,
         })
     }
@@ -908,7 +902,7 @@ impl Endpoint {
         let partial_encode = header.encode(buf);
         let max_len =
             INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
-        frame::Close::from(reason).encode(buf, max_len);
+        frame::Close::from(reason).encoder(max_len).encode(buf);
         buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
         partial_encode.finish(
             None,
@@ -917,12 +911,12 @@ impl Endpoint {
             Some((0, &*crypto.packet.local)),
         );
         Transmit {
+            source: addresses.local,
             destination: addresses.remote,
             dscp: self.default_dscp,
             ecn: None,
             size: buf.len(),
             segment_size: None,
-            source: addresses.local,
             path_id: PathId::INITIAL,
         }
     }
@@ -1412,14 +1406,4 @@ impl ResetTokenTable {
         }
         self.0.retain(|_, tokens| !tokens.is_empty());
     }
-}
-
-/// Identifies a connection by the combination of remote and local addresses
-///
-/// Including the local ensures good behavior when the host has multiple IP addresses on the same
-/// subnet and zero-length connection IDs are in use.
-#[derive(Hash, Eq, PartialEq, Debug, Copy, Clone)]
-pub(crate) struct FourTuple {
-    pub(crate) remote: SocketAddr,
-    pub(crate) local: SocketAddr,
 }

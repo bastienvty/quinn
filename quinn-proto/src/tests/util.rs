@@ -5,6 +5,7 @@ use std::{
     io::{self, Write},
     mem,
     net::{Ipv6Addr, SocketAddr, UdpSocket},
+    num::NonZeroUsize,
     ops::RangeFrom,
     str,
     sync::{Arc, Mutex},
@@ -13,6 +14,7 @@ use std::{
 use assert_matches::assert_matches;
 use bytes::BytesMut;
 use lazy_static::lazy_static;
+use rustc_hash::FxHashSet;
 use rustls::{
     KeyLogFile,
     client::WebPkiServerVerifier,
@@ -22,7 +24,7 @@ use tracing::{info_span, trace};
 
 use super::crypto::rustls::{QuicClientConfig, QuicServerConfig, configured_provider};
 use super::*;
-use crate::{Duration, Instant};
+use crate::{Duration, Instant, PathId};
 
 pub(super) const DEFAULT_MTU: usize = 1452;
 
@@ -268,8 +270,13 @@ impl Pair {
         self.client_conn_mut(ch).streams()
     }
 
-    pub(super) fn client_send(&mut self, ch: ConnectionHandle, s: StreamId) -> SendStream<'_> {
-        self.client_conn_mut(ch).send_stream(s)
+    pub(super) fn client_send<'a>(
+        &'a mut self,
+        ch: ConnectionHandle,
+        s: StreamId,
+        paths: &'a FxHashSet<PathId>,
+    ) -> SendStream<'a> {
+        self.client_conn_mut(ch).send_stream(s, paths)
     }
 
     pub(super) fn client_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {
@@ -288,8 +295,13 @@ impl Pair {
         self.server_conn_mut(ch).streams()
     }
 
-    pub(super) fn server_send(&mut self, ch: ConnectionHandle, s: StreamId) -> SendStream<'_> {
-        self.server_conn_mut(ch).send_stream(s)
+    pub(super) fn server_send<'a>(
+        &'a mut self,
+        ch: ConnectionHandle,
+        s: StreamId,
+        paths: &'a FxHashSet<PathId>,
+    ) -> SendStream<'a> {
+        self.server_conn_mut(ch).send_stream(s, paths)
     }
 
     pub(super) fn server_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {
@@ -448,7 +460,8 @@ impl TestEndpoint {
                 while let Some(event) = conn.poll_endpoint_events() {
                     endpoint_events.push((*ch, event));
                 }
-                while let Some(transmit) = conn.poll_transmit(now, MAX_DATAGRAMS, &mut buf) {
+                let mut transmit_iter = conn.poll_transmit(now, MAX_DATAGRAMS);
+                while let Some(transmit) = transmit_iter.poll_transmit(&mut buf) {
                     let size = transmit.size;
                     self.outbound.extend(split_transmit(transmit, &buf[..size]));
                     buf.clear();
@@ -705,7 +718,7 @@ pub(super) fn min_opt<T: Ord>(x: Option<T>, y: Option<T>) -> Option<T> {
 }
 
 /// The maximum of datagrams TestEndpoint will produce via `poll_transmit`
-const MAX_DATAGRAMS: usize = 10;
+const MAX_DATAGRAMS: NonZeroUsize = NonZeroUsize::new(10).expect("known");
 
 fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
     let mut buffer = Bytes::copy_from_slice(buffer);
@@ -721,12 +734,12 @@ fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
         let contents = buffer.split_to(end);
         transmits.push((
             Transmit {
-                destination: transmit.destination,
-                size: contents.len(),
-                ecn: transmit.ecn,
-                segment_size: None,
                 source: transmit.source,
+                destination: transmit.destination,
                 dscp: transmit.dscp,
+                ecn: transmit.ecn,
+                size: contents.len(),
+                segment_size: None,
                 path_id: PathId(0),
             },
             contents,
