@@ -243,14 +243,15 @@ fn max_path_id() {
     pair.drive();
     info!("connected");
 
-    // Server should have sent 4 PATH_NEW_CONNECTION_ID frames because the first CID is emitted during handshake
-    let mut server_new_cids = CidQueue::LEN as u64 - 1;
+    // Server sends 4 plain NEW_CONNECTION_ID frames: the first CID is in the Long Header,
+    // and the rest are queued during the handshake where MPQUIC frames are not allowed to be sent.
+    let server_new_cids = CidQueue::LEN as u64 - 1;
     let stats = pair
         .server_conn_mut(server_ch)
         .path_stats(PathId::INITIAL)
         .unwrap();
     assert_eq!(stats.frame_tx.max_path_id, 0);
-    assert_eq!(stats.frame_tx.path_new_connection_id, server_new_cids);
+    assert_eq!(stats.frame_tx.new_connection_id, server_new_cids);
 
     // Client should have sent 5 PATH_NEW_CONNECTION_ID frames for PathId::INITIAL because of the first CID rotation
     let mut client_new_cids = CidQueue::LEN as u64;
@@ -266,7 +267,7 @@ fn max_path_id() {
         .unwrap();
 
     // Server should have sent MAX_PATH_ID and new CIDs
-    server_new_cids += (MAX_ADD_PATHS as u64) * CidQueue::LEN as u64;
+    let server_new_cids = (MAX_ADD_PATHS as u64) * CidQueue::LEN as u64;
     assert_eq!(stats.frame_tx.max_path_id, 1);
     assert_eq!(stats.frame_tx.path_new_connection_id, server_new_cids);
 
@@ -437,19 +438,22 @@ fn cid_initial_issued() {
         .path_stats(PathId::INITIAL)
         .unwrap();
 
-    // Peers do not send NEW_CONNECTION_ID frames when multipath is enabled
+    // The client queues its initial CIDs only once the handshake completes, so
+    // they all go out as PATH_NEW_CONNECTION_ID.
     assert_eq!(client_stats.frame_tx.new_connection_id, 0);
     assert_eq!(
         client_stats.frame_tx.path_new_connection_id,
         (MAX_ADD_PATHS + 1) as u64 * ACTIVE_CID_LIMIT
     );
 
-    // During the handshake, the client sends the first CIDs in the Long Header packet. As it is not crypted,
-    // the server later asks the client to retire it.
-    assert_eq!(client_stats.frame_rx.new_connection_id, 0);
+    // The server queues its initial CIDs for PathId::INITIAL while still in the
+    // Handshake state, so they are sent as plain NEW_CONNECTION_ID (MPQUIC
+    // frames are deferred until the handshake completes). The initial CID
+    // advertised in the Long Header is retired by the server after handshake.
+    assert_eq!(client_stats.frame_rx.new_connection_id, 4);
     assert_eq!(
         client_stats.frame_rx.path_new_connection_id,
-        (MAX_ADD_PATHS + 1) as u64 * ACTIVE_CID_LIMIT - 1
+        (MAX_ADD_PATHS + 1) as u64 * ACTIVE_CID_LIMIT - 1 - 4
     );
     assert_eq!(client_stats.frame_rx.path_retire_connection_id, 1);
 }
@@ -541,15 +545,19 @@ fn cid_rotation() {
         .unwrap();
     dbg!(&stats);
 
-    // Peers should never send any NEW_CONNECTION_ID or RETIRE_CONNECTION_ID frames when multipath is enabled.
-    assert_eq!(stats.frame_tx.new_connection_id, 0);
+    // Server sends 4 plain NEW_CONNECTION_ID frames for PathId::INITIAL during
+    // the handshake since MPQUIC frames are deferred until it completes.
+    // RETIRE_CONNECTION_ID is never used once multipath is negotiated.
+    assert_eq!(stats.frame_tx.new_connection_id, 4);
     assert_eq!(stats.frame_rx.new_connection_id, 0);
     assert_eq!(stats.frame_tx.retire_connection_id, 0);
     assert_eq!(stats.frame_rx.retire_connection_id, 0);
 
     let cids_batch: u64 = TOTAL_PATHS as u64 * CidQueue::LEN as u64;
-    // Initial CID in Long Header is not counted in the stats as a PATH_NEW_CONNECTION_ID frame
-    let initial_batch = cids_batch - 1;
+    // Only the additional paths contribute to the initial batch of
+    // PATH_NEW_CONNECTION_ID frames / PathId::INITIAL's CIDs were sent above as
+    // plain NEW_CONNECTION_ID.
+    let initial_batch = cids_batch - CidQueue::LEN as u64;
     // The final round only pushes one set of CIDs with expires_before, the round is not run
     // to completion to wait for the expiry messages from the client.
     let final_round: u64 = TOTAL_PATHS as u64;

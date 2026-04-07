@@ -192,8 +192,6 @@ impl Path {
     ///
     /// Initiates a graceful path closure. Returns the error code once the peer has acknowledged
     /// the closure.
-    ///
-    /// The `Path` object is consumed by this method and cannot be used after calling `close()`.
     pub async fn close(self) -> Result<TransportErrorCode, ClosePathError> {
         let path_id = self.id;
         let (close_tx, close_rx) = oneshot::channel();

@@ -151,6 +151,10 @@ pub struct Connection {
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     state: State,
+    /// Whether the TLS handshake has completed. Remains `true` after the
+    /// connection transitions to `Closed`/`Draining`/`Drained`, so that
+    /// post-handshake behavior keeps applying while tearing down the connection.
+    handshake_complete: bool,
     side: ConnectionSide,
     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
     zero_rtt_enabled: bool,
@@ -305,6 +309,7 @@ impl Connection {
             paths: PathMap::Single(initial_path),
             allow_mtud,
             state,
+            handshake_complete: false,
             side: connection_side,
             zero_rtt_enabled: false,
             zero_rtt_crypto: None,
@@ -1008,12 +1013,18 @@ impl Connection {
         self.side.side()
     }
 
-    /// Check if multipath extension is enabled for this connection
-    ///
-    /// Returns `true` if BOTH local and peer endpoints have advertised support for multipath QUIC
-    /// by including the `initial_max_path_id` transport parameter
-    pub fn multipath_enabled(&self) -> bool {
+    /// Check if both endpoints have advertised support for multipath QUIC by including
+    /// the `initial_max_path_id` transport parameter
+    fn multipath_negotiated(&self) -> bool {
         self.config.multipath_enabled() && self.peer_params.multipath_enabled()
+    }
+
+    /// Check if the multipath extension is enabled for this connection
+    ///
+    /// Returns `true` once multipath has been negotiated and the local TLS handshake
+    /// has completed (RFC 9001 §4.1.1).
+    pub fn multipath_enabled(&self) -> bool {
+        self.multipath_negotiated() && self.handshake_complete
     }
 
     /// Get the maximum path ID if multipath is enabled
@@ -2988,6 +2999,7 @@ impl Connection {
 
                 self.events.push_back(Event::Connected);
                 self.state = State::Established;
+                self.handshake_complete = true;
                 trace!("established");
 
                 // Generate CIDs for all additional paths (beyond the initial path 0)
@@ -4002,7 +4014,7 @@ impl Connection {
 
         self.set_peer_params(params);
 
-        if self.multipath_enabled() {
+        if self.multipath_negotiated() {
             self.packet_scheduler = self
                 .config
                 .packet_scheduler
