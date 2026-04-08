@@ -69,6 +69,13 @@ pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
 use spaces::{PacketSpace, Retransmits, SendableFrames, SentPacket, ThinRetransmits};
 
+mod state;
+#[cfg(fuzzing)]
+pub use state::State;
+#[cfg(not(fuzzing))]
+pub(crate) use state::State;
+use state::{Handshake, StateType};
+
 mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
 
@@ -151,10 +158,6 @@ pub struct Connection {
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     state: State,
-    /// Whether the TLS handshake has completed. Remains `true` after the
-    /// connection transitions to `Closed`/`Draining`/`Drained`, so that
-    /// post-handshake behavior keeps applying while tearing down the connection.
-    handshake_complete: bool,
     side: ConnectionSide,
     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
     zero_rtt_enabled: bool,
@@ -197,8 +200,6 @@ pub struct Connection {
     timers: TimerTable,
     /// Number of packets received which could not be authenticated
     authentication_failures: u64,
-    /// Why the connection was lost, if it has been
-    error: Option<ConnectionError>,
     /// Remote address used during the handshake, stored so that `disable_active_migration`
     /// can be enforced even after the initial path is closed for the client
     handshake_remote: SocketAddr,
@@ -295,7 +296,7 @@ impl Connection {
 
         let initial_path =
             PathState::new(local_cid, CidQueue::new(rem_cid), path_space, Some(data));
-        let state = State::Handshake(state::Handshake {
+        let state = State::handshake(Handshake {
             rem_cid_set: side.is_server(),
             expected_token: Bytes::new(),
             client_hello: None,
@@ -309,7 +310,6 @@ impl Connection {
             paths: PathMap::Single(initial_path),
             allow_mtud,
             state,
-            handshake_complete: false,
             side: connection_side,
             zero_rtt_enabled: false,
             zero_rtt_crypto: None,
@@ -341,7 +341,6 @@ impl Connection {
             },
             timers: TimerTable::default(),
             authentication_failures: 0,
-            error: None,
             handshake_remote: addresses.remote,
 
             close: false,
@@ -511,7 +510,7 @@ impl Connection {
             return Some(Event::Stream(event));
         }
 
-        if let Some(err) = self.error.take() {
+        if let Some(err) = self.state.take_error() {
             return Some(Event::ConnectionLost { reason: err });
         }
 
@@ -582,16 +581,16 @@ impl Connection {
     }
 
     fn transmit_phase(&self) -> TransmitPhase {
-        match &self.state {
-            State::Closed(_) | State::Draining | State::Drained => TransmitPhase::Closing,
-            State::Handshake(_) => TransmitPhase::Handshake,
-            State::Established
+        match &self.state.as_type() {
+            StateType::Closed | StateType::Draining | StateType::Drained => TransmitPhase::Closing,
+            StateType::Handshake => TransmitPhase::Handshake,
+            StateType::Established
                 if self.spaces[Epoch::Initial].crypto.is_some()
                     || self.spaces[Epoch::Handshake].crypto.is_some() =>
             {
                 TransmitPhase::Handshake
             }
-            State::Established => TransmitPhase::Established,
+            StateType::Established => TransmitPhase::Established,
         }
     }
 
@@ -720,8 +719,7 @@ impl Connection {
             match timer {
                 Timer::Conn(timer) => match timer {
                     ConnTimer::Close => {
-                        self.state = State::Drained;
-                        self.endpoint_events.push_back(EndpointEventInner::Drained);
+                        self.drained(None);
                     }
                     ConnTimer::Idle => {
                         self.kill(ConnectionError::TimedOut);
@@ -837,15 +835,14 @@ impl Connection {
                             trace!(
                                 "Path ID {path_id} did not receive the required PATH_ABANDON frame to confirm the closure"
                             );
-                            let reason = Close::Connection(frame::ConnectionClose {
+                            let reason = ConnectionClose {
                                 error_code: TransportErrorCode::PROTOCOL_VIOLATION,
                                 frame_type: MaybeFrame::Known(FrameType::PathAbandon),
                                 reason: Bytes::from_static(
                                     b"peer never confirmed path abandonment",
                                 ),
-                            });
-                            self.close_inner(now, reason.clone());
-                            self.error = Some(reason.into());
+                            };
+                            self.close_inner(now, reason, false);
                         }
                     }
                 }
@@ -865,20 +862,57 @@ impl Connection {
     ///
     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
     pub fn close(&mut self, now: Instant, error_code: VarInt, reason: Bytes) {
-        self.close_inner(
-            now,
-            Close::Application(ApplicationClose { error_code, reason }),
-        )
+        self.close_inner(now, ApplicationClose { error_code, reason }, true)
     }
 
-    fn close_inner(&mut self, now: Instant, reason: Close) {
-        let was_closed = self.state.is_closed();
-        if !was_closed {
+    /// Enter the closed state (RFC 9000 §10.2.1).
+    ///
+    /// The connection retransmits CONNECTION_CLOSE in response to incoming
+    /// packets until the close timer expires.
+    fn close_inner<R: Into<state::CloseReason>>(
+        &mut self,
+        now: Instant,
+        reason: R,
+        is_local: bool,
+    ) {
+        if self.state.is_closed() {
+            return;
+        }
+        if is_local {
+            self.state.close_locally(reason);
+        } else {
+            self.state.close_by_peer(reason);
+        }
+        self.close_common();
+        self.set_close_timer(now);
+        self.close = true;
+    }
+
+    /// Enter the draining state.
+    ///
+    /// The connection is silent: no further packets are sent until the close
+    /// timer expires.
+    fn draining(&mut self, now: Instant, error: Option<ConnectionError>) {
+        if !self.state.is_closed() {
             self.close_common();
             self.set_close_timer(now);
-            self.close = true;
-            self.state = State::Closed(state::Closed { reason });
         }
+        self.state.move_to_draining(error);
+    }
+
+    /// Enter the terminal drained state.
+    ///
+    /// The connection is fully torn down and the endpoint is notified to
+    /// release its resources.
+    fn drained(&mut self, error: Option<ConnectionError>) {
+        match self.state.as_type() {
+            StateType::Drained => return,
+            StateType::Handshake | StateType::Established => self.close_common(),
+            StateType::Closed | StateType::Draining => {} // already cleaned up
+        }
+
+        self.state.move_to_drained(error);
+        self.endpoint_events.push_back(EndpointEventInner::Drained);
     }
 
     /// Control datagrams
@@ -1024,7 +1058,7 @@ impl Connection {
     /// Returns `true` once multipath has been negotiated and the local TLS handshake
     /// has completed (RFC 9001 §4.1.1).
     pub fn multipath_enabled(&self) -> bool {
-        self.multipath_negotiated() && self.handshake_complete
+        self.multipath_negotiated() && self.state.handshake_complete()
     }
 
     /// Get the maximum path ID if multipath is enabled
@@ -2272,11 +2306,11 @@ impl Connection {
         let path_id = PathId::INITIAL;
         self.path_data_mut(path_id).total_recvd = len as u64;
 
-        match self.state {
-            State::Handshake(ref mut state) => {
+        match self.state.as_handshake_mut() {
+            Some(state) => {
                 state.expected_token = packet.header.token.clone();
             }
-            _ => unreachable!("first packet must be delivered in Handshake state"),
+            None => unreachable!("first packet must be delivered in Handshake state"),
         }
 
         self.on_packet_authenticated(
@@ -2420,7 +2454,7 @@ impl Connection {
             }
             let offset = self.spaces[epoch].crypto_offset;
             let outgoing = Bytes::from(outgoing);
-            if let State::Handshake(ref mut state) = self.state {
+            if let Some(state) = self.state.as_handshake_mut() {
                 if epoch == Epoch::Initial && offset == 0 && self.side.is_client() {
                     state.client_hello = Some(outgoing.clone());
                 }
@@ -2601,9 +2635,6 @@ impl Connection {
             }
         }
 
-        let was_closed = self.state.is_closed();
-        let was_drained = self.state.is_drained();
-
         let decrypted = match packet {
             None => Err(None),
             Some(mut packet) => self
@@ -2664,7 +2695,7 @@ impl Connection {
                     return;
                 } else {
                     if let Header::Initial(InitialHeader { ref token, .. }) = packet.header {
-                        if let State::Handshake(ref hs) = self.state {
+                        if let Some(hs) = self.state.as_handshake() {
                             if self.side.is_server() && token != &hs.expected_token {
                                 // Clients must send the same retry token in every Initial. Initial
                                 // packets can be spoofed, so we discard rather than killing the
@@ -2706,23 +2737,22 @@ impl Connection {
 
         // State transitions for error cases
         if let Err(conn_err) = result {
-            self.error = Some(conn_err.clone());
-            self.state = match conn_err {
-                ConnectionError::ApplicationClosed(reason) => State::closed(reason),
-                ConnectionError::ConnectionClosed(reason) => State::closed(reason),
-                ConnectionError::Reset
+            match conn_err {
+                ConnectionError::ApplicationClosed(reason) => self.close_inner(now, reason, false),
+                ConnectionError::ConnectionClosed(reason) => self.close_inner(now, reason, false),
+                err @ (ConnectionError::Reset
                 | ConnectionError::TransportError(TransportError {
                     code: TransportErrorCode::AEAD_LIMIT_REACHED,
                     ..
-                }) => State::Drained,
+                })) => self.drained(Some(err)),
                 ConnectionError::TimedOut => {
                     unreachable!("timeouts aren't generated by packet processing");
                 }
                 ConnectionError::TransportError(err) => {
                     debug!("closing connection due to transport error: {}", err);
-                    State::closed(err)
+                    self.close_inner(now, err, false);
                 }
-                ConnectionError::VersionMismatch => State::Draining,
+                err @ ConnectionError::VersionMismatch => self.draining(now, Some(err)),
                 ConnectionError::LocallyClosed => {
                     unreachable!("LocallyClosed isn't generated by packet processing");
                 }
@@ -2732,21 +2762,8 @@ impl Connection {
             };
         }
 
-        if !was_closed && self.state.is_closed() {
-            self.close_common();
-            if !self.state.is_drained() {
-                self.set_close_timer(now);
-            }
-        }
-        if !was_drained && self.state.is_drained() {
-            self.endpoint_events.push_back(EndpointEventInner::Drained);
-            // Close timer may have been started previously, e.g. if we sent a close and got a
-            // stateless reset in response
-            self.timers.stop(Timer::Conn(ConnTimer::Close));
-        }
-
         // Transmit CONNECTION_CLOSE if necessary
-        if let State::Closed(_) = self.state {
+        if self.state.as_type() == StateType::Closed {
             if let Some(data) = self.path(path_id) {
                 self.close = remote == data.addresses.remote;
             }
@@ -2767,8 +2784,8 @@ impl Connection {
             return Ok(());
         }
 
-        let state = match self.state {
-            State::Established => {
+        let state = match self.state.as_type() {
+            StateType::Established => {
                 match packet.header.epoch() {
                     Epoch::Data => {
                         self.process_payload(now, addresses, path_id, number.unwrap(), packet)?
@@ -2780,7 +2797,7 @@ impl Connection {
                 }
                 return Ok(());
             }
-            State::Closed(_) => {
+            StateType::Closed => {
                 #[cfg(feature = "recv-ts")]
                 let ack_has_timestamps = packet.header.is_1rtt()
                     && self.peer_params.max_receive_timestamps_per_ack.is_some();
@@ -2808,14 +2825,15 @@ impl Connection {
 
                     if let Frame::Close(_) = frame {
                         trace!("draining");
-                        self.state = State::Draining;
+                        self.draining(now, None);
                         break;
                     }
                 }
                 return Ok(());
             }
-            State::Draining | State::Drained => return Ok(()),
-            State::Handshake(ref mut state) => state,
+            StateType::Draining | StateType::Drained => return Ok(()),
+            // safe: the state is guaranteed to be Handshake
+            StateType::Handshake => self.state.as_handshake_mut().unwrap(),
         };
 
         match packet.header {
@@ -2908,7 +2926,7 @@ impl Connection {
                     unreachable!("we already short-circuited if we're server");
                 };
                 *token = packet.payload.freeze().split_to(token_len);
-                self.state = State::Handshake(state::Handshake {
+                self.state = State::handshake(Handshake {
                     expected_token: Bytes::new(),
                     rem_cid_set: false,
                     client_hello: None,
@@ -2998,8 +3016,7 @@ impl Connection {
                 }
 
                 self.events.push_back(Event::Connected);
-                self.state = State::Established;
-                self.handshake_complete = true;
+                self.state.move_to_established();
                 trace!("established");
 
                 // Generate CIDs for all additional paths (beyond the initial path 0)
@@ -3027,7 +3044,7 @@ impl Connection {
                     self.rem_handshake_cid = rem_cid;
                     self.orig_rem_cid = rem_cid;
                     state.rem_cid_set = true;
-                    self.state = State::Handshake(state);
+                    self.state = State::handshake(state);
                 } else if rem_cid != self.rem_handshake_cid {
                     debug!(
                         "discarding packet with mismatched remote CID: {} != {}",
@@ -3130,8 +3147,7 @@ impl Connection {
                     self.on_ack_received(now, packet.header.epoch(), ack)?;
                 }
                 Frame::Close(reason) => {
-                    self.error = Some(reason.into());
-                    self.state = State::Draining;
+                    self.draining(now, Some(reason.into()));
                     return Ok(());
                 }
                 _ => {
@@ -3614,13 +3630,12 @@ impl Connection {
                         }
                         Err(ClosePathError::LastPath) => {
                             trace!("cannot abandon last remaining path, closing connection");
-                            let reason = Close::Connection(frame::ConnectionClose {
+                            let reason = ConnectionClose {
                                 error_code: TransportErrorCode::PROTOCOL_VIOLATION,
                                 frame_type: MaybeFrame::Known(FrameType::PathAbandon),
                                 reason: Bytes::from_static(b"cannot abandon last remaining path"),
-                            });
-                            self.close_inner(now, reason.clone());
-                            self.error = Some(reason.into());
+                            };
+                            self.close_inner(now, reason, false);
                         }
                     }
                     self.timers.set(
@@ -3763,8 +3778,13 @@ impl Connection {
         self.streams.queue_max_stream_id(pending);
 
         if let Some(reason) = close {
-            self.error = Some(reason.into());
-            self.state = State::Draining;
+            self.draining(now, Some(reason.into()));
+            // RFC 9000 §10.2-3: an endpoint that receives a CONNECTION_CLOSE
+            // MAY send a single CONNECTION_CLOSE in response before entering
+            // the draining state. We opt into this optimization here so the
+            // peer can stop retransmitting its CLOSE immediately. Draining
+            // itself remains silent (see `draining()`); this is a one-shot
+            // acknowledgment, not a retransmission loop.
             self.close = true;
         }
 
@@ -4315,10 +4335,7 @@ impl Connection {
 
     /// Terminate the connection instantly, without sending a close packet
     fn kill(&mut self, reason: ConnectionError) {
-        self.close_common();
-        self.error = Some(reason);
-        self.state = State::Drained;
-        self.endpoint_events.push_back(EndpointEventInner::Drained);
+        self.drained(Some(reason));
     }
 
     /// Storage size required for the largest packet known to be supported by all the paths
@@ -4569,68 +4586,6 @@ impl From<ConnectionError> for io::Error {
             }
         };
         Self::new(kind, x)
-    }
-}
-
-#[allow(unreachable_pub)] // fuzzing only
-#[derive(Clone)]
-pub enum State {
-    Handshake(state::Handshake),
-    Established,
-    Closed(state::Closed),
-    Draining,
-    /// Waiting for application to call close so we can dispose of the resources
-    Drained,
-}
-
-impl State {
-    fn closed<R: Into<Close>>(reason: R) -> Self {
-        Self::Closed(state::Closed {
-            reason: reason.into(),
-        })
-    }
-
-    fn is_handshake(&self) -> bool {
-        matches!(*self, Self::Handshake(_))
-    }
-
-    fn is_established(&self) -> bool {
-        matches!(*self, Self::Established)
-    }
-
-    fn is_closed(&self) -> bool {
-        matches!(*self, Self::Closed(_) | Self::Draining | Self::Drained)
-    }
-
-    fn is_drained(&self) -> bool {
-        matches!(*self, Self::Drained)
-    }
-}
-
-mod state {
-    use super::*;
-
-    #[allow(unreachable_pub)] // fuzzing only
-    #[derive(Clone)]
-    pub struct Handshake {
-        /// Whether the remote CID has been set by the peer yet
-        ///
-        /// Always set for servers
-        pub(super) rem_cid_set: bool,
-        /// Stateless retry token received in the first Initial by a server.
-        ///
-        /// Must be present in every Initial. Always empty for clients.
-        pub(super) expected_token: Bytes,
-        /// First cryptographic message
-        ///
-        /// Only set for clients
-        pub(super) client_hello: Option<Bytes>,
-    }
-
-    #[allow(unreachable_pub)] // fuzzing only
-    #[derive(Clone)]
-    pub struct Closed {
-        pub(super) reason: Close,
     }
 }
 

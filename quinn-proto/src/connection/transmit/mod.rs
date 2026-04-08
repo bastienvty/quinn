@@ -21,10 +21,9 @@ use tinyvec::TinyVec;
 use tracing::{debug, trace};
 
 use super::{
-    Connection, ConnectionSide, Event, MIN_PACKET_SPACE, Retransmits, SendableFrames, State,
+    Connection, ConnectionSide, Event, MIN_PACKET_SPACE, Retransmits, SendableFrames, StateType,
     StreamsState, ThinRetransmits, TransportParameters,
     paths::{PathError, PathEvent, PathId, PathStatusType},
-    state,
     timer::{PathTimer, Timer},
 };
 use crate::{
@@ -596,12 +595,12 @@ impl<'a> Transmitter<'a> {
 
     #[hotpath::measure]
     fn poll_closing(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
-        match self.conn.state {
-            State::Drained => {
+        match self.conn.state.as_type() {
+            StateType::Drained => {
                 self.conn.app_limited = true;
                 return None;
             }
-            State::Draining | State::Closed(_) => {
+            StateType::Draining | StateType::Closed => {
                 if !self.conn.close {
                     self.conn.app_limited = true;
                     return None;
@@ -679,23 +678,26 @@ impl<'a> Transmitter<'a> {
                 "ACKs should leave space for ConnectionClose"
             );
             if ConnectionClose::SIZE_BOUND < packet_builder.frame_space_remaining() {
+                use frame::Close;
                 let max_frame_size = packet_builder.frame_space_remaining();
-                let close = match self.conn.state {
-                    State::Closed(state::Closed { ref reason }) => {
-                        if epoch == Epoch::Data || reason.is_transport_layer() {
-                            reason.clone()
+                let close = match self.conn.state.as_type() {
+                    StateType::Closed => {
+                        let reason = self.conn.state.as_closed().expect("state must be Closed");
+                        let close: Close = reason.clone().into();
+                        if epoch == Epoch::Data || close.is_transport_layer() {
+                            close
                         } else {
                             // If the reason is an application error but we are in Initial or Handshake
                             // epoch (which cannot carry application-layer frames), we encode a generic
                             // CONNECTION_CLOSE frame with APPLICATION_ERROR error code and no reason.
-                            frame::Close::Connection(ConnectionClose {
+                            Close::Connection(ConnectionClose {
                                 error_code: TransportErrorCode::APPLICATION_ERROR,
                                 frame_type: MaybeFrame::None,
                                 reason: Bytes::new(),
                             })
                         }
                     }
-                    State::Draining => frame::Close::Connection(ConnectionClose {
+                    StateType::Draining => Close::Connection(ConnectionClose {
                         error_code: TransportErrorCode::NO_ERROR,
                         frame_type: MaybeFrame::None,
                         reason: Bytes::new(),

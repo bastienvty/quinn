@@ -5,6 +5,8 @@ use rand::Rng;
 use tracing::{debug, trace, trace_span};
 
 use super::{SentFrames, TransmitBuf};
+#[cfg(test)]
+use crate::frame::StreamMetaVec;
 use crate::{
     ConnectionId, FrameStats, INITIAL_MTU, Instant, MIN_INITIAL_SIZE, TransportError,
     TransportErrorCode,
@@ -13,7 +15,7 @@ use crate::{
         Connection, ConnectionSide, MIN_PACKET_SPACE, PathId,
         spaces::{Retransmits, SentPacket},
     },
-    frame::{self, Close, EncodableFrame, MaybeFrame},
+    frame::{ConnectionClose, EncodableFrame, MaybeFrame},
     packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
 };
 
@@ -210,11 +212,12 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 // We still have time to attempt a graceful close
                 conn.close_inner(
                     now,
-                    Close::Connection(frame::ConnectionClose {
+                    ConnectionClose {
                         error_code: TransportErrorCode::AEAD_LIMIT_REACHED,
                         frame_type: MaybeFrame::None,
                         reason: Bytes::from_static(b"confidentiality limit reached"),
-                    }),
+                    },
+                    true,
                 )
             } else if sent_with_keys > confidentiality_limit {
                 // Confidentiality limited violated and there's nothing we can do
@@ -589,7 +592,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     }
 
     #[cfg(test)]
-    pub(in crate::connection) fn stream_frames(&self) -> &frame::StreamMetaVec {
+    pub(in crate::connection) fn stream_frames(&self) -> &StreamMetaVec {
         &self.sent_frames.stream_frames
     }
 }
