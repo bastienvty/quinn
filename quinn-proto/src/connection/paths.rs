@@ -1381,6 +1381,9 @@ pub enum PathError {
     /// The peer has disabled active migration to its handshake address
     #[error("active migration disabled")]
     ActiveMigrationDisabled,
+    /// The handshake has not been confirmed yet
+    #[error("handshake unconfirmed")]
+    HandshakeUnconfirmed,
 }
 
 /// Errors triggered when the max path ID is reached

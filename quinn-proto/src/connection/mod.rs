@@ -1129,10 +1129,11 @@ impl Connection {
         remote: SocketAddr,
         now: Instant,
     ) -> Result<PathId, PathError> {
-        if !self.multipath_enabled() {
+        if !self.multipath_negotiated() {
             return Err(PathError::MultipathNotNegotiated);
-        }
-        if self.side.is_server() {
+        } else if !self.multipath_enabled() || self.spaces[Epoch::Handshake].crypto.is_some() {
+            return Err(PathError::HandshakeUnconfirmed);
+        } else if self.side.is_server() {
             return Err(PathError::ServerNotAllowed);
         }
 
