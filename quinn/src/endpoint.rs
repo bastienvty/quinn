@@ -21,8 +21,8 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use pin_project_lite::pin_project;
 use proto::{
-    self as proto, ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent,
-    EndpointEvent, ServerConfig,
+    self as proto, ClientConfig, ConnectError, ConnectionHandle, DatagramEvent, EndpointEvent,
+    ServerConfig,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring"),))]
@@ -33,7 +33,9 @@ use udp::{BATCH_SIZE, RecvMeta};
 
 use crate::{
     ConnectionEvent, EndpointConfig, IO_LOOP_BOUND, RECV_TIME_BOUND, VarInt,
-    connection::Connecting, incoming::Incoming, work_limiter::WorkLimiter,
+    connection::Connecting,
+    incoming::{AcceptError, Incoming},
+    work_limiter::WorkLimiter,
 };
 
 /// Wrapper around `Arc<dyn AsyncUdpSocket>` that implements Hash and Eq based on pointer equality
@@ -122,28 +124,6 @@ impl Endpoint {
         socket.bind(&addr.into())?;
         let runtime =
             default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
-
-        // let mut sockets = FxHashSet::default();
-        // let arc = runtime.wrap_udp_socket(socket.into())?;
-        // let arc_ptr = arc.clone();
-        // tracing::debug!("Same pointers with {:?} and {:?}", &arc_ptr, &arc);
-        // tracing::debug!(
-        //     "Arc pointers with {:p} and {:p}",
-        //     Arc::as_ptr(&arc_ptr),
-        //     Arc::as_ptr(&arc)
-        // );
-        // tracing::debug!("Pointers value with {:p} and {:p}", &arc_ptr, &arc);
-        // tracing::debug!(
-        //     "0. Arc ref count for arc_ptr: {}, for arc: {}",
-        //     Arc::strong_count(&arc_ptr),
-        //     Arc::strong_count(&arc)
-        // );
-        // sockets.insert(SocketWrapper(arc));
-        // sockets.insert(SocketWrapper(arc_ptr)); // This will be ignored due to pointer equality
-
-        // for s in sockets.iter() {
-        //     tracing::debug!("Socket: {:?}", s.as_ref());
-        // }
 
         Self::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -374,8 +354,16 @@ impl Endpoint {
             }
             None => {
                 // Use the first socket in the set
-                let socket = endpoint.sockets.iter().next().unwrap().clone();
-                (socket.local_addr().ok().unwrap(), socket)
+                let socket = endpoint
+                    .sockets
+                    .iter()
+                    .next()
+                    .ok_or(ConnectError::NoSocketsAvailable)?
+                    .clone();
+                let local_addr = socket
+                    .local_addr()
+                    .map_err(|e| ConnectError::Io(e.kind()))?;
+                (local_addr, socket)
             }
         };
         let (ch, conn) = endpoint.inner.connect(
@@ -443,21 +431,20 @@ impl Endpoint {
             }
         };
 
-        let prev_addr: SocketAddr;
-        if let Some(to_replace) = socket_to_replace {
-            prev_addr = to_replace.0.local_addr()?;
-            match (addr.is_ipv4(), prev_addr.is_ipv4()) {
-                (true, false) | (false, true) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "address family mismatch",
-                    ));
-                }
-                _ => inner.sockets.insert(new_socket.clone()),
-            };
+        let prev_addr = if let Some(to_replace) = socket_to_replace {
+            let prev_addr = to_replace.0.local_addr()?;
+            if addr.is_ipv4() != prev_addr.is_ipv4() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "address family mismatch",
+                ));
+            } else {
+                inner.sockets.insert(new_socket.clone());
+                prev_addr
+            }
         } else {
             return Err(io::Error::new(io::ErrorKind::Other, "No socket to replace"));
-        }
+        };
 
         inner.ipv6 = addr.is_ipv6();
 
@@ -535,18 +522,38 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Get the local `SocketAddr` the underlying socket is bound to
+    /// Get one of the local `SocketAddr` the endpoint's socket is bound to.
+    ///
+    /// Deprecated in favour of [`Self::local_addrs`], which returns every address the
+    /// endpoint is bound to. An endpoint can now own multiple sockets, therefore this method
+    /// returns only one of them, chosen arbitrarily.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        // TODO: handle sockets
         self.inner
             .state
             .lock()
             .unwrap()
             .sockets
             .iter()
-            .nth(0)
-            .unwrap()
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no sockets bound"))?
             .local_addr()
+    }
+
+    /// Local addresses the endpoint is currently bound to.
+    ///
+    /// An endpoint may own multiple sockets (for example one per address family, or
+    /// one per path on a multipath connection).
+    ///
+    /// Returns every address those sockets are bound to. The order is not guaranteed.
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .sockets
+            .iter()
+            .filter_map(|s| s.local_addr().ok())
+            .collect()
     }
 
     /// Get the number of connections that are currently open
@@ -693,14 +700,14 @@ impl EndpointInner {
         &self,
         incoming: proto::Incoming,
         server_config: Option<Arc<ServerConfig>>,
-    ) -> Result<Connecting, ConnectionError> {
+    ) -> Result<Connecting, AcceptError> {
         let mut state = self.state.lock().unwrap();
         let mut response_buffer = Vec::new();
         let initial_socket = state
             .sockets
             .iter()
             .find(|&s| s.same_address(incoming.local_address()))
-            .expect("no socket for incoming address")
+            .ok_or_else(|| AcceptError::NoLocalSocket(incoming.local_address()))?
             .clone();
         let sockets = state
             .sockets
@@ -729,7 +736,7 @@ impl EndpointInner {
                 if let Some(transmit) = error.response {
                     respond(transmit, &response_buffer, &**initial_socket);
                 }
-                Err(error.cause)
+                Err(error.cause.into())
             }
         }
     }
@@ -737,24 +744,28 @@ impl EndpointInner {
     pub(crate) fn refuse(&self, incoming: proto::Incoming) {
         let mut state = self.state.lock().unwrap();
         state.stats.refused_handshakes += 1;
+        let local = incoming.local_address();
         let mut response_buffer = Vec::new();
         let transmit = state.inner.refuse(incoming, &mut response_buffer);
-        respond(
-            transmit,
-            &response_buffer,
-            &***state.sockets.iter().nth(0).unwrap(),
-        );
+        match state.sockets.iter().find(|&s| s.same_address(local)) {
+            Some(socket) => respond(transmit, &response_buffer, &***socket),
+            None => {
+                tracing::warn!(%local, "no socket bound to incoming's local address; dropping refuse response")
+            }
+        }
     }
 
     pub(crate) fn retry(&self, incoming: proto::Incoming) -> Result<(), proto::RetryError> {
         let mut state = self.state.lock().unwrap();
+        let local = incoming.local_address();
         let mut response_buffer = Vec::new();
         let transmit = state.inner.retry(incoming, &mut response_buffer)?;
-        respond(
-            transmit,
-            &response_buffer,
-            &***state.sockets.iter().nth(0).unwrap(),
-        );
+        match state.sockets.iter().find(|&s| s.same_address(local)) {
+            Some(socket) => respond(transmit, &response_buffer, &***socket),
+            None => {
+                tracing::warn!(%local, "no socket bound to incoming's local address; dropping retry response")
+            }
+        }
         Ok(())
     }
 

@@ -24,7 +24,7 @@ impl Incoming {
     }
 
     /// Attempt to accept this incoming connection (an error may still occur)
-    pub fn accept(mut self) -> Result<Connecting, ConnectionError> {
+    pub fn accept(mut self) -> Result<Connecting, AcceptError> {
         let state = self.0.take().unwrap();
         state.endpoint.accept(state.inner, None)
     }
@@ -35,7 +35,7 @@ impl Incoming {
     pub fn accept_with(
         mut self,
         server_config: Arc<ServerConfig>,
-    ) -> Result<Connecting, ConnectionError> {
+    ) -> Result<Connecting, AcceptError> {
         let state = self.0.take().unwrap();
         state.endpoint.accept(state.inner, Some(server_config))
     }
@@ -115,6 +115,20 @@ struct State {
     endpoint: EndpointRef,
 }
 
+/// Error returned when accepting an [`Incoming`] connection
+#[derive(Debug, Clone, Error)]
+pub enum AcceptError {
+    /// The connection failed to establish or terminated early
+    #[error(transparent)]
+    Connection(#[from] ConnectionError),
+    /// No socket in the endpoint is bound to the incoming packet's local address
+    ///
+    /// This indicates the socket was removed between the packet being received and the
+    /// connection being accepted.
+    #[error("no local socket for incoming address: {0}")]
+    NoLocalSocket(SocketAddr),
+}
+
 /// Error for attempting to retry an [`Incoming`] which already bears a token from a previous retry
 #[derive(Debug, Error)]
 #[error("retry() with validated Incoming")]
@@ -129,21 +143,21 @@ impl RetryError {
 
 /// Basic adapter to let [`Incoming`] be `await`-ed like a [`Connecting`]
 #[derive(Debug)]
-pub struct IncomingFuture(Result<Connecting, ConnectionError>);
+pub struct IncomingFuture(Result<Connecting, AcceptError>);
 
 impl Future for IncomingFuture {
-    type Output = Result<Connection, ConnectionError>;
+    type Output = Result<Connection, AcceptError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         match &mut self.0 {
-            Ok(ref mut connecting) => Pin::new(connecting).poll(cx),
+            Ok(ref mut connecting) => Pin::new(connecting).poll(cx).map_err(AcceptError::from),
             Err(e) => Poll::Ready(Err(e.clone())),
         }
     }
 }
 
 impl IntoFuture for Incoming {
-    type Output = Result<Connection, ConnectionError>;
+    type Output = Result<Connection, AcceptError>;
     type IntoFuture = IncomingFuture;
 
     fn into_future(self) -> Self::IntoFuture {

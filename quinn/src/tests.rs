@@ -30,7 +30,10 @@ use tracing::{error_span, info};
 use tracing_futures::Instrument as _;
 use tracing_subscriber::EnvFilter;
 
-use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+use super::{
+    ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig,
+    incoming::AcceptError,
+};
 
 #[test]
 fn handshake_timeout() {
@@ -915,9 +918,13 @@ async fn stream_stopped_2() {
     let endpoint = endpoint();
 
     let (conn, _server_conn) = tokio::try_join!(
-        endpoint
-            .connect(endpoint.local_addr().unwrap(), "localhost")
-            .unwrap(),
+        async {
+            endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost")
+                .unwrap()
+                .await
+                .map_err(AcceptError::from)
+        },
         async { endpoint.accept().await.unwrap().await }
     )
     .unwrap();
@@ -997,9 +1004,13 @@ async fn open_path() {
     let endpoint = multipath_peer().await;
 
     let (conn, server_conn) = tokio::try_join!(
-        endpoint
-            .connect(endpoint.local_addr().unwrap(), "localhost")
-            .unwrap(),
+        async {
+            endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost")
+                .unwrap()
+                .await
+                .map_err(AcceptError::from)
+        },
         async { endpoint.accept().await.unwrap().await }
     )
     .unwrap();

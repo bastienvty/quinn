@@ -16,7 +16,7 @@ use pin_project_lite::pin_project;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
-use tracing::{Instrument, Span, debug, debug_span};
+use tracing::{Instrument, Span, debug, debug_span, trace, warn};
 
 use crate::{
     ConnectionEvent, Duration, Instant, SocketEvent, VarInt,
@@ -503,11 +503,8 @@ impl Connection {
             return Err(PathError::ValidationFailed);
         }
 
-        match (local.is_ipv4(), remote.is_ipv4()) {
-            (true, false) | (false, true) => {
-                return Err(PathError::ValidationFailed);
-            }
-            _ => {}
+        if local.is_ipv4() != remote.is_ipv4() {
+            return Err(PathError::ValidationFailed);
         }
 
         let now = state.runtime.now();
@@ -521,17 +518,23 @@ impl Connection {
         {
             Ok(socket) => {
                 // Update the actual local address used (in case of wildcard binding)
-                state
-                    .inner
-                    .set_path_local_address(path_id, socket.local_addr().unwrap())?;
+                let local_addr = socket.local_addr().map_err(|e| {
+                    warn!(error = %e, "socket local_addr failed");
+                    PathError::Io(e.kind())
+                })?;
+                state.inner.set_path_local_address(path_id, local_addr)?;
                 state
                     .io_pollers
                     .insert(path_id, socket.0.clone().create_io_poller());
 
-                let _ = state.socket_events.send(SocketEvent::Lease(socket));
+                state
+                    .socket_events
+                    .send(SocketEvent::Lease(socket))
+                    .map_err(|_| PathError::ValidationFailed)?;
             }
-            Err(_e) => {
-                return Err(PathError::Io);
+            Err(e) => {
+                warn!(error = %e, "socket creation failed");
+                return Err(PathError::Io(e.kind()));
             }
         }
 
@@ -1197,12 +1200,16 @@ impl Future for ReadPathEvent<'_> {
     }
 }
 
+/// Per-connection pool of UDP sockets, keyed both by [`PathId`] and by local address.
+///
+/// A path that shares its local address with another path also shares the underlying
+/// socket, so one bound UDP socket can serve multiple paths.
 #[derive(Default, Debug)]
 struct SocketRegistry {
-    /// Active sockets assigned to paths
+    /// Sockets currently assigned to a path.
     active: FxHashMap<PathId, SocketWrapper>,
-    /// Sockets available for new paths, keyed by local address
-    /// These are sockets that have been created but not yet assigned to a specific path
+    /// Sockets not currently assigned to any path, kept for reuse and keyed by their
+    /// local address.
     available: FxHashMap<SocketAddr, SocketWrapper>,
 }
 
@@ -1214,33 +1221,52 @@ impl SocketRegistry {
         }
     }
 
-    /// Assign a socket to a path
+    /// Register `socket` as the active socket for `path_id`.
+    ///
+    /// Returns the socket previously assigned to this path, if any, so the caller
+    /// can decide whether to drop it or requeue it as available.
     fn assign(&mut self, path_id: PathId, socket: SocketWrapper) -> Option<SocketWrapper> {
         self.active.insert(path_id, socket)
     }
 
-    /// Unassign a socket from a path, making it available for future use
+    /// Release the socket bound to `path_id` and mark it available for reuse if
+    /// no other active path is using the same local address.
+    ///
+    /// Returns the released socket's local address, or `None` if `path_id` had no
+    /// active socket or the local address could not be resolved.
     fn unassign(&mut self, path_id: PathId) -> Option<SocketAddr> {
-        self.active.remove(&path_id).and_then(|socket| {
-            self.make_available(socket.clone());
-            socket.local_addr().ok()
-        })
+        let socket = self.active.remove(&path_id)?;
+        let addr = socket.local_addr().ok()?;
+        // Only park the socket as available if no other active path still uses it.
+        if !self.active.values().any(|s| s.same_address(addr)) {
+            self.make_available(socket);
+        }
+        Some(addr)
     }
 
-    /// Mark a socket as available for future path use
+    /// Add `socket` to the pool of sockets reusable by future paths.
+    ///
+    /// Silently drops the socket if its local address cannot be resolved, since we
+    /// have no key to index it under.
     fn make_available(&mut self, socket: SocketWrapper) {
         if let Ok(addr) = socket.local_addr() {
             self.available.insert(addr, socket);
         }
     }
 
-    /// Get socket for a specific path
+    /// Return the active socket for `path_id`, if any.
     fn get(&self, path_id: PathId) -> Option<&SocketWrapper> {
         self.active.get(&path_id)
     }
 
-    /// Get or create a socket for a path at the given address
-    /// Returns existing socket if one is available at that address, otherwise creates new one
+    /// Assign a socket bound to `addr` to `path_id`, creating one only if no
+    /// existing socket already serves that address.
+    ///
+    /// Reuses a socket from the available pool first, then any active socket
+    /// another path is already using at `addr`. Falls back to a fresh `bind`
+    /// when neither is present.
+    ///
+    /// IPv6 sockets are made dual-stack when the platform allows it.
     fn get_or_create_for_path(
         &mut self,
         runtime: Arc<dyn Runtime>,
@@ -1271,7 +1297,7 @@ impl SocketRegistry {
         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
         if addr.is_ipv6() {
             if let Err(e) = socket.set_only_v6(false) {
-                tracing::debug!(%e, "unable to make socket dual-stack");
+                trace!(%e, "unable to make socket dual-stack");
             }
         }
         socket.bind(&addr.into())?;
@@ -1280,7 +1306,14 @@ impl SocketRegistry {
         Ok(socket)
     }
 
-    /// Rebind all paths using prev_addr to use the new socket
+    /// Redirect every path currently using `prev_addr` to `new_socket`.
+    ///
+    /// Used on local address change (for example after a migration) so all paths
+    /// that shared the old bind survive on the new one.
+    ///
+    /// Returns the list of paths that were moved. If no active path was using `prev_addr`,
+    /// the available pool is updated instead so the replacement socket is still reachable
+    /// for future paths, and an empty list is returned.
     fn rebind(&mut self, prev_addr: SocketAddr, new_socket: SocketWrapper) -> Vec<PathId> {
         let mut rebound_paths = Vec::new();
 
@@ -1312,7 +1345,9 @@ impl SocketRegistry {
         rebound_paths
     }
 
-    /// Iterate over all active paths and their sockets
+    /// Iterate over every `(path_id, socket)` pair currently in the active set.
+    ///
+    /// Released sockets sitting in the available pool are not visited.
     fn iter(&self) -> impl Iterator<Item = (PathId, &SocketWrapper)> {
         self.active.iter().map(|(k, v)| (*k, v))
     }
@@ -1473,13 +1508,14 @@ impl State {
         let now = self.runtime.now();
         let mut transmits = 0;
 
-        // Get max_transmit_segments from any available socket
-        // TODO(@bastienvty): How to handle when paths have different limits?
+        // Get min max_transmit_segments from any available socket so that
+        // each path has the capacity to send at most that many segments.
+        // TODO(@bastienvty): How to handle when paths have different limits more efficiently?
         let max_datagrams = self
             .sockets
             .iter()
-            .next()
             .map(|(_, socket)| socket.max_transmit_segments())
+            .min()
             .unwrap_or(NonZeroUsize::MIN)
             .min(MAX_TRANSMIT_SEGMENTS);
 
@@ -1506,12 +1542,11 @@ impl State {
             let path_id = t.path_id;
             match self.io_pollers.get_mut(&path_id) {
                 None => {
-                    debug!("No IO poller for path ID {}", path_id);
+                    trace!("No IO poller for path ID {}", path_id);
                     self.buffered_transmit = Some(t);
                     return Ok(true);
                 }
                 Some(poller) => {
-                    // debug!("Polling IO for path ID {}", path_id);
                     if poller.as_mut().poll_writable(cx)?.is_pending() {
                         // Retry after a future wakeup
                         self.buffered_transmit = Some(t);

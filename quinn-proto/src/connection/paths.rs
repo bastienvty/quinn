@@ -1,6 +1,6 @@
 use rand::Rng;
 use std::{
-    cmp, fmt,
+    cmp, fmt, io,
     iter::once,
     mem,
     net::SocketAddr,
@@ -1262,7 +1262,7 @@ impl PathStatusType {
 }
 
 /// Application events about paths
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub enum PathEvent {
     /// CIDs for a path have been received and the path can now be used
     ///
@@ -1365,8 +1365,8 @@ pub enum PathError {
     #[error("connection lost")]
     ConnectionLost(#[from] ConnectionError),
     /// An I/O error occurred
-    #[error("I/O error")]
-    Io,
+    #[error("I/O error: {0:?}")]
+    Io(io::ErrorKind),
     /// The path does not exist or was closed
     #[error("not found")]
     NotFound,

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, hash_map},
     convert::TryFrom,
-    fmt, mem,
+    fmt, io, mem,
     net::{IpAddr, SocketAddr},
     ops::{Index, IndexMut},
     sync::Arc,
@@ -1337,6 +1337,12 @@ pub enum ConnectError {
     /// No local socket is available to bind to
     #[error("no local socket available: {0}")]
     NoLocalSocket(SocketAddr),
+    /// No sockets are available to create a new connection
+    #[error("no sockets available")]
+    NoSocketsAvailable,
+    /// An I/O error occurred while preparing a socket for the new connection
+    #[error("I/O error: {0:?}")]
+    Io(io::ErrorKind),
 }
 
 /// Error type for attempting to accept an [`Incoming`]

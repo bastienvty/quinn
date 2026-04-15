@@ -205,7 +205,6 @@ impl Path {
                 state.pending_path_closes.insert(path_id, close_tx);
             }
             Err(e) => {
-                drop(close_tx);
                 return Err(e);
             }
         }
@@ -257,13 +256,13 @@ impl Path {
     ///
     /// When greater than zero, calling [`send_datagram()`](Self::send_datagram) with a datagram of
     /// at most this size is guaranteed not to cause older datagrams to be dropped.
-    pub fn datagram_send_buffer_space(&self) -> usize {
+    pub fn datagram_send_buffer_space(&self) -> Result<usize, ClosePathError> {
         self.conn
             .state
             .lock("path_datagram_send_buffer_space")
             .inner
             .datagrams()
             .send_path_buffer_space(self.id)
-            .unwrap()
+            .ok_or_else(|| ClosePathError::AlreadyClosed)
     }
 }

@@ -82,7 +82,7 @@ pub use crate::connection::{
 };
 use crate::endpoint::SocketWrapper;
 pub use crate::endpoint::{Accept, Endpoint, EndpointStats};
-pub use crate::incoming::{Incoming, IncomingFuture, RetryError};
+pub use crate::incoming::{AcceptError, Incoming, IncomingFuture, RetryError};
 pub use crate::path::Path;
 pub use crate::recv_stream::{ReadError, ReadExactError, ReadToEndError, RecvStream, ResetError};
 #[cfg(feature = "runtime-async-std")]
