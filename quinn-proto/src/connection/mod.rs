@@ -241,7 +241,7 @@ pub struct Connection {
     packet_scheduler: Option<Box<dyn PacketScheduler>>,
     local_max_path_id: PathId,
     rem_max_path_id: PathId,
-    abandoned_paths: Vec<PathId>, // ArrayRangeSet?
+    abandoned_paths: Vec<PathId>, // TODO(@bastienvty): ArrayRangeSet?
 }
 
 impl Connection {
@@ -1153,9 +1153,16 @@ impl Connection {
         let path_id = match path_id {
             Some(id) if Some(id) <= self.negotiated_max_path_id() => id,
             id => {
-                let next = id
-                    .or_else(|| self.paths.keys().last().map(|id| id.next()))
-                    .ok_or(PathError::NotFound)?;
+                let next = match id {
+                    Some(id) => id,
+                    None => self
+                        .paths
+                        .keys()
+                        .last()
+                        .ok_or(PathError::NotFound)?
+                        .next()
+                        .ok_or(PathError::MaxPaths)?,
+                };
                 let err =
                     MaxPathIdError::compare(next, self.local_max_path_id, self.rem_max_path_id);
                 if matches!(err, MaxPathIdError::Both | MaxPathIdError::Remote) {
@@ -1244,9 +1251,9 @@ impl Connection {
         Ok(())
     }
 
-    /// List of currently active paths
-    pub fn paths(&self) -> Vec<PathId> {
-        self.active_paths().map(|(id, _)| id).collect()
+    /// Iterator over currently active paths
+    pub fn paths(&self) -> impl Iterator<Item = PathId> + '_ {
+        self.active_paths().map(|(id, _)| id)
     }
 
     /// The peer's UDP address for the given path
@@ -2512,21 +2519,21 @@ impl Connection {
         space.crypto = None;
         // Only initial path is used for Initial and Handshake epochs
         let path_id = PathId::INITIAL;
-        let sent_packets = if let Some(p) = self.paths.get_mut(path_id) {
-            let pns = p.pns_mut(epoch);
+        let path = self
+            .paths
+            .get_mut(path_id)
+            .expect("Initial path closed before handshake is completed");
+        let sent_packets = {
+            let pns = path.pns_mut(epoch);
             pns.time_of_last_ack_eliciting_packet = None;
             pns.loss_time = None;
             let sent = mem::take(&mut pns.sent_packets);
-            p.discard_space(epoch);
+            path.discard_space(epoch);
             sent
-        } else {
-            Default::default()
         };
 
         for (_, packet) in sent_packets.into_iter() {
-            self.paths
-                .get_mut(path_id)
-                .map(|path| path.remove_in_flight(&packet));
+            path.remove_in_flight(&packet)
         }
         self.set_loss_detection_timer(now, path_id)
     }
@@ -3492,7 +3499,7 @@ impl Connection {
                         Ok(None) => {}
                         Ok(Some((None, reset_token))) => {
                             // No CIDs were retired, but we still got a reset token.
-                            self.set_reset_token(path_id, reset_token, Some(remote));
+                            self.set_reset_token(path_id, reset_token, remote);
                         }
                         Ok(Some((Some(retired), reset_token))) => {
                             let pending_retired = &mut self.spaces[Epoch::Data].pending.retire_cids;
@@ -3510,7 +3517,7 @@ impl Connection {
                                 ));
                             }
                             pending_retired.extend(retired.map(|seq| (path_id, seq)));
-                            self.set_reset_token(path_id, reset_token, Some(remote));
+                            self.set_reset_token(path_id, reset_token, remote);
                         }
                         Err(InsertError::ExceedsLimit) => {
                             tracing::warn!("peer exceeded connection ID limit on path {}", path_id);
@@ -3819,6 +3826,23 @@ impl Connection {
         Ok(())
     }
 
+    /// Switch to a new path in response to a migration-initiating packet
+    ///
+    /// Called when an authenticated packet arrives from an unexpected peer address. A
+    /// fresh path is installed for `remote` and a `PATH_CHALLENGE` is armed so the new
+    /// address must be confirmed before it is fully trusted. If `remote` looks like a
+    /// NAT rebinding of the existing peer, RTT and congestion state are carried over
+    /// instead of being reset.
+    ///
+    /// The old path is retained as a fallback only if it was already validated;
+    /// otherwise it is dropped to avoid invalidating a `PATH_RESPONSE` the peer may
+    /// already have in flight for it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `path_id` does not refer to an active path with an active remote CID.
+    /// The caller must ensure the packet triggering migration is properly authenticated
+    /// and associated with a valid path.
     fn migrate(&mut self, now: Instant, remote: SocketAddr, path_id: PathId) {
         trace!(%remote, "migration initiated");
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
@@ -3857,23 +3881,13 @@ impl Connection {
 
         let mut prev = mem::replace(data, new_path);
         // Don't clobber the original path if the previous one hasn't been validated yet
-        if prev.challenge.is_some() {
+        if prev.challenge.is_none() {
             prev.challenge = Some(self.rng.random());
             prev.challenge_pending = true;
-            // We haven't updated the remote CID yet, this captures the remote CID we were using on
-            // the previous path.
-            // TODO(@bastienvty): Handle better failure if no rem_cid for path_id
             let rem_cid = path
                 .rem_cid
                 .active()
-                .or_else(|| {
-                    // If path_id doesn't exist, fall back to initial path
-                    self.paths
-                        .get(PathId::INITIAL)
-                        .and_then(|p| p.rem_cid.active())
-                })
-                .expect("initial path CID must exist");
-            // safe, we know for sure the path exists if we're here
+                .expect("migrating path must have an active remote CID");
             self.paths.get_mut(path_id).unwrap().prev = Some((rem_cid, prev));
         }
 
@@ -3891,19 +3905,25 @@ impl Connection {
 
     /// Switch to a previously unused remote connection ID, if possible
     fn update_rem_cid(&mut self, path_id: PathId) {
-        if let Some(rem_cid) = self.paths.get_mut(path_id).map(|p| &mut p.rem_cid) {
-            let (reset_token, retired) = match rem_cid.next() {
-                Some(x) => x,
-                None => return,
-            };
-
-            // Retire the current remote CID and any CIDs we had to skip.
-            self.spaces[Epoch::Data]
-                .pending
-                .retire_cids
-                .extend(retired.map(|seq| (path_id, seq)));
-            self.set_reset_token(path_id, reset_token, None);
+        let Some(path) = self.paths.get_mut(path_id) else {
+            return;
+        };
+        if !path.is_active() {
+            return;
         }
+        let (reset_token, retired) = match path.rem_cid.next() {
+            Some(x) => x,
+            None => return,
+        };
+
+        // Retire the current remote CID and any CIDs we had to skip.
+        self.spaces[Epoch::Data]
+            .pending
+            .retire_cids
+            .extend(retired.map(|seq| (path_id, seq)));
+        // safe: always sure it's Active if here
+        let remote = path.data.active().unwrap().addresses.remote;
+        self.set_reset_token(path_id, reset_token, remote);
     }
 
     /// Sets the stateless reset token for a path
@@ -3919,13 +3939,7 @@ impl Connection {
     /// If the `remote` address is `None`, the path's current remote address is used. This
     /// means the path must already exist in the connection's path map. If not a panic will
     /// occur.
-    fn set_reset_token(
-        &mut self,
-        path_id: PathId,
-        reset_token: ResetToken,
-        remote: Option<SocketAddr>,
-    ) {
-        let remote = remote.unwrap_or_else(|| self.path_data(path_id).addresses.remote);
+    fn set_reset_token(&mut self, path_id: PathId, reset_token: ResetToken, remote: SocketAddr) {
         self.endpoint_events
             .push_back(EndpointEventInner::ResetToken(path_id, remote, reset_token));
 

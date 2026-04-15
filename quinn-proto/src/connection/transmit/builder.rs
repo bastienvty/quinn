@@ -417,13 +417,15 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             false => 0,
         };
 
-        let Some((Some(data), pns)) = conn
+        let path = conn
             .paths
             .get_mut(path_id)
-            .map(|p| p.data_and_pns_mut(epoch))
-        else {
-            unreachable!("packet built for non-existent path");
-        };
+            .expect("packet built for non-existent path");
+        path.stats.sent_packets += 1;
+        path.stats.sent_bytes += size as u64;
+
+        let (data, pns) = path.data_and_pns_mut(epoch);
+        let data = data.expect("packet built for non-active path");
         let in_flight = data.in_flight.bytes;
         let generation = data.generation();
         let rate_sampler_state = data
@@ -440,32 +442,26 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             stream_frames: sent.stream_frames,
             rate_sampler_state,
         };
-
         data.sent(exact_number, packet, pns);
-        // safe: if here, the path must exist and have stats
-        let stats = &mut conn.paths.get_mut(path_id).unwrap().stats;
-        stats.sent_packets += 1;
-        stats.sent_bytes += size as u64;
-        conn.reset_keep_alive(now);
 
         if size != 0 {
             if ack_eliciting {
-                conn.paths
-                    .get_mut(path_id)
-                    .unwrap() // safe if here
-                    .pns_mut(epoch)
-                    .time_of_last_ack_eliciting_packet = Some(now);
+                pns.time_of_last_ack_eliciting_packet = Some(now);
+            }
+            let rate_sampler = &data.rate_sampler;
+            data.congestion
+                .on_transmit(size, rate_sampler, exact_number);
+        }
+
+        conn.reset_keep_alive(now);
+        if size != 0 {
+            if ack_eliciting {
                 if conn.permit_idle_reset {
                     conn.reset_idle_timeout(now, epoch);
                 }
                 conn.permit_idle_reset = false;
             }
             conn.set_loss_detection_timer(now, path_id);
-            let path_data = conn.path_data_mut(path_id);
-            let rate_sampler = &path_data.rate_sampler;
-            path_data
-                .congestion
-                .on_transmit(size, rate_sampler, exact_number);
         }
     }
 

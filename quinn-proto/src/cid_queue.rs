@@ -124,7 +124,12 @@ impl CidQueue {
         self.buffer[self.cursor] = Some((cid, None));
     }
 
-    /// Return active remote CID itself
+    /// The CID currently used to address the peer on this path
+    ///
+    /// Returns `None` only while the queue is still empty, which for a non-initial
+    /// path is the window between path creation and the first `PATH_NEW_CONNECTION_ID`
+    /// arriving from the peer. Once a CID has been inserted the cursor only advances
+    /// onto populated slots, so subsequent calls will keep returning `Some`.
     pub(crate) fn active(&self) -> Option<ConnectionId> {
         self.buffer[self.cursor].map(|(cid, _)| cid)
     }

@@ -58,14 +58,9 @@ impl PathId {
         VarInt::size(self.0.into())
     }
 
-    /// Get the next [`PathId`]
-    pub(crate) fn next(&self) -> Self {
-        self.saturating_add(Self(1))
-    }
-
-    fn saturating_add(self, rhs: Self) -> Self {
-        let inner = self.0.saturating_add(rhs.0);
-        Self(inner)
+    /// Get the next [`PathId`], or `None` if already at [`u32::MAX`]
+    pub(crate) fn next(&self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
     }
 }
 
@@ -250,7 +245,7 @@ pub(super) struct HandshakeSpace {
     data: PacketNumberSpace,
 }
 
-/// The packet number space(s) for a path, reflecting which QUIC epochs are still active.
+/// The packet number spaces for a path, reflecting which QUIC epochs are still active.
 ///
 /// Starts as [`PathSpace::Handshaking`] and transitions to [`PathSpace::Data`] once the
 /// handshake completes and the Handshake epoch is discarded (see [`PathSpace::discard`]).
@@ -1384,6 +1379,9 @@ pub enum PathError {
     /// The handshake has not been confirmed yet
     #[error("handshake unconfirmed")]
     HandshakeUnconfirmed,
+    /// The [`PathId`] space has been exhausted ([`u32::MAX`] reached)
+    #[error("maximum number of paths reached")]
+    MaxPaths,
 }
 
 /// Errors triggered when the max path ID is reached

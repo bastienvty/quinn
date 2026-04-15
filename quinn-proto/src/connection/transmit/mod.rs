@@ -665,7 +665,7 @@ impl<'a> Transmitter<'a> {
                 .iter()
                 .filter(|(_, path)| !path.pns(epoch).pending_acks.ranges().is_empty())
                 .map(|(path_id, _)| path_id)
-                .collect::<Vec<_>>()
+                .collect::<TinyVec<[PathId; 4]>>()
             {
                 self.populate_acks(self.now, path_id, epoch, &mut packet_builder, &mut stats);
             }
@@ -840,7 +840,6 @@ impl<'a> Transmitter<'a> {
             return;
         };
 
-        // If we are here, we know for sure that there is a packet number space for this path ID
         let pns = path.pns_mut(epoch);
         if pns.loss_probes == 0 {
             return;
@@ -857,13 +856,9 @@ impl<'a> Transmitter<'a> {
             return;
         }
 
-        // Retransmit the data of the oldest in-flight packet
-        for packet in self
-            .conn
-            .paths
-            .values_mut()
-            .flat_map(|p| p.pns_mut(epoch).sent_packets.values_mut())
-        {
+        // Retransmit the data of the oldest in-flight packet on this path
+        let path = self.conn.paths.get_mut(path_id).unwrap();
+        for packet in path.pns_mut(epoch).sent_packets.values_mut() {
             if !packet.retransmits.is_empty(&self.conn.streams) {
                 // Remove retransmitted data from the old packet so we don't end up retransmitting
                 // it *again* even if the copy we're sending now gets acknowledged.

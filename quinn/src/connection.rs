@@ -555,7 +555,7 @@ impl Connection {
         if let Some(ref e) = state.error {
             return Err(PathError::ConnectionLost(e.clone()));
         }
-        if !state.inner.paths().contains(&path_id) {
+        if !state.inner.paths().any(|p| p == path_id) {
             return Err(PathError::NotFound);
         }
         drop(state);
@@ -567,7 +567,17 @@ impl Connection {
 
     /// List of currently active paths
     pub fn paths(&self) -> Vec<PathId> {
-        self.0.state.lock("paths").inner.paths()
+        self.0.state.lock("paths").inner.paths().collect()
+    }
+
+    /// Run `f` over the currently active paths without allocating
+    ///
+    /// The connection state mutex is held for the duration of `f`, so `f` should be
+    /// short and must not call back into the connection.
+    pub fn paths_with<R>(&self, f: impl FnOnce(&mut dyn Iterator<Item = PathId>) -> R) -> R {
+        let state = self.0.state.lock("paths_with");
+        let mut iter = state.inner.paths();
+        f(&mut iter)
     }
 
     /// Request that a PING frame be sent to the peer
@@ -850,7 +860,7 @@ impl Connection {
         }
 
         // Check if initial path still exists
-        if state.inner.paths().contains(&PathId::INITIAL) {
+        if state.inner.paths().any(|p| p == PathId::INITIAL) {
             drop(state);
             Some(Path {
                 id: PathId::INITIAL,

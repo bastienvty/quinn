@@ -32,10 +32,7 @@ impl PacketScheduler for EcfScheduler {
 
         // Identify the Global Fastest Path (x_f) based on RTT.
         // We consider ALL paths, even those not currently ready (no CWND).
-        let x_f = paths
-            .iter()
-            .min_by_key(|p| p.rtt.get())
-            .expect("paths empty");
+        let x_f = paths.iter().min_by_key(|p| p.rtt.get())?;
 
         // Identify the Candidate Path (x_s).
         // This is the fastest path that is *currently ready* to send.

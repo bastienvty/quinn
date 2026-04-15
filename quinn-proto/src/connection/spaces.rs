@@ -193,6 +193,10 @@ impl PacketNumberSpace {
         x
     }
 
+    /// Consume and return the next outgoing packet number.
+    ///
+    /// In the Data space the [`PacketNumberFilter`] may burn a number as a skip target
+    /// before yielding the next usable one. Initial and Handshake have no filter.
     pub(super) fn allocate(&mut self, rng: &mut (impl Rng + ?Sized)) -> u64 {
         if self.pn_filter.is_none() {
             // If we don't have a filter, just return the next packet number
@@ -217,6 +221,10 @@ impl PacketNumberSpace {
         self.get_tx_number()
     }
 
+    /// Return the packet number the next [`Self::allocate`] call will yield.
+    ///
+    /// Accounts for a pending Data-space skip, so the value matches what will actually
+    /// land on the wire. Does not mutate state.
     pub(super) fn peek(&self) -> u64 {
         let pn = self.next_packet_number;
         if let Some(ref filter) = self.pn_filter {
@@ -227,6 +235,10 @@ impl PacketNumberSpace {
         pn
     }
 
+    /// Reject ACKs that cover a packet number we deliberately skipped.
+    ///
+    /// Only meaningful in the Data space: `pn_filter` is populated solely by the
+    /// Data-space constructor, so in Initial and Handshake this is a no-op.
     pub(super) fn check_ack(&self, range: std::ops::Range<u64>) -> Result<(), TransportError> {
         if let Some(pn_filter) = &self.pn_filter {
             if pn_filter
