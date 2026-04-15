@@ -1743,11 +1743,7 @@ impl State {
                         }
                         PathEvent::Abandoned { id, path_stats: _ } => {
                             // The socket gets available for future paths
-                            if let Some(addr) = self.sockets.unassign(*id) {
-                                // TODO(@bastienvty): Really release the socket? Endpoint will never remove it
-                                // as it is still used by this connection (as available socket).
-                                let _ = self.socket_events.send(SocketEvent::Release(addr));
-                            }
+                            self.sockets.unassign(*id);
                             self.io_pollers.remove(id);
                         }
                         _ => {} // Other events do not require specific action
