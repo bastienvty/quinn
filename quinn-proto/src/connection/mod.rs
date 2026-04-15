@@ -941,12 +941,9 @@ impl Connection {
         Some(PathStats::from(self.paths.get(path_id)?))
     }
 
-    /// Returns statistics for all paths
-    pub fn paths_stats(&self) -> Vec<(PathId, PathStats)> {
-        self.paths
-            .iter()
-            .filter_map(|(id, path)| Some((id, PathStats::from(path))))
-            .collect()
+    /// Iterator over statistics for all paths
+    pub fn paths_stats(&self) -> impl Iterator<Item = (PathId, PathStats)> + '_ {
+        self.paths.iter().map(|(id, path)| (id, PathStats::from(path)))
     }
 
     /// Ping the remote endpoint through path 0

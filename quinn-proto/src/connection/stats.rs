@@ -209,6 +209,8 @@ pub struct PathStats {
     pub current_mtu: u16,
     /// Delivery rate statistics for this path
     pub delivery_stats: DeliveryRateStats,
+    /// Current pacing rate returned by the CCA in bytes/s
+    pub pacing_rate: u64,
     /// Statistics about frames transmitted on a connection
     pub frame_tx: FrameStats,
     /// Statistics about frames received on a connection
@@ -219,10 +221,12 @@ impl From<&PathState> for PathStats {
     fn from(state: &PathState) -> Self {
         let mut stats = state.stats;
         if let PathDataState::Active(data) = &state.data {
-            stats.rtt = data.rtt.get();
+            let rtt = data.rtt.get();
+            stats.rtt = rtt;
             stats.congested = data.congested;
             stats.cwnd = data.congestion.window();
             stats.current_mtu = data.current_mtu();
+            stats.pacing_rate = data.congestion.pacing_rate(rtt);
 
             let rs = &data.rate_sampler;
             stats.delivery_stats = DeliveryRateStats {

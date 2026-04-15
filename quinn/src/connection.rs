@@ -30,8 +30,8 @@ use crate::{
 };
 use proto::{
     ClosePathError, ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent,
-    MaybeFrame, PathError, PathEvent, PathId, Side, StreamEvent, StreamId, TransportErrorCode,
-    congestion::Controller,
+    MaybeFrame, PathError, PathEvent, PathId, PathStats, Side, StreamEvent, StreamId,
+    TransportErrorCode, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -664,6 +664,26 @@ impl Connection {
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         self.0.state.lock("stats").inner.stats()
+    }
+
+    /// Statistics for the connection's initial path.
+    pub fn path_stats(&self) -> PathStats {
+        self.0
+            .state
+            .lock("path_stats")
+            .inner
+            .path_stats(PathId::INITIAL)
+            .unwrap_or_default()
+    }
+
+    /// Statistics for every currently active path, paired with its [`PathId`].
+    pub fn paths_stats(&self) -> Vec<(PathId, PathStats)> {
+        self.0
+            .state
+            .lock("paths_stats")
+            .inner
+            .paths_stats()
+            .collect()
     }
 
     /// Current state of the congestion control algorithm, for debugging purposes
