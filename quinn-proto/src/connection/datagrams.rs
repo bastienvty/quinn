@@ -49,7 +49,7 @@ impl Datagrams<'_> {
             return Err(SendDatagramError::PathNotFound);
         }
         let max = self
-            .max_size(None)
+            .max_size(Some(path_id))
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         if data.len() > max {
             return Err(SendDatagramError::TooLarge);
@@ -115,6 +115,8 @@ impl Datagrams<'_> {
     /// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
     /// guaranteed not to cause older datagrams to be dropped.
     pub fn send_buffer_space(&self) -> usize {
+        // TODO(@bastienvty): this is wrong. we cannot use the same config field as `send_path_buffer_space`,
+        // we should add another one (same issue as other TODO in this file)
         self.conn
             .config
             .datagram_send_buffer_size

@@ -330,6 +330,7 @@ pub struct Transmit {
     pub path_id: PathId,
 }
 
+// TODO(@bastienvty): find a better name (e.g. `SocketPair`)?
 /// Identifies a connection by the combination of remote and local addresses
 ///
 /// Including the local ensures good behavior when the host has multiple IP addresses on the same

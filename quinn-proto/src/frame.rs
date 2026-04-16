@@ -1455,10 +1455,6 @@ impl Iter {
                 let largest = self.bytes.get_var()?;
                 let delay = self.bytes.get_var()?;
 
-                // let extra_blocks = self.bytes.get_var()? as usize;
-                // let n = scan_ack_blocks(&self.bytes, largest, extra_blocks)?;
-                // let additional = self.bytes.split_to(n);
-
                 let ranges = read_ack_blocks(&mut self.bytes, largest)?;
 
                 let ecn = if !matches!(ty, FrameType::AckEcn | FrameType::PathAckEcn) {

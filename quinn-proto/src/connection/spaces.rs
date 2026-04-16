@@ -214,6 +214,7 @@ impl PacketNumberSpace {
         // Skip this packet number, and choose the next one to skip
         filter.prev_skipped_packet_number = Some(filter.next_skipped_packet_number);
         let next_exponent = filter.exponent.saturating_add(1);
+        // TODO(@bastienvty): nit optimization with 1 << n for powers of 2?
         filter.next_skipped_packet_number = rng
             .random_range(2u64.saturating_pow(filter.exponent)..2u64.saturating_pow(next_exponent));
         filter.exponent = next_exponent;

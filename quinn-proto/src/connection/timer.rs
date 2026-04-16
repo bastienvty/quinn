@@ -99,7 +99,8 @@ impl PathTimerTable {
 ///
 /// The [`TimerTable`] is advanced with [`TimerTable::expire_before`].
 // TODO(@bastienvty): consider sorting timers by expiry or caching the nearest timeout in an
-// Option to avoid iterating all timers on every peek
+// Option to avoid iterating all timers on every peek. Both `peek` and `expire_before` currently
+// perform a linear scan in the number of paths.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TimerTable {
     generic: [Option<Instant>; ConnTimer::VALUES.len()],
@@ -155,8 +156,6 @@ impl TimerTable {
 
     /// Get the next queued timeout
     pub(super) fn peek(&self) -> Option<Instant> {
-        // TODO: this is currently linear in the number of paths
-
         let min_generic = self.generic.iter().filter_map(|&x| x).min();
         let min_path = self
             .path_timers
@@ -179,8 +178,6 @@ impl TimerTable {
     }
 
     fn expire_before_inner(&mut self, now: Instant) -> Option<(Timer, Instant)> {
-        // TODO: this is currently linear in the number of paths
-
         for timer in ConnTimer::VALUES {
             if self.generic[timer as usize].is_some()
                 && self.generic[timer as usize].expect("checked") <= now

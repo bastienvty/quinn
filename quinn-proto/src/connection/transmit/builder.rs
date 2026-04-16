@@ -172,7 +172,7 @@ pub(in crate::connection) struct PacketBuilder<'a, 'b> {
     tag_len: usize,
     _span: tracing::span::EnteredSpan,
     sent_frames: SentFrames,
-} // TODO(@bastienvty): add logic with qlog
+} // TODO(@bastienvty): add logic with qlog when rebase to upstream
 
 impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// Write a new packet header to `buffer` and determine the packet's properties

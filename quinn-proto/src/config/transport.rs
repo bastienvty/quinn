@@ -144,12 +144,11 @@ impl TransportConfig {
 
     /// Whether to implement fair queuing for send streams having the same priority.
     ///
-    /// When enabled, connections schedule data from outgoing streams using Deficit Round Robin (DRR)
-    /// scheduling to ensure fairness while respecting priorities. When disabled, streams are
-    /// scheduled in the order they are written to.
+    /// When enabled, connections schedule data from outgoing streams having the same priority in a
+    /// round-robin fashion. When disabled, streams are scheduled in the order they are written to.
     ///
-    /// With DRR enabled, streams with different priorities get proportional bandwidth allocation
-    /// based on their priority values, but lower priority streams are never completely starved.
+    /// Note that this only affects streams with the same priority. Higher priority streams always
+    /// take precedence over lower priority streams.
     ///
     /// Disabling fairness can reduce fragmentation and protocol overhead for workloads that use
     /// many small streams.

@@ -227,7 +227,7 @@ pub struct Connection {
     app_limited: bool,
     streams: StreamsState,
     /// State of the unreliable datagram extension
-    datagrams: DatagramState, // TODO(@bastienvty): move to PathData for multipath QoS?
+    datagrams: DatagramState,
     /// Connection level statistics
     stats: ConnectionStats,
     /// QUIC version used for the connection.
@@ -238,9 +238,16 @@ pub struct Connection {
     //
     // MPQUIC
     //
+    /// Packet scheduling algorithm to use if multipath is enabled.
+    ///
+    /// The scheduler is used and polled for each transmission opportunity, and is expected
+    /// to return a [`PathId`] to send on. If not set, the first path will be used for all transmissions.
     packet_scheduler: Option<Box<dyn PacketScheduler>>,
+    /// Maximum [`PathId`] advertised by this endpoint
     local_max_path_id: PathId,
+    /// Maximum [`PathId`] advertised by the peer
     rem_max_path_id: PathId,
+    /// Path IDs that have been closed or are in the process of being closed, by either side
     abandoned_paths: Vec<PathId>, // TODO(@bastienvty): ArrayRangeSet?
 }
 
@@ -943,7 +950,9 @@ impl Connection {
 
     /// Iterator over statistics for all paths
     pub fn paths_stats(&self) -> impl Iterator<Item = (PathId, PathStats)> + '_ {
-        self.paths.iter().map(|(id, path)| (id, PathStats::from(path)))
+        self.paths
+            .iter()
+            .map(|(id, path)| (id, PathStats::from(path)))
     }
 
     /// Ping the remote endpoint through path 0
@@ -1484,10 +1493,11 @@ impl Connection {
         let mut sent_packets = mem::take(&mut pns.sent_packets);
 
         for packet in newly_acked.elts() {
+            // As we took sent_packets out of the PNS above, we need to manually implement the PacketNumberSpace::take()
+            // by removing the packet and checking if is greater than largest_ack_eliciting_sent
             let Some(info) = sent_packets.remove(packet) else {
                 continue;
             };
-            // Inline the side-effect from PacketNumberSpace::take()
             {
                 let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
                 if !info.ack_eliciting && packet > pns.largest_ack_eliciting_sent {
@@ -1991,6 +2001,7 @@ impl Connection {
     fn pto_time_and_space(&self, now: Instant, path_id: PathId) -> Option<(Instant, Epoch)> {
         let path = self.paths.get(path_id)?;
         let data = path.data.active()?;
+        // TODO(@bastienvty): nit -> 2u32^n === 1u32 -> `1u32 << data.pto_count.min(MAX_BACKOFF_EXPONENT)`
         let backoff = 2u32.pow(data.pto_count.min(MAX_BACKOFF_EXPONENT));
         let mut duration: Duration = data.rtt.pto_base() * backoff;
 
@@ -2154,12 +2165,17 @@ impl Connection {
                     lost_bytes = size_of_lost_packets,
                     "packets lost on path abandon"
                 );
+
+                // TODO(@bastienvty): using `now` is an inaccuracy here, but there is no meaningful time-threshold
+                // (`qlog::PacketLostTrigger`) for a packet lost due to path abandonment yet for qlog-0.15.2.
+                // However, an `Unknown` trigger was added in later qlog drafts:
+                // https://github.com/cloudflare/quiche/commit/339a782aa44fd430bd513d2d67b3f29533946b10
                 self.handle_lost_packets(
                     now,
                     Epoch::Data,
                     path_id,
                     lost_packets,
-                    now, // TODO(@bastienvty): correct send time?
+                    now,
                     lost_mtu_probe,
                     size_of_lost_packets,
                     false,
@@ -3441,9 +3457,6 @@ impl Connection {
                 Frame::NewConnectionId(new_cid) => {
                     // If multipath is enabled but still receiving `NEW_CONNECTION_ID` frames,
                     // we automatically map them to the initial path.
-                    // What if the path ID 0 is abandoned?
-                    // TODO(@bastienvty): Should silently ignore as described in draft:
-                    // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-4-3
                     let path_id = new_cid.path_id.unwrap_or_default();
                     trace!(
                         path_id = %path_id,
@@ -3458,6 +3471,12 @@ impl Connection {
                     }
 
                     if !self.paths.contains_key(path_id) {
+                        // If this is a new path ID, we need to set up its state. However, if the path ID is
+                        // from an abandoned path, we simply ignore the frame as described in the draft:
+                        // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-15#section-4-3
+                        if self.abandoned_paths.contains(&path_id) {
+                            continue;
+                        }
                         let (cid_len, cid_lifetime) =
                             self.cid_config().expect("at least one path must exist");
                         let cid_state = CidState::new(cid_len, cid_lifetime, now, 0);

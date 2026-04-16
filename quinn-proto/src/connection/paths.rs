@@ -517,7 +517,6 @@ impl PathData {
             recovery_metrics: RecoveryMetrics::default(),
             generation,
             rate_sampler: delivery_rate::RateSampler::new(now),
-            // TODO(@bastienvty): will always be None for other than initial path
             #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: None,
             congested: false,
@@ -770,13 +769,6 @@ impl<T> PathMap<T> {
     pub(super) fn first(&self) -> Option<(PathId, &T)> {
         self.iter().next()
     }
-
-    // pub(super) fn first_value<F, R>(&self, f: F) -> Option<R>
-    // where
-    //     F: FnOnce(&T) -> Option<R>,
-    // {
-    //     self.values().next().and_then(f)
-    // }
 
     pub(super) fn promote(&mut self, max_path_id: PathId) {
         if let Self::Single(_) = self {
@@ -1180,7 +1172,7 @@ pub(super) struct PathStatusState {
     /// The local status
     local_status: PathStatusType,
     /// The status set by the peer with the last sequence number
-    rem_status: Option<(u64, PathStatusType)>,
+    remote_status: Option<(u64, PathStatusType)>,
     /// Local sequence number, for both PATH_AVAIALABLE and PATH_BACKUP
     ///
     /// This is the number of the next path status frame to be sent.
@@ -1189,7 +1181,7 @@ pub(super) struct PathStatusState {
 
 impl PathStatusState {
     pub(super) fn remote_status(&self) -> Option<PathStatusType> {
-        self.rem_status.map(|(_, status)| status)
+        self.remote_status.map(|(_, status)| status)
     }
 
     pub(super) fn set_remote_status(
@@ -1197,13 +1189,13 @@ impl PathStatusState {
         seq: u64,
         status: PathStatusType,
     ) -> Result<(), PathError> {
-        if let Some((last_seq, _)) = self.rem_status {
+        if let Some((last_seq, _)) = self.remote_status {
             // Subsequent frames must have increasing sequence numbers
             if last_seq >= seq {
                 return Err(PathError::InvalidSequenceNumber);
             }
         }
-        self.rem_status = Some((seq, status));
+        self.remote_status = Some((seq, status));
         Ok(())
     }
 
@@ -1222,7 +1214,7 @@ impl PathStatusState {
     }
 
     pub(super) fn effective_status(&self) -> PathStatusType {
-        match (self.local_status, self.rem_status) {
+        match (self.local_status, self.remote_status) {
             (PathStatusType::Available, _) => PathStatusType::Available,
             (PathStatusType::Backup, Some((_, PathStatusType::Available))) => {
                 PathStatusType::Available
