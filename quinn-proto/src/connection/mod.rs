@@ -1196,10 +1196,10 @@ impl Connection {
     ///
     /// Any send stream that was pinned (via [`SendStream::update_paths`]) exclusively to the
     /// closing path will be stopped once the path is dropped. A [`StreamEvent::Stopped`] event
-    /// carrying the [`APPLICATION_ABANDON_PATH`] error code is emitted in that case; the
-    /// application is expected to reset the stream in response. Streams pinned to multiple
-    /// paths have the closed path removed from their pinning set and keep sending on the
-    /// remaining ones.
+    /// carrying the [`APPLICATION_ABANDON_PATH`] error code is emitted in that case, and
+    /// subsequent writes fail with [`WriteError::Stopped`]. Streams pinned to multiple paths
+    /// have the closed path removed from their pinning set and keep sending on the remaining
+    /// ones.
     ///
     /// [`SendStream::update_paths`]: crate::SendStream::update_paths
     /// [`StreamEvent::Stopped`]: crate::StreamEvent::Stopped

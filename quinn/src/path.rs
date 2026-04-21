@@ -188,10 +188,24 @@ impl Path {
             .clone_box())
     }
 
-    /// Close the path
+    /// Gracefully close this path
     ///
-    /// Initiates a graceful path closure. Returns the error code once the peer has acknowledged
-    /// the closure.
+    /// Any send stream pinned (via [`SendStream::set_paths`]) exclusively to this path is
+    /// stopped once the path is dropped, because the stream no longer has any valid path to
+    /// schedule on. Each such stream surfaces a [`StreamEvent::Stopped`] carrying the
+    /// [`APPLICATION_ABANDON_PATH`] error code and subsequent writes fail with
+    /// [`WriteError::Stopped`].
+    ///
+    /// Resolves once the closure has been acknowledged by the peer, yielding the error code
+    /// that drove the closure. Fails with [`ClosePathError::LastPath`] if this is the only
+    /// active path on the connection, or with [`ClosePathError::AlreadyClosed`] if the path
+    /// was closed concurrently (for example by the peer) or if the connection was lost before
+    /// the closure completed.
+    ///
+    /// [`SendStream::set_paths`]: crate::SendStream::set_paths
+    /// [`StreamEvent::Stopped`]: proto::StreamEvent::Stopped
+    /// [`APPLICATION_ABANDON_PATH`]: proto::TransportErrorCode::APPLICATION_ABANDON_PATH
+    /// [`WriteError::Stopped`]: crate::WriteError::Stopped
     pub async fn close(self) -> Result<TransportErrorCode, ClosePathError> {
         let path_id = self.id;
         let (close_tx, close_rx) = oneshot::channel();
