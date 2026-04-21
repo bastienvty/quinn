@@ -3,6 +3,7 @@ use std::fmt;
 use bytes::{Buf, BufMut};
 
 use crate::{
+    VarInt,
     coding::{self, BufExt, BufMutExt},
     frame::MaybeFrame,
 };
@@ -80,6 +81,14 @@ impl coding::Decodable for Code {
 impl From<Code> for u64 {
     fn from(x: Code) -> Self {
         x.0
+    }
+}
+
+impl From<Code> for VarInt {
+    fn from(x: Code) -> Self {
+        // `Code` is VarInt-encoded on the wire (see the `Encodable`/`Decodable`
+        // impls above), so its value always fits in a `VarInt`.
+        Self(x.0)
     }
 }
 

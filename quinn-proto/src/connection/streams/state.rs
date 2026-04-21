@@ -12,7 +12,7 @@ use super::{
     StreamHalf,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
+    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, TransportErrorCode, VarInt,
     connection::{PacketBuilder, PathId, PathMap, stats::FrameStats},
     frame::{self, FrameStruct},
     transport_parameters::TransportParameters,
@@ -987,6 +987,28 @@ impl StreamsState {
 
     pub(crate) fn remove_path(&mut self, path_id: PathId) {
         self.pending.remove(path_id);
+
+        // Drop path_id from every send stream's pinning set. Streams whose
+        // allowed_paths becomes empty after removal were pinned exclusively to
+        // dead paths, so they can no longer make progress; stop them with
+        // APPLICATION_ABANDON_PATH so the application observes the failure
+        // instead of silently stalling.
+        let error_code = VarInt::from(TransportErrorCode::APPLICATION_ABANDON_PATH);
+        let mut stopped = Vec::new();
+        for (id, entry) in self.send.iter_mut() {
+            let Some(send) = entry.as_mut() else { continue };
+            if !send.allowed_paths.remove(&path_id) {
+                continue;
+            }
+            if send.allowed_paths.is_empty() && send.try_stop(error_code) {
+                stopped.push(*id);
+            }
+        }
+        for id in stopped {
+            self.events
+                .push_back(StreamEvent::Stopped { id, error_code });
+            self.on_stream_frame(false, id);
+        }
     }
 
     #[cfg(test)]

@@ -792,6 +792,57 @@ fn close_path() {
 }
 
 #[test]
+fn close_path_stops_pinned_stream() {
+    let _guard = subscribe();
+
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+    let path_one = pair
+        .client_conn_mut(client_ch)
+        .open_path(client_addr, server_addr, Instant::now())
+        .unwrap();
+    pair.drive();
+
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let paths: FxHashSet<PathId> = [path_one].into_iter().collect();
+    {
+        let mut send = pair.client_send(client_ch, s, &paths);
+        send.update_paths().unwrap();
+        send.write(b"payload").unwrap();
+    }
+
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .close_path(Instant::now(), path_one)
+            .is_ok()
+    );
+    pair.drive();
+
+    let client_conn = pair.client_conn_mut(client_ch);
+    let mut saw_stopped = false;
+    while let Some(ev) = client_conn.poll() {
+        if let Event::Stream(StreamEvent::Stopped { id, error_code }) = ev {
+            if id == s {
+                assert_eq!(
+                    u64::from(error_code),
+                    u64::from(TransportErrorCode::APPLICATION_ABANDON_PATH)
+                );
+                saw_stopped = true;
+            }
+        }
+    }
+    assert!(
+        saw_stopped,
+        "expected StreamEvent::Stopped for stream pinned to closed path"
+    );
+}
+
+#[test]
 fn close_last_path() {
     let _guard = subscribe();
     let (mut pair, client_ch, _server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);

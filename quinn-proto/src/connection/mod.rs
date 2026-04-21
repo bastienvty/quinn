@@ -1199,6 +1199,17 @@ impl Connection {
     /// Closes a path
     ///
     /// Should never be called if multipath is not enabled or it will simply return `Ok(())`.
+    ///
+    /// Any send stream that was pinned (via [`SendStream::update_paths`]) exclusively to the
+    /// closing path will be stopped once the path is dropped. A [`StreamEvent::Stopped`] event
+    /// carrying the [`APPLICATION_ABANDON_PATH`] error code is emitted in that case; the
+    /// application is expected to reset the stream in response. Streams pinned to multiple
+    /// paths have the closed path removed from their pinning set and keep sending on the
+    /// remaining ones.
+    ///
+    /// [`SendStream::update_paths`]: crate::SendStream::update_paths
+    /// [`StreamEvent::Stopped`]: crate::StreamEvent::Stopped
+    /// [`APPLICATION_ABANDON_PATH`]: crate::TransportErrorCode::APPLICATION_ABANDON_PATH
     pub fn close_path(&mut self, now: Instant, path_id: PathId) -> Result<(), ClosePathError> {
         self.close_path_inner(now, path_id, TransportErrorCode::APPLICATION_ABANDON_PATH)
     }

@@ -305,6 +305,10 @@ impl SendStream {
     /// This replaces the stream's current path set entirely. To add paths incrementally, call
     /// this method with the full desired set each time.
     ///
+    /// If every path the stream is pinned to is later closed, the stream is stopped with the
+    /// [`APPLICATION_ABANDON_PATH`](proto::TransportErrorCode::APPLICATION_ABANDON_PATH) error
+    /// code and subsequent writes will fail with [`WriteError::Stopped`].
+    ///
     /// Returns `Err` if the stream has already been closed.
     pub fn set_paths(&mut self, paths: &[PathId]) -> Result<(), ClosedStream> {
         let mut conn = self.conn.state.lock("SendStream::set_paths");
