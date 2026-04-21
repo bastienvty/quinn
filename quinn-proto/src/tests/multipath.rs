@@ -809,10 +809,9 @@ fn close_path_stops_pinned_stream() {
     while pair.server_conn_mut(server_ch).poll().is_some() {}
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    let paths: FxHashSet<PathId> = [path_one].into_iter().collect();
     {
-        let mut send = pair.client_send(client_ch, s, &paths);
-        send.update_paths().unwrap();
+        let mut send = pair.client_send(client_ch, s);
+        send.update_paths(&[path_one]).unwrap();
         send.write(b"payload").unwrap();
     }
 
@@ -955,9 +954,7 @@ fn paths_available_backup() {
     let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
 
     // Server receives the stream opened event
@@ -977,9 +974,7 @@ fn paths_available_backup() {
     let _ = chunks.finalize();
 
     // Server sends response back
-    pair.server_send(server_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.server_send(server_ch, s).write(MSG).unwrap();
     pair.drive();
 
     // Client receives the data
@@ -1021,9 +1016,7 @@ fn key_update() {
         .expect("couldn't open first stream");
 
     const MSG1: &[u8] = b"hello1";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG1)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
     pair.drive();
 
     assert_matches!(
@@ -1044,9 +1037,7 @@ fn key_update() {
     pair.client_conn_mut(client_ch).force_key_update();
 
     const MSG2: &[u8] = b"hello2";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG2)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG2).unwrap();
     pair.drive();
 
     assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
@@ -1084,9 +1075,7 @@ fn key_update() {
     while pair.server_conn_mut(server_ch).poll().is_some() {}
 
     const MSG3: &[u8] = b"hello3";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG3)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG3).unwrap();
     pair.drive();
 
     assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
@@ -1171,9 +1160,7 @@ fn zero_rtt() {
     // Send data on the remaining path to confirm it works
     let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
     const MSG1: &[u8] = b"before 0rtt";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG1)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
     pair.drive();
 
     assert_matches!(
@@ -1211,9 +1198,7 @@ fn zero_rtt() {
     // Send 0-RTT data before handshake completes
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG_0RTT: &[u8] = b"Hello, 0-RTT multipath!";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG_0RTT)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG_0RTT).unwrap();
     pair.drive();
 
     // Verify 0-RTT was accepted

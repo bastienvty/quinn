@@ -14,7 +14,6 @@ use std::{
 use assert_matches::assert_matches;
 use bytes::BytesMut;
 use lazy_static::lazy_static;
-use rustc_hash::FxHashSet;
 use rustls::{
     KeyLogFile,
     client::WebPkiServerVerifier,
@@ -274,9 +273,8 @@ impl Pair {
         &'a mut self,
         ch: ConnectionHandle,
         s: StreamId,
-        paths: &'a FxHashSet<PathId>,
     ) -> SendStream<'a> {
-        self.client_conn_mut(ch).send_stream(s, paths)
+        self.client_conn_mut(ch).send_stream(s)
     }
 
     pub(super) fn client_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {
@@ -299,9 +297,8 @@ impl Pair {
         &'a mut self,
         ch: ConnectionHandle,
         s: StreamId,
-        paths: &'a FxHashSet<PathId>,
     ) -> SendStream<'a> {
-        self.server_conn_mut(ch).send_stream(s, paths)
+        self.server_conn_mut(ch).send_stream(s)
     }
 
     pub(super) fn server_recv(&mut self, ch: ConnectionHandle, s: StreamId) -> RecvStream<'_> {

@@ -5,7 +5,6 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use rustc_hash::FxHashSet;
 
 use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
@@ -552,18 +551,13 @@ impl Connection {
 
     /// Provide control over streams
     #[must_use]
-    pub fn send_stream<'a>(
-        &'a mut self,
-        id: StreamId,
-        paths: &'a FxHashSet<PathId>,
-    ) -> SendStream<'a> {
+    pub fn send_stream<'a>(&'a mut self, id: StreamId) -> SendStream<'a> {
         assert!(id.dir() == Dir::Bi || id.initiator() == self.side.side());
         SendStream {
             id,
             state: &mut self.streams,
             pending: &mut self.spaces[Epoch::Data].pending,
             conn_state: &self.state,
-            paths,
         }
     }
 

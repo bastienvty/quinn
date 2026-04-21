@@ -4,7 +4,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use rustc_hash::FxHashSet;
 use thiserror::Error;
 use tracing::trace;
 
@@ -196,7 +195,6 @@ pub struct SendStream<'a> {
     pub(super) state: &'a mut StreamsState,
     pub(super) pending: &'a mut Retransmits,
     pub(super) conn_state: &'a super::State,
-    pub(super) paths: &'a FxHashSet<PathId>,
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
@@ -264,18 +262,19 @@ impl<'a> SendStream<'a> {
 
         let was_pending = stream.is_pending();
         let written = stream.write(source, limit)?;
+        let paths = &stream.allowed_paths;
         self.state.data_sent += written.bytes as u64;
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            if self.paths.is_empty() {
+            if paths.is_empty() {
                 // If the list is empty, we consider that all the paths are allowed
                 self.state
                     .pending
                     .iter_mut()
                     .for_each(|(_, p)| p.push_pending(self.id, stream.priority));
             } else {
-                for path in self.paths {
+                for path in paths {
                     self.state
                         .pending
                         .get_mut(*path)
@@ -311,15 +310,16 @@ impl<'a> SendStream<'a> {
 
         let was_pending = stream.is_pending();
         stream.finish()?;
+        let paths = &stream.allowed_paths;
         if !was_pending {
-            if self.paths.is_empty() {
+            if paths.is_empty() {
                 // If the list is empty, we consider that all the paths are allowed
                 self.state
                     .pending
                     .iter_mut()
                     .for_each(|(_, p)| p.push_pending(self.id, stream.priority));
             } else {
-                for path in self.paths {
+                for path in paths {
                     self.state
                         .pending
                         .get_mut(*path)
@@ -393,11 +393,11 @@ impl<'a> SendStream<'a> {
 
     /// Apply the stream's allowed-path set to the underlying send state
     ///
-    /// Replaces the stream's `allowed_paths` with `self.paths`. An empty set means all paths are
+    /// Replaces the stream's pinned paths with `paths`. An empty set means all paths are
     /// permitted, a non-empty set restricts transmission to only those paths.
     ///
     /// Returns `Err` if the stream has already been closed.
-    pub fn update_paths(&mut self) -> Result<(), ClosedStream> {
+    pub fn update_paths(&mut self, paths: &[PathId]) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -406,7 +406,8 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
 
-        stream.allowed_paths.clone_from(self.paths);
+        stream.allowed_paths.clear();
+        stream.allowed_paths.extend(paths.iter().copied());
 
         // If the stream already has buffered data, eagerly enqueue it on the newly
         // allowed paths so it becomes schedulable there immediately. We use
@@ -418,14 +419,14 @@ impl<'a> SendStream<'a> {
         // `allowed_paths` on pop and discards mismatches.
         if stream.is_pending() {
             let priority = stream.priority;
-            if self.paths.is_empty() {
+            if paths.is_empty() {
                 self.state.pending.values_mut().for_each(|p| {
                     if !p.contains(self.id) {
                         p.push_pending(self.id, priority);
                     }
                 });
             } else {
-                for path in self.paths.iter() {
+                for path in paths.iter() {
                     self.state.pending.get_mut(*path).map(|p| {
                         if !p.contains(self.id) {
                             p.push_pending(self.id, priority);

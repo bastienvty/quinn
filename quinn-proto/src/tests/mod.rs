@@ -13,7 +13,6 @@ use hex_literal::hex;
 use rand::RngCore;
 #[cfg(feature = "ring")]
 use ring::hmac;
-use rustc_hash::FxHashSet;
 #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
 use rustls::crypto::aws_lc_rs::default_provider;
 #[cfg(feature = "rustls-ring")]
@@ -336,13 +335,9 @@ fn finish_stream_simple() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     assert_eq!(pair.client_streams(client_ch).send_streams(), 1);
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     pair.drive();
 
     assert_matches!(
@@ -380,16 +375,12 @@ fn reset_stream() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
 
     info!("resetting stream");
     const ERROR: VarInt = VarInt(42);
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .reset(ERROR)
-        .unwrap();
+    pair.client_send(client_ch, s).reset(ERROR).unwrap();
     pair.drive();
 
     assert_matches!(
@@ -412,9 +403,7 @@ fn stop_stream() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
 
     info!("stopping stream");
@@ -429,13 +418,11 @@ fn stop_stream() {
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
     assert_matches!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(b"foo"),
+        pair.client_send(client_ch, s).write(b"foo"),
         Err(WriteError::Stopped(ERROR))
     );
     assert_matches!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .finish(),
+        pair.client_send(client_ch, s).finish(),
         Err(FinishError::Stopped(ERROR))
     );
 }
@@ -537,19 +524,14 @@ fn congestion() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     // Send data without receiving ACKs until the congestion state falls below target
     while pair.client_conn_mut(client_ch).congestion_window() > TARGET {
-        let n = pair
-            .client_send(client_ch, s, &FxHashSet::default())
-            .write(&[42; 1024])
-            .unwrap();
+        let n = pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
         assert_eq!(n, 1024);
         pair.drive_client();
     }
     // Ensure that the congestion state recovers after receiving the ACKs
     pair.drive();
     assert!(pair.client_conn_mut(client_ch).congestion_window() >= TARGET);
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(&[42; 1024])
-        .unwrap();
+    pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
 }
 
 #[test]
@@ -591,9 +573,7 @@ fn zero_rtt_happypath() {
     assert!(pair.client_conn_mut(client_ch).has_0rtt());
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"Hello, 0-RTT!";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
 
     assert_matches!(
@@ -690,9 +670,7 @@ fn zero_rtt_rejection() {
     assert!(pair.client_conn_mut(client_ch).has_0rtt());
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"Hello, 0-RTT!";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
     assert!(!pair.client_conn_mut(client_ch).accepted_0rtt());
     let server_ch = pair.server.assert_accept();
@@ -757,7 +735,7 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     let client_ch = pair.begin_connect(config);
     assert!(pair.client_conn_mut(client_ch).has_0rtt());
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s, &FxHashSet::default())
+    pair.client_send(client_ch, s)
         .write(&vec![0; CLIENT_WRITES])
         .unwrap();
     pair.drive();
@@ -952,12 +930,8 @@ fn stream_id_limit() {
     );
     // Generate some activity to allow the server to see the stream
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     pair.drive();
     assert_matches!(
         pair.client_conn_mut(client_ch).poll(),
@@ -1000,9 +974,7 @@ fn stream_id_limit() {
         .streams()
         .open(Dir::Uni)
         .expect("didn't get stream id budget");
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     pair.drive();
     // Make sure the server actually processes data on the newly-available stream
     assert_matches!(
@@ -1033,9 +1005,7 @@ fn key_update_simple() {
         .expect("couldn't open first stream");
 
     const MSG1: &[u8] = b"hello1";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG1)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
     pair.drive();
 
     assert_matches!(
@@ -1056,9 +1026,7 @@ fn key_update_simple() {
     pair.client_conn_mut(client_ch).force_key_update();
 
     const MSG2: &[u8] = b"hello2";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG2)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG2).unwrap();
     pair.drive();
 
     assert_matches!(pair.server_conn_mut(server_ch).poll(), Some(Event::Stream(StreamEvent::Readable { id })) if id == s);
@@ -1102,9 +1070,7 @@ fn key_update_reordered() {
         .expect("couldn't open first stream");
 
     const MSG1: &[u8] = b"1";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG1)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
     assert!(!pair.client.outbound.is_empty());
@@ -1114,9 +1080,7 @@ fn key_update_reordered() {
     info!("updated keys");
 
     const MSG2: &[u8] = b"two";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG2)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG2).unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
     pair.client.finish_delay();
@@ -1424,21 +1388,14 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
     // Stream reset before read
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     info!("writing");
+    assert_eq!(pair.client_send(client_ch, s).write(&msg), Ok(window_size));
     assert_eq!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(&msg),
-        Ok(window_size)
-    );
-    assert_eq!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(&msg[window_size..]),
+        pair.client_send(client_ch, s).write(&msg[window_size..]),
         Err(WriteError::Blocked)
     );
     pair.drive();
     info!("resetting");
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .reset(VarInt(42))
-        .unwrap();
+    pair.client_send(client_ch, s).reset(VarInt(42)).unwrap();
     pair.drive();
 
     let mut recv = pair.server_recv(server_ch, s);
@@ -1452,14 +1409,9 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
     // Happy path
     info!("writing");
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, s).write(&msg), Ok(window_size));
     assert_eq!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(&msg),
-        Ok(window_size)
-    );
-    assert_eq!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(&msg[window_size..]),
+        pair.client_send(client_ch, s).write(&msg[window_size..]),
         Err(WriteError::Blocked)
     );
 
@@ -1489,14 +1441,9 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
     assert_eq!(cursor, window_size);
     pair.drive();
     info!("writing");
+    assert_eq!(pair.client_send(client_ch, s).write(&msg), Ok(window_size));
     assert_eq!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(&msg),
-        Ok(window_size)
-    );
-    assert_eq!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(&msg[window_size..]),
+        pair.client_send(client_ch, s).write(&msg[window_size..]),
         Err(WriteError::Blocked)
     );
 
@@ -1579,8 +1526,7 @@ fn stop_opens_bidi() {
     let _ = chunks.finalize();
 
     assert_matches!(
-        pair.server_send(server_ch, s, &FxHashSet::default())
-            .write(b"foo"),
+        pair.server_send(server_ch, s).write(b"foo"),
         Err(WriteError::Stopped(ERROR))
     );
     assert_matches!(
@@ -1600,9 +1546,7 @@ fn implicit_open() {
     let (client_ch, server_ch) = pair.connect();
     let s1 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s2, &FxHashSet::default())
-        .write(b"hello")
-        .unwrap();
+    pair.client_send(client_ch, s2).write(b"hello").unwrap();
     pair.drive();
     assert_matches!(
         pair.server_conn_mut(server_ch).poll(),
@@ -1777,9 +1721,7 @@ fn finish_stream_flow_control_reordered() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive_client(); // Send stream data
     pair.server
         .drive(pair.time, pair.server.addr, pair.client.addr); // Receive
@@ -1797,9 +1739,7 @@ fn finish_stream_flow_control_reordered() {
         .drive(pair.time, pair.server.addr, pair.client.addr);
     pair.server.delay_outbound(); // Delay it
 
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     pair.drive_client(); // Send FIN
     pair.server
         .drive(pair.time, pair.server.addr, pair.client.addr); // Acknowledge
@@ -1840,12 +1780,8 @@ fn handshake_1rtt_handling() {
     // Send some 1-RTT data which will be received first.
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
 
@@ -1878,9 +1814,7 @@ fn stop_before_finish() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
 
     info!("stopping stream");
@@ -1889,8 +1823,7 @@ fn stop_before_finish() {
     pair.drive();
 
     assert_matches!(
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .finish(),
+        pair.client_send(client_ch, s).finish(),
         Err(FinishError::Stopped(ERROR))
     );
 }
@@ -1903,9 +1836,7 @@ fn stop_during_finish() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive();
 
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
@@ -1913,9 +1844,7 @@ fn stop_during_finish() {
     const ERROR: VarInt = VarInt(42);
     pair.server_recv(server_ch, s).stop(ERROR).unwrap();
     pair.drive_server();
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     pair.drive_client();
     assert_matches!(
         pair.client_conn_mut(client_ch).poll(),
@@ -1935,10 +1864,7 @@ fn congested_tail_loss() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     // Send data without receiving ACKs until the congestion state falls below target
     while pair.client_conn_mut(client_ch).congestion_window() > TARGET {
-        let n = pair
-            .client_send(client_ch, s, &FxHashSet::default())
-            .write(&[42; 1024])
-            .unwrap();
+        let n = pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
         assert_eq!(n, 1024);
         pair.drive_client();
     }
@@ -1948,9 +1874,7 @@ fn congested_tail_loss() {
     info!("recovering");
     pair.drive();
     assert!(pair.client_conn_mut(client_ch).congestion_window() > TARGET);
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(&[42; 1024])
-        .unwrap();
+    pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
 }
 
 // Send a tail-loss probe when GSO segment_size is less than INITIAL_MTU
@@ -2180,9 +2104,7 @@ fn finish_acked() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     info!("client sends data to server");
     pair.drive_client(); // send data to server
     info!("server acknowledges data");
@@ -2207,9 +2129,7 @@ fn finish_acked() {
     let _ = chunks.finalize();
 
     // Finish before receiving data ack
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     // Send FIN, receive data ack
     info!("client receives ACK, sends FIN");
     pair.drive_client();
@@ -2239,16 +2159,12 @@ fn finish_retransmit() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
     const MSG: &[u8] = b"hello";
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(MSG)
-        .unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.drive_client(); // send data to server
     pair.server.inbound.clear(); // Lose it
 
     // Send FIN
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     pair.drive_client();
     // Process FIN
     pair.drive_server();
@@ -2299,12 +2215,8 @@ fn repeated_request_response() {
     for _ in 0..3 {
         let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
 
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(REQUEST)
-            .unwrap();
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .finish()
-            .unwrap();
+        pair.client_send(client_ch, s).write(REQUEST).unwrap();
+        pair.client_send(client_ch, s).finish().unwrap();
 
         pair.drive();
 
@@ -2318,12 +2230,8 @@ fn repeated_request_response() {
 
         assert_matches!(chunks.next(usize::MAX), Ok(None));
         let _ = chunks.finalize();
-        pair.server_send(server_ch, s, &FxHashSet::default())
-            .write(RESPONSE)
-            .unwrap();
-        pair.server_send(server_ch, s, &FxHashSet::default())
-            .finish()
-            .unwrap();
+        pair.server_send(server_ch, s).write(RESPONSE).unwrap();
+        pair.server_send(server_ch, s).finish().unwrap();
 
         pair.drive();
 
@@ -2644,9 +2552,7 @@ fn blackhole_after_mtu_change_repairs_itself() {
     // be dropped because the link no longer supports that packet size!
     let payload = vec![42; 1300];
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(&payload)
-        .unwrap();
+    pair.client_send(client_ch, s).write(&payload).unwrap();
     let out_of_bounds = pair.drive_bounded();
 
     if out_of_bounds {
@@ -2696,9 +2602,7 @@ fn packet_splitting_with_default_mtu() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(&payload)
-        .unwrap();
+    pair.client_send(client_ch, s).write(&payload).unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
     assert_eq!(pair.client.outbound.len(), 2);
@@ -2720,9 +2624,7 @@ fn packet_splitting_not_necessary_after_higher_mtu_discovered() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
 
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .write(&payload)
-        .unwrap();
+    pair.client_send(client_ch, s).write(&payload).unwrap();
     pair.client
         .drive(pair.time, pair.client.addr, pair.server.addr);
     assert_eq!(pair.client.outbound.len(), 1);
@@ -3391,13 +3293,9 @@ fn stream_gso() {
     // datagram batches
     info!("sending");
     for _ in 0..20 {
-        pair.client_send(client_ch, s, &FxHashSet::default())
-            .write(&[0; 1024])
-            .unwrap();
+        pair.client_send(client_ch, s).write(&[0; 1024]).unwrap();
     }
-    pair.client_send(client_ch, s, &FxHashSet::default())
-        .finish()
-        .unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
     pair.drive();
     let final_ios = pair.client_conn_mut(client_ch).stats().udp_tx.ios;
     assert_eq!(final_ios - initial_ios, 2);

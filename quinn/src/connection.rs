@@ -312,6 +312,12 @@ impl Connection {
     /// Streams are cheap and instantaneous to open unless blocked by flow control. As a
     /// consequence, the peer won't be notified that a stream has been opened until the stream is
     /// actually used.
+    ///
+    /// When multipath is enabled, new streams are not pinned to any particular path: writes are
+    /// scheduled across every available path. Call [`SendStream::set_paths`] after opening to
+    /// restrict the stream to a specific subset of paths.
+    ///
+    /// [`SendStream::set_paths`]: crate::SendStream::set_paths
     pub fn open_uni(&self) -> OpenUni<'_> {
         OpenUni {
             conn: &self.0,
@@ -326,9 +332,14 @@ impl Connection {
     /// actually used. Calling [`open_bi()`] then waiting on the [`RecvStream`] without writing
     /// anything to [`SendStream`] will never succeed.
     ///
+    /// When multipath is enabled, new streams are not pinned to any particular path: writes are
+    /// scheduled across every available path. Call [`SendStream::set_paths`] after opening to
+    /// restrict the stream to a specific subset of paths.
+    ///
     /// [`open_bi()`]: crate::Connection::open_bi
     /// [`SendStream`]: crate::SendStream
     /// [`RecvStream`]: crate::RecvStream
+    /// [`SendStream::set_paths`]: crate::SendStream::set_paths
     pub fn open_bi(&self) -> OpenBi<'_> {
         OpenBi {
             conn: &self.0,

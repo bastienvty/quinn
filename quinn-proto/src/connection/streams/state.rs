@@ -1059,7 +1059,6 @@ mod tests {
         connection::{State as ConnState, Streams},
     };
     use bytes::Bytes;
-    use rustc_hash::FxHashSet;
 
     const PATH_ID: PathId = PathId::INITIAL;
 
@@ -1374,7 +1373,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
 
         let error_code = 0u32.into();
@@ -1438,7 +1436,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         mid.write(b"mid").unwrap();
 
@@ -1447,7 +1444,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         low.set_priority(-1).unwrap();
         low.write(b"low").unwrap();
@@ -1457,7 +1453,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         high.set_priority(1).unwrap();
         high.write(b"high").unwrap();
@@ -1495,7 +1490,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         assert_eq!(mid.write(b"mid").unwrap(), 3);
         assert_eq!(server.pending_streams_count(), 1);
@@ -1505,7 +1499,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         high.set_priority(1).unwrap();
         assert_eq!(high.write(&[0; 200]).unwrap(), 200);
@@ -1519,7 +1512,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         high.set_priority(-1).unwrap();
 
@@ -1567,7 +1559,6 @@ mod tests {
                 state: &mut server,
                 pending: &mut pending,
                 conn_state: &state,
-                paths: &FxHashSet::default(),
             };
             stream_a.write(&[b'a'; 100]).unwrap();
 
@@ -1576,7 +1567,6 @@ mod tests {
                 state: &mut server,
                 pending: &mut pending,
                 conn_state: &state,
-                paths: &FxHashSet::default(),
             };
             stream_b.write(&[b'b'; 100]).unwrap();
 
@@ -1585,7 +1575,6 @@ mod tests {
                 state: &mut server,
                 pending: &mut pending,
                 conn_state: &state,
-                paths: &FxHashSet::default(),
             };
             stream_c.write(&[b'c'; 100]).unwrap();
 
@@ -1648,7 +1637,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         stream_a.write(&[b'a'; 100]).unwrap();
 
@@ -1657,7 +1645,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         stream_b.write(&[b'b'; 100]).unwrap();
 
@@ -1674,7 +1661,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         stream_c.set_priority(1).unwrap();
         stream_c.write(&[b'b'; 100]).unwrap();
@@ -1748,7 +1734,6 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &FxHashSet::default(),
         };
         stream.write(b"hello").unwrap();
         stream.reset(0u32.into()).unwrap();
@@ -2054,7 +2039,6 @@ mod tests {
             state: &mut server,
             pending: &mut retransmits,
             conn_state: &conn_state,
-            paths: &FxHashSet::default(),
         };
 
         // Check that the stream accepts `initial_send_window` bytes
@@ -2130,7 +2114,6 @@ mod tests {
             state: &mut server,
             pending: &mut retransmits,
             conn_state: &conn_state,
-            paths: &FxHashSet::default(),
         };
 
         let initial_send_len = initial_send_window as usize;
@@ -2201,13 +2184,11 @@ mod tests {
         .unwrap();
 
         // No pin so all paths are used
-        let no_pin: FxHashSet<PathId> = [].into_iter().collect();
         let mut stream = SendStream {
             id,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &no_pin,
         };
         stream.write(&[0u8; 200]).unwrap();
 
@@ -2219,16 +2200,14 @@ mod tests {
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
-        // Pin to path 0
-        let pin_0: FxHashSet<PathId> = [PathId(0)].into_iter().collect();
         let mut stream = SendStream {
             id,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-            paths: &pin_0,
         };
-        stream.update_paths().unwrap();
+        // Pin to path 0
+        stream.update_paths(&[PathId(0)]).unwrap();
 
         // stream still in pending queues but will only be sent on path 0
         assert!(server.pending.get(PathId(0)).unwrap().contains(id));
