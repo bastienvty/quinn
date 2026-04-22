@@ -8,8 +8,8 @@ use qlog::streamer::QlogStreamer;
 #[cfg(feature = "qlog")]
 use crate::QlogStream;
 use crate::{
-    Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, VarInt, VarIntBoundsExceeded, congestion,
-    connection::qlog::QlogSink, scheduler,
+    Duration, INITIAL_MTU, IntoPathId, MAX_UDP_PAYLOAD, PathId, VarInt, VarIntBoundsExceeded,
+    congestion, connection::qlog::QlogSink, scheduler,
 };
 
 /// Parameters governing the core QUIC state machine
@@ -58,7 +58,7 @@ pub struct TransportConfig {
 
     pub(crate) qlog_sink: QlogSink,
 
-    pub(crate) max_additional_paths: Option<u32>,
+    pub(crate) max_additional_paths: Option<PathId>,
     pub(crate) packet_scheduler: Option<Arc<dyn scheduler::PacketSchedulerFactory + Send + Sync>>,
 }
 
@@ -361,8 +361,8 @@ impl TransportConfig {
     ///
     /// By specifying `0`, multipath is enabled but no additional paths are allowed for this
     /// endpoint. To open concurrent paths, a higher value must be specified.
-    pub fn max_additional_paths(&mut self, value: u32) -> &mut Self {
-        self.max_additional_paths = Some(value);
+    pub fn max_additional_paths(&mut self, value: impl IntoPathId) -> &mut Self {
+        self.max_additional_paths = Some(value.into_path_id());
         if self.packet_scheduler.is_none() {
             self.packet_scheduler = Some(Arc::new(scheduler::MinRTTSchedulerConfig));
         }

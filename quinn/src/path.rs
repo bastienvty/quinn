@@ -64,7 +64,7 @@ impl Future for PendingPath {
 /// Provides per-path operations such as sending datagrams, querying statistics, and
 /// controlling path status. The path remains active until explicitly closed via [`close`](Self::close)
 /// or the connection is lost.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Path {
     /// The unique identifier for this path.
     pub(crate) id: PathId,

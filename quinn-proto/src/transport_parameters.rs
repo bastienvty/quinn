@@ -203,7 +203,7 @@ impl TransportParameters {
             max_receive_timestamps_per_ack: Some(VarInt(32)),
             #[cfg(feature = "recv-ts")]
             receive_timestamps_exponent: VarInt(2),
-            initial_max_path_id: config.max_additional_paths.map(PathId::new),
+            initial_max_path_id: config.max_additional_paths,
             ..Self::default()
         }
     }

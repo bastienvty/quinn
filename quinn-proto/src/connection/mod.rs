@@ -54,7 +54,8 @@ use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
 pub use paths::{
-    ClosePathError, MaxPathIdError, PathError, PathEvent, PathId, PathStatusType, RttEstimator,
+    ClosePathError, IntoPathId, MaxPathIdError, PathError, PathEvent, PathId, PathStatusType,
+    RttEstimator,
 };
 use paths::{PathData, PathDataState, PathMap, PathSpace, PathState};
 
@@ -1402,8 +1403,7 @@ impl Connection {
     ///
     /// If multipath is not enabled or that the `path_id` given is lower than the current
     /// maximum, this will have no effect.
-    pub fn set_max_path_id(&mut self, now: Instant, path_id: u32) {
-        let path_id = PathId::new(path_id);
+    pub fn set_max_path_id(&mut self, now: Instant, path_id: PathId) {
         if self.multipath_enabled() && path_id > self.local_max_path_id {
             let old_max = self.local_max_path_id.0;
             self.local_max_path_id = path_id;
@@ -4115,7 +4115,7 @@ impl Connection {
         if let (Some(local_max_path_id), Some(peer_max_path_id)) =
             (self.config.max_additional_paths, params.initial_max_path_id)
         {
-            self.local_max_path_id = PathId::new(local_max_path_id);
+            self.local_max_path_id = local_max_path_id;
             self.rem_max_path_id = peer_max_path_id;
             trace!(local_max_path_id = %self.local_max_path_id, rem_max_path_id = %self.rem_max_path_id, "negotiated multipath parameters");
 

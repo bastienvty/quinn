@@ -50,10 +50,6 @@ impl PathId {
     #[cfg(test)]
     pub(crate) const MAX: Self = Self(u32::MAX);
 
-    pub(crate) const fn new(id: u32) -> Self {
-        Self(id)
-    }
-
     pub(crate) fn size(self) -> usize {
         VarInt::size(self.0.into())
     }
@@ -1414,4 +1410,33 @@ pub enum ClosePathError {
     /// This is the last path, which can not be abandoned
     #[error("last path")]
     LastPath,
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::PathId {}
+    impl Sealed for u32 {}
+}
+
+/// Types accepted by path lookup APIs such as
+/// [`Connection::path`](crate::Connection::path).
+///
+/// Sealed: only [`PathId`] and `u32` implement this. A `u32` that does not correspond to
+/// an active path surfaces as [`PathError::NotFound`]; the resulting [`PathId`] never
+/// escapes the lookup.
+pub trait IntoPathId: sealed::Sealed {
+    /// Convert `self` into a [`PathId`] for use with a lookup.
+    fn into_path_id(&self) -> PathId;
+}
+
+impl IntoPathId for PathId {
+    fn into_path_id(&self) -> PathId {
+        *self
+    }
+}
+
+impl IntoPathId for u32 {
+    fn into_path_id(&self) -> PathId {
+        PathId(*self)
+    }
 }

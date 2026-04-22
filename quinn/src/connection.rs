@@ -30,7 +30,7 @@ use crate::{
 };
 use proto::{
     ClosePathError, ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent,
-    MaybeFrame, PathError, PathEvent, PathId, PathStats, Side, StreamEvent, StreamId,
+    IntoPathId, MaybeFrame, PathError, PathEvent, PathId, PathStats, Side, StreamEvent, StreamId,
     TransportErrorCode, congestion::Controller,
 };
 
@@ -563,8 +563,13 @@ impl Connection {
         })
     }
 
-    /// Access an existing path by its [`PathId`]
-    pub fn path(&self, path_id: PathId) -> Result<Path, PathError> {
+    /// Access an existing path by its [`PathId`] or raw `u32` identifier.
+    ///
+    /// Accepts anything that implements [`IntoPathId`], which is sealed to [`PathId`]
+    /// and `u32`. A `u32` that does not correspond to an active path yields
+    /// [`PathError::NotFound`].
+    pub fn path(&self, path_id: impl IntoPathId) -> Result<Path, PathError> {
+        let path_id = path_id.into_path_id();
         let state = self.0.state.lock("path");
         if let Some(ref e) = state.error {
             return Err(PathError::ConnectionLost(e.clone()));
@@ -843,11 +848,13 @@ impl Connection {
             .then(|| conn.inner.remote_max_path_id())
     }
 
-    /// See [`proto::TransportConfig::max_paths()`]
-    pub fn set_max_path_id(&self, path_id: u32) {
+    /// See [`TransportConfig::max_additional_paths()`]
+    ///
+    /// [`TransportConfig::max_additional_paths()`]: crate::TransportConfig::max_additional_paths
+    pub fn set_max_path_id(&self, path_id: impl IntoPathId) {
         let mut conn = self.0.state.lock("set_max_path_id");
         let now = conn.runtime.now();
-        conn.inner.set_max_path_id(now, path_id);
+        conn.inner.set_max_path_id(now, path_id.into_path_id());
         // May need to send MAX_PATH_ID to make progress
         conn.wake();
     }

@@ -6,12 +6,12 @@ use crate::{Event, PathError, PathEvent};
 
 use super::*;
 
-const MAX_ADD_PATHS: u32 = 2;
+const MAX_ADD_PATHS: PathId = PathId(2);
 
 /// Returns a connected client-server pair with multipath enabled
 fn multipath_pair(
-    client_max_add_paths: u32,
-    server_max_add_paths: u32,
+    client_max_add_paths: PathId,
+    server_max_add_paths: PathId,
 ) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let server_cfg = Arc::new(ServerConfig {
         transport: Arc::new(TransportConfig {
@@ -219,7 +219,7 @@ fn max_path_id() {
     // We enable multipath but initially do not allow any paths to be opened.
     let server_cfg = Arc::new(ServerConfig {
         transport: Arc::new(TransportConfig {
-            max_additional_paths: Some(0),
+            max_additional_paths: Some(PathId(0)),
             packet_scheduler: Some(Arc::new(MinRTTSchedulerConfig)),
             ..TransportConfig::default()
         }),
@@ -267,17 +267,17 @@ fn max_path_id() {
         .unwrap();
 
     // Server should have sent MAX_PATH_ID and new CIDs
-    let server_new_cids = (MAX_ADD_PATHS as u64) * CidQueue::LEN as u64;
+    let server_new_cids = (MAX_ADD_PATHS.0 as u64) * CidQueue::LEN as u64;
     assert_eq!(stats.frame_tx.max_path_id, 1);
     assert_eq!(stats.frame_tx.path_new_connection_id, server_new_cids);
 
     // Client should have sent CIDs for new paths
-    client_new_cids += (MAX_ADD_PATHS as u64) * CidQueue::LEN as u64;
+    client_new_cids += (MAX_ADD_PATHS.0 as u64) * CidQueue::LEN as u64;
     assert_eq!(stats.frame_rx.path_new_connection_id, client_new_cids);
 
     // Client increases MAX_PATH_ID, as it is greater than server's, no new CIDs are sent
     pair.client_conn_mut(client_ch)
-        .set_max_path_id(Instant::now(), MAX_ADD_PATHS + 1);
+        .set_max_path_id(Instant::now(), PathId(MAX_ADD_PATHS.0 + 1));
     pair.drive();
     let stats = pair
         .client_conn_mut(client_ch)
@@ -293,7 +293,7 @@ fn max_path_id() {
 #[test]
 fn paths_blocked() {
     let _guard = subscribe();
-    let (mut pair, client_ch, server_ch) = multipath_pair(0, 0);
+    let (mut pair, client_ch, server_ch) = multipath_pair(PathId(0), PathId(0));
 
     let local = pair.client.addr;
     let remote = pair.server.addr;
@@ -324,7 +324,7 @@ fn paths_blocked() {
 
     // Client increases MAX_PATH_ID to 1 but cannot open a path as server's max is still 0
     let client_conn = pair.client_conn_mut(client_ch);
-    client_conn.set_max_path_id(Instant::now(), 1);
+    client_conn.set_max_path_id(Instant::now(), PathId(1));
     assert_matches!(
         client_conn.open_path(local, remote, Instant::now()),
         Err(PathError::MaxPathIdReached(MaxPathIdError::Remote))
@@ -357,7 +357,8 @@ fn paths_blocked() {
     // Server increases MAX_PATH_ID to 2, client can now open a path but cannot open another one
     // as its max is only 1
     let now = Instant::now();
-    pair.server_conn_mut(client_ch).set_max_path_id(now, 2);
+    pair.server_conn_mut(client_ch)
+        .set_max_path_id(now, PathId(2));
     pair.drive();
 
     let client_conn = pair.client_conn_mut(client_ch);
@@ -390,10 +391,10 @@ fn paths_blocked() {
 #[test]
 fn path_cids_blocked() {
     let _guard = subscribe();
-    let (mut pair, client_ch, server_ch) = multipath_pair(0, 1);
+    let (mut pair, client_ch, server_ch) = multipath_pair(PathId(0), PathId(1));
 
     pair.client_conn_mut(client_ch)
-        .set_max_path_id(Instant::now(), 1);
+        .set_max_path_id(Instant::now(), PathId(1));
     pair.drive_client();
 
     // Client will not have received any CIDs before trying to open a path,
@@ -443,7 +444,7 @@ fn cid_initial_issued() {
     assert_eq!(client_stats.frame_tx.new_connection_id, 0);
     assert_eq!(
         client_stats.frame_tx.path_new_connection_id,
-        (MAX_ADD_PATHS + 1) as u64 * ACTIVE_CID_LIMIT
+        (MAX_ADD_PATHS.0 + 1) as u64 * ACTIVE_CID_LIMIT
     );
 
     // The server queues its initial CIDs for PathId::INITIAL while still in the
@@ -453,7 +454,7 @@ fn cid_initial_issued() {
     assert_eq!(client_stats.frame_rx.new_connection_id, 4);
     assert_eq!(
         client_stats.frame_rx.path_new_connection_id,
-        (MAX_ADD_PATHS + 1) as u64 * ACTIVE_CID_LIMIT - 1 - 4
+        (MAX_ADD_PATHS.0 + 1) as u64 * ACTIVE_CID_LIMIT - 1 - 4
     );
     assert_eq!(client_stats.frame_rx.path_retire_connection_id, 1);
 }
@@ -462,7 +463,7 @@ fn cid_initial_issued() {
 fn cid_rotation() {
     let _guard = subscribe();
     const CID_TIMEOUT: Duration = Duration::from_secs(2);
-    const TOTAL_PATHS: u64 = (MAX_ADD_PATHS + 1) as u64;
+    const TOTAL_PATHS: u64 = (MAX_ADD_PATHS.0 + 1) as u64;
 
     let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
         || Box::new(*RandomConnectionIdGenerator::new(8).set_lifetime(CID_TIMEOUT));
@@ -524,7 +525,7 @@ fn cid_rotation() {
             round * CID_TIMEOUT.as_secs()
         );
         let _bound = (left_bound, right_bound);
-        for path_id in 0..MAX_ADD_PATHS + 1 {
+        for path_id in 0..MAX_ADD_PATHS.0 + 1 {
             assert_matches!(
                 pair.server_conn_mut(server_ch)
                     .active_local_cid_seq(PathId(path_id)),
@@ -600,7 +601,7 @@ fn cid_retirement() {
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
     // Server retires current active remote CIDs
-    for path_id in 0..MAX_ADD_PATHS + 1 {
+    for path_id in 0..MAX_ADD_PATHS.0 + 1 {
         pair.server_conn_mut(server_ch)
             .rotate_local_cid(PathId(path_id), 1, Instant::now());
     }
@@ -610,7 +611,7 @@ fn cid_retirement() {
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(server_ch).is_closed());
 
-    for path_id in 0..MAX_ADD_PATHS + 1 {
+    for path_id in 0..MAX_ADD_PATHS.0 + 1 {
         assert_matches!(
             pair.client_conn_mut(client_ch)
                 .active_rem_cid_seq(PathId(path_id)),
@@ -623,7 +624,7 @@ fn cid_retirement() {
 
     let next_retire_prior_to = active_cid_num + 1;
     // Server retires all valid remote CIDs
-    for path_id in 0..MAX_ADD_PATHS + 1 {
+    for path_id in 0..MAX_ADD_PATHS.0 + 1 {
         pair.client_conn_mut(client_ch)
             .ping_on_path(PathId(path_id));
         pair.server_conn_mut(server_ch).rotate_local_cid(
@@ -636,7 +637,7 @@ fn cid_retirement() {
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(server_ch).is_closed());
 
-    for path_id in 0..MAX_ADD_PATHS + 1 {
+    for path_id in 0..MAX_ADD_PATHS.0 + 1 {
         assert_eq!(
             pair.client_conn_mut(client_ch)
                 .active_rem_cid_seq(PathId(path_id)),
