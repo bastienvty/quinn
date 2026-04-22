@@ -415,6 +415,18 @@ pub(super) struct PathData {
     pub(super) sending_ecn: bool,
     /// Congestion controller state
     pub(super) congestion: CongestionType,
+    /// Signals that the application cannot supply enough data to fill this path's congestion window.
+    ///
+    /// The RFC writes:
+    /// > When bytes in flight is smaller than the congestion window and sending is not pacing limited,
+    /// > the congestion window is underutilized. This can happen due to insufficient application data
+    /// > or flow control limits. When this occurs, the congestion window SHOULD NOT be increased in
+    /// > either slow start or congestion avoidance.
+    ///
+    /// (RFC9002, section 7.8)
+    ///
+    /// I.e. when app_limited is true, the congestion controller doesn't increase the congestion window.
+    pub(super) app_limited: bool,
     pub(super) challenge: Option<u64>,
     pub(super) challenge_pending: bool,
     /// Whether we're certain the peer can both send and receive on this address
@@ -483,6 +495,7 @@ impl PathData {
             // TODO(@bastienvty): make this configurable and true by default
             sending_ecn: true,
             congestion: CongestionType::new(config, now, path_id),
+            app_limited: false,
             challenge: None,
             challenge_pending: false,
             validated: false,
@@ -537,6 +550,7 @@ impl PathData {
             congestion: prev
                 .congestion
                 .duplicate(smoothed_rtt, prev.current_mtu(), now),
+            app_limited: false,
             challenge: None,
             challenge_pending: false,
             validated: false,

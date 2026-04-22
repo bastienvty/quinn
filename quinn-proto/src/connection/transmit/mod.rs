@@ -23,7 +23,7 @@ use tracing::{debug, trace};
 use super::{
     Connection, ConnectionSide, Event, MIN_PACKET_SPACE, Retransmits, SendableFrames, StateType,
     StreamsState, ThinRetransmits, TransportParameters,
-    paths::{PathError, PathEvent, PathId, PathStatusType},
+    paths::{PathError, PathEvent, PathId, PathMap, PathState, PathStatusType},
     timer::{PathTimer, Timer},
 };
 use crate::{
@@ -595,14 +595,23 @@ impl<'a> Transmitter<'a> {
 
     #[hotpath::measure]
     fn poll_closing(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
+        let mark_app_limited = |paths: &mut PathMap<PathState>| {
+            for path in paths.values_mut() {
+                if let Some(data) = path.data.active_mut() {
+                    data.app_limited = true;
+                }
+            }
+        };
         match self.conn.state.as_type() {
             StateType::Drained => {
-                self.conn.app_limited = true;
+                mark_app_limited(&mut self.conn.paths);
                 return None;
             }
             StateType::Draining | StateType::Closed => {
+                // close is only reset once the associated packet had been
+                // encoded successfully
                 if !self.conn.close {
-                    self.conn.app_limited = true;
+                    mark_app_limited(&mut self.conn.paths);
                     return None;
                 }
             }
@@ -1424,16 +1433,19 @@ impl<'a> Transmitter<'a> {
         }
 
         // Mark app-limited if we only sent ACKs or nothing
-        self.conn.app_limited =
-            (builder.only_acks || builder.is_empty()) && !builder.congestion_blocked;
-        if self.conn.app_limited {
-            if let Some(path) = self.conn.paths.get(path_id) {
-                if let Some(number) = path.pns(Epoch::Data).largest_acked_packet {
-                    self.conn
-                        .path_data_mut(path_id)
-                        .rate_sampler
-                        .on_app_limited(number);
-                }
+        let (data, largest_acked_packet) = match self.conn.paths.get_mut(path_id) {
+            Some(path) if path.is_active() => {
+                let acked = path.pns(Epoch::Data).largest_acked_packet;
+                // safe: we know the path is active
+                let data = path.data.active_mut().unwrap();
+                (data, acked)
+            }
+            _ => return,
+        };
+        data.app_limited = (builder.only_acks || builder.is_empty()) && !builder.congestion_blocked;
+        if data.app_limited {
+            if let Some(number) = largest_acked_packet {
+                data.rate_sampler.on_app_limited(number);
             }
         }
     }

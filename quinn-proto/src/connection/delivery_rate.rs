@@ -204,7 +204,7 @@ impl RateSampler {
         self.delivery_rate
     }
 
-    /// Check if the current delivery rate returned is impacted by application limitation
+    /// Whether the most recently acknowledged packet was sent during an app-limited window.
     pub fn is_app_limited(&self) -> bool {
         self.is_app_limited
     }

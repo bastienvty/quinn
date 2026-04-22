@@ -216,15 +216,6 @@ pub struct Connection {
     //
     /// Number of packets authenticated
     total_authed_packets: u64,
-    /// Whether the connection is in a state where no application data can be sent
-    /// (i.e., the connection is draining or closed).
-    ///
-    /// This is combined with the per-path rate sampler's app-limited state to determine
-    /// if a path is app-limited when notifying the congestion controller. A path is
-    /// app-limited when the connection is closing or when there is no application data
-    /// available to send (while not congestion-blocked). This state persists until new
-    /// application data is sent and acknowledged.
-    app_limited: bool,
     streams: StreamsState,
     /// State of the unreliable datagram extension
     datagrams: DatagramState,
@@ -356,7 +347,6 @@ impl Connection {
                 &TransportParameters::default(),
             )),
 
-            app_limited: false,
             total_authed_packets: 0,
 
             streams: StreamsState::new(
@@ -1585,9 +1575,11 @@ impl Connection {
 
         let rtt = instant_saturating_sub(now, largest_acked_packet_sent);
 
-        let app_limited = self.app_limited;
         let path_data = self.path_data_mut(path_id);
         let rs = &mut path_data.rate_sampler;
+        // TODO(@bastienvty): use also rate sample app limited (CCA look at both for diff reasons)?
+        // let app_limited = path_data.app_limited || rs.is_app_limited();
+        let app_limited = path_data.app_limited;
         path_data.congestion.on_end_acks_v2(
             now,
             rtt,
@@ -1697,13 +1689,14 @@ impl Connection {
         if info.ack_eliciting && self.path_data(path_id).challenge.is_none() {
             // Only pass ACKs to the congestion controller if we are not validating the current
             // path, so as to ignore any ACKs from older paths still coming in.
-            let app_limited = self.app_limited;
             let path_data = self.path_data_mut(path_id);
+            // TODO(@bastienvty): same TODO as app_limited in on_end_acks_v2
+            let app_limited = path_data.app_limited;
             path_data.congestion.on_ack_v2(
                 now,
                 info.time_sent,
                 info.size.into(),
-                app_limited || path_data.rate_sampler.is_app_limited(),
+                app_limited,
                 &path_data.rtt,
                 #[cfg(feature = "recv-ts")]
                 recv_ts,
