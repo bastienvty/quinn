@@ -65,10 +65,10 @@ pub use proto::{
     ConfigError, ConnectError, ConnectionClose, ConnectionError, ConnectionId,
     ConnectionIdGenerator, ConnectionStats, Dir, EcnCodepoint, EndpointConfig, FrameStats,
     FrameType, IdleTimeout, MaxPathIdError, MtuDiscoveryConfig, NoneTokenLog, NoneTokenStore,
-    PathError, PathId, PathStats, PathStatusType, ServerConfig, Side, StdSystemTime, StreamId,
-    TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
-    TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, Written,
-    congestion, crypto, scheduler,
+    PathConfig, PathError, PathId, PathStats, PathStatusType, ServerConfig, Side, StdSystemTime,
+    StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit,
+    TransportConfig, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
+    VarIntBoundsExceeded, Written, congestion, crypto, scheduler,
 };
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogStream};
@@ -83,7 +83,7 @@ pub use crate::connection::{
 use crate::endpoint::SocketWrapper;
 pub use crate::endpoint::{Accept, Endpoint, EndpointStats};
 pub use crate::incoming::{AcceptError, Incoming, IncomingFuture, RetryError};
-pub use crate::path::Path;
+pub use crate::path::{Path, PendingPath};
 pub use crate::recv_stream::{ReadError, ReadExactError, ReadToEndError, RecvStream, ResetError};
 #[cfg(feature = "runtime-async-std")]
 pub use crate::runtime::AsyncStdRuntime;

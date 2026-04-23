@@ -1021,6 +1021,6 @@ async fn open_path() {
         .unwrap()
         .remote_address()
         .unwrap();
-    let new_path = conn.open_path(local, remote).unwrap().await.unwrap();
+    let new_path = conn.open_path(local, remote, None).unwrap().await.unwrap();
     assert_eq!(u32::from(new_path.id), 1);
 }

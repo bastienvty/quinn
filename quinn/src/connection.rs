@@ -496,15 +496,25 @@ impl Connection {
         SendDatagram::new(&self.0, PathId::INITIAL, data)
     }
 
-    /// Open a new path to the specified socket address
+    /// Open a new network path to `remote` from `local`
     ///
-    /// Creates an additional path for multipath QUIC connections, allowing traffic to be
-    /// sent over multiple network paths simultaneously. Requires multipath support to be
-    /// negotiated during connection handshake.
+    /// Establishes another concurrent path on a multipath QUIC connection. When `config` is
+    /// provided it acts as a per-path override for this path only. Otherwise the path
+    /// inherits the connection's default [`PathConfig`] from the [`TransportConfig`].
+    ///
+    /// The returned [`PendingPath`] resolves to a [`Path`] once `remote` completes address
+    /// validation, or to a [`PathError`] if validation fails or the connection is lost.
+    ///
+    /// Requires the multipath extension to have been negotiated during the handshake and
+    /// may only be called on the client side.
+    ///
+    /// [`PathConfig`]: proto::PathConfig
+    /// [`TransportConfig`]: proto::TransportConfig
     pub fn open_path(
         &self,
         local: SocketAddr,
         remote: SocketAddr,
+        config: Option<proto::PathConfig>,
     ) -> Result<PendingPath, PathError> {
         let mut state = self.0.state.lock("open_path");
         if let Some(ref e) = state.error {
@@ -520,7 +530,7 @@ impl Connection {
 
         let now = state.runtime.now();
         let runtime = state.runtime.clone();
-        let path_id = state.inner.open_path(local, remote, now)?;
+        let path_id = state.inner.open_path(now, local, remote, config)?;
 
         // Try to get or create a socket for this path at the given address
         match state

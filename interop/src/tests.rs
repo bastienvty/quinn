@@ -303,7 +303,7 @@ impl TestSuite {
         if needs_additional_path {
             debug!("Opening additional path for tests that require it");
             let path = conn
-                .open_path("[::]:0".parse()?, conn.remote_address().unwrap())?
+                .open_path("[::]:0".parse()?, conn.remote_address().unwrap(), None)?
                 .await
                 .map_err(|e| anyhow!("Failed to open additional path: {}", e))?;
 
@@ -466,7 +466,7 @@ impl TestSuite {
     /// Test V: Path Validation
     async fn test_path_validation(&self, conn: &Connection) -> Result<(String, Path)> {
         let new_path = conn
-            .open_path("[::]:0".parse()?, conn.remote_address().unwrap())?
+            .open_path("[::]:0".parse()?, conn.remote_address().unwrap(), None)?
             .await
             .map_err(|e| anyhow!("Failed to validate path: {}", e))?;
 
@@ -724,7 +724,7 @@ impl TestSuite {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             debug!("Attempting to open new path");
-            let res = conn.open_path("[::]:0".parse()?, conn.remote_address().unwrap());
+            let res = conn.open_path("[::]:0".parse()?, conn.remote_address().unwrap(), None);
             if let Err(err) = res {
                 match err {
                     PathError::MaxPathIdReached(MaxPathIdError::Both)
