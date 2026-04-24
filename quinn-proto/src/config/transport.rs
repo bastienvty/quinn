@@ -411,7 +411,7 @@ impl Default for TransportConfig {
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
-            datagram_send_buffer_size: 1024 * 1024 * 10,
+            datagram_send_buffer_size: 1024 * 1024 * 1, // TODO(@bastienvty): by number of paths?
             #[cfg(test)]
             deterministic_packet_numbers: false,
 
