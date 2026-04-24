@@ -210,21 +210,17 @@ impl Path {
         let path_id = self.id;
         let (close_tx, close_rx) = oneshot::channel();
 
-        let mut state = self.conn.state.lock("close_path");
-        let now = state.runtime.now();
-
-        match state.inner.close_path(now, path_id) {
-            Ok(()) => {
-                state.wake();
-                state.pending_path_closes.insert(path_id, close_tx);
-            }
-            Err(e) => {
-                return Err(e);
-            }
+        // Scope the guard so it's dropped before the await below. An explicit
+        // drop() is not enough: rustc's async drop-tracking keeps the binding
+        // live across the await and makes the returned future `!Send`.
+        {
+            let mut state = self.conn.state.lock("close_path");
+            let now = state.runtime.now();
+            state.inner.close_path(now, path_id)?;
+            state.wake();
+            state.pending_path_closes.insert(path_id, close_tx);
         }
-        drop(state);
 
-        // Wait for the path to be closed
         close_rx.await.map_err(|_| ClosePathError::AlreadyClosed)?
     }
 
