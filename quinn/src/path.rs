@@ -262,6 +262,21 @@ impl Path {
         SendDatagram::new(&self.conn, self.id, data)
     }
 
+    /// Compute the maximum size of datagrams that may be passed to [`send_datagram()`] on this path.
+    ///
+    /// See [`Connection::max_datagram_size()`] for details.
+    ///
+    /// [`send_datagram()`]: Self::send_datagram
+    /// [`Connection::max_datagram_size()`]: crate::Connection::max_datagram_size
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn
+            .state
+            .lock("max_datagram_size")
+            .inner
+            .datagrams()
+            .max_size(Some(self.id))
+    }
+
     /// Bytes available in the outgoing datagram buffer
     ///
     /// When greater than zero, calling [`send_datagram()`](Self::send_datagram) with a datagram of
