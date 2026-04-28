@@ -8,7 +8,7 @@ use thiserror::Error;
 use tracing::trace;
 
 use super::spaces::Retransmits;
-use crate::{Dir, PathId, StreamId, VarInt, frame};
+use crate::{Dir, IntoPathId, StreamId, VarInt, frame};
 
 mod recv;
 use recv::Recv;
@@ -397,7 +397,7 @@ impl<'a> SendStream<'a> {
     /// permitted, a non-empty set restricts transmission to only those paths.
     ///
     /// Returns `Err` if the stream has already been closed.
-    pub fn update_paths(&mut self, paths: &[PathId]) -> Result<(), ClosedStream> {
+    pub fn update_paths(&mut self, paths: &[impl IntoPathId]) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -407,7 +407,9 @@ impl<'a> SendStream<'a> {
             .ok_or(ClosedStream { _private: () })?;
 
         stream.allowed_paths.clear();
-        stream.allowed_paths.extend(paths.iter().copied());
+        stream
+            .allowed_paths
+            .extend(paths.iter().map(|id| id.into_path_id()));
 
         // If the stream already has buffered data, eagerly enqueue it on the newly
         // allowed paths so it becomes schedulable there immediately. We use
@@ -427,7 +429,7 @@ impl<'a> SendStream<'a> {
                 });
             } else {
                 for path in paths.iter() {
-                    self.state.pending.get_mut(*path).map(|p| {
+                    self.state.pending.get_mut(path.into_path_id()).map(|p| {
                         if !p.contains(self.id) {
                             p.push_pending(self.id, priority);
                         }

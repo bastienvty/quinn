@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use proto::{ClosedStream, ConnectionError, FinishError, PathId, StreamId, Written};
+use proto::{ClosedStream, ConnectionError, FinishError, IntoPathId, StreamId, Written};
 use thiserror::Error;
 
 use crate::{
@@ -302,7 +302,7 @@ impl SendStream {
     /// code and subsequent writes will fail with [`WriteError::Stopped`].
     ///
     /// Returns `Err` if the stream has already been closed.
-    pub fn set_paths(&mut self, paths: &[PathId]) -> Result<(), ClosedStream> {
+    pub fn set_paths(&mut self, paths: &[impl IntoPathId]) -> Result<(), ClosedStream> {
         let mut conn = self.conn.state.lock("SendStream::set_paths");
         conn.inner.send_stream(self.stream).update_paths(paths)
     }
