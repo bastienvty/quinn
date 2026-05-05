@@ -17,7 +17,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use tinyvec::TinyVec;
 use tracing::{debug, trace};
 
 use super::{
@@ -121,7 +120,8 @@ impl<'a> Transmitter<'a> {
             if let Some(path) = self.conn.paths.get(path_id) {
                 let pns = path.pns(Epoch::Data);
                 if pns.immediate_ack_pending
-                    || pns.pending_acks.immediate_ack_required()
+                    || pns.pending_acks.can_send()
+                    || pns.pending_acks.immediate_ack_required() // TODO(@bastienvty): necessary?
                     || pns.ping_pending
                     || pns.loss_probes > 0
                 {
@@ -140,15 +140,6 @@ impl<'a> Transmitter<'a> {
             return Some(priority_path);
         }
 
-        let control_frames = !self.conn.spaces[Epoch::Data]
-            .pending
-            .is_empty(&self.conn.streams)
-            || self
-                .conn
-                .paths
-                .values()
-                .any(|p| p.pns(Epoch::Data).pending_acks.can_send());
-
         // If no packet scheduler is configured, it was not set correctly,
         // fall back to using the initial path
         let scheduler = self.conn.packet_scheduler.as_mut()?;
@@ -156,6 +147,12 @@ impl<'a> Transmitter<'a> {
         // Preferring available over backup
         let mut has_available = false;
         let mut paths_to_schedule = Vec::new();
+
+        // No need to check for pending acks as it was checked in priority_path and would bypass this
+        // if it was true
+        let control_frames = !self.conn.spaces[Epoch::Data]
+            .pending
+            .is_empty(&self.conn.streams);
 
         // cannot use `self.conn.active_paths()` because of borrow checker
         for (path_id, path) in self
@@ -668,13 +665,11 @@ impl<'a> Transmitter<'a> {
             // especially important with ack delay, since the peer might not
             // have gotten any other ACK for the data earlier on.
             let mut stats = self.conn.paths.get_mut(path_id)?.stats.frame_tx;
-            for path_id in self
+            if self
                 .conn
                 .paths
-                .iter()
-                .filter(|(_, path)| !path.pns(epoch).pending_acks.ranges().is_empty())
-                .map(|(path_id, _)| path_id)
-                .collect::<TinyVec<[PathId; 4]>>()
+                .get(path_id)
+                .is_some_and(|p| !p.pns(epoch).pending_acks.ranges().is_empty())
             {
                 self.populate_acks(self.now, path_id, epoch, &mut packet_builder, &mut stats);
             }
@@ -915,17 +910,17 @@ impl<'a> Transmitter<'a> {
             "SendableFrames was {sendable_frames:?}, but only ACKs have been written"
         );
 
-        for (path_id, _) in builder.sent_frames().largest_acked.iter() {
+        if builder.sent_frames().largest_acked.is_some() {
             self.conn
                 .paths
-                .get_mut(*path_id)
+                .get_mut(path_id)
                 .unwrap()
                 .pns_mut(epoch)
                 .pending_acks
                 .acks_sent();
             self.conn
                 .timers
-                .stop(Timer::PerPath(*path_id, PathTimer::MaxAckDelay));
+                .stop(Timer::PerPath(path_id, PathTimer::MaxAckDelay));
         }
     }
 
@@ -1044,22 +1039,8 @@ impl<'a> Transmitter<'a> {
 
         // ACK
         if !path_exclusive_only {
-            if multipath {
-                for path_id in self
-                    .conn
-                    .paths
-                    .iter()
-                    .filter_map(|(path_id, path)| {
-                        path.pns(epoch).pending_acks.can_send().then_some(path_id)
-                    })
-                    .collect::<TinyVec<[PathId; 4]>>()
-                {
-                    self.populate_acks(now, path_id, epoch, builder, &mut stats);
-                }
-            } else {
-                if pns.pending_acks.can_send() {
-                    self.populate_acks(now, path_id, epoch, builder, &mut stats);
-                }
+            if pns.pending_acks.can_send() {
+                self.populate_acks(now, path_id, epoch, builder, &mut stats);
             }
         }
         let rtt = self
@@ -1583,16 +1564,10 @@ impl<'a> Transmitter<'a> {
         }
         let mut can_send = {
             let pns = path.pns(epoch);
-            let acks = self
-                .conn
-                .paths
-                .values()
-                .any(|p| p.pns(epoch).pending_acks.can_send());
-
             let path_exclusive = pns.ping_pending || pns.immediate_ack_pending;
 
             SendableFrames {
-                acks,
+                acks: pns.pending_acks.can_send(),
                 other: !is_backup && !self.conn.spaces[epoch].pending.is_empty(&self.conn.streams)
                     || path_exclusive,
                 path_exclusive,
@@ -1804,7 +1779,7 @@ enum PathBlocked {
 #[derive(Default)]
 pub(super) struct SentFrames {
     retransmits: ThinRetransmits,
-    largest_acked: TinyVec<[(PathId, u64); 4]>,
+    largest_acked: Option<u64>,
     stream_frames: StreamMetaVec,
     /// Whether the packet contains non-retransmittable frames (like datagrams)
     non_retransmits: bool,
@@ -1814,7 +1789,7 @@ pub(super) struct SentFrames {
 impl SentFrames {
     /// Returns whether the packet contains only ACKs
     fn is_ack_only(&self, streams: &StreamsState) -> bool {
-        !self.largest_acked.is_empty()
+        self.largest_acked.is_some()
             && !self.non_retransmits
             && self.stream_frames.is_empty()
             && self.retransmits.is_empty(streams)
@@ -1823,7 +1798,7 @@ impl SentFrames {
     /// Returns whether the packet contains no frames or was not yet processed
     #[allow(dead_code)]
     fn is_empty(&self, streams: &StreamsState) -> bool {
-        self.largest_acked.is_empty()
+        self.largest_acked.is_none()
             && self.stream_frames.is_empty()
             && self.retransmits.is_empty(streams)
             && !self.non_retransmits
@@ -1838,12 +1813,7 @@ impl SentFrames {
         use frame::EncodableFrame::*;
         match frame {
             Ping(_) => self.non_retransmits = true,
-            Ack(ack) => {
-                if let Some(max) = ack.ranges.max() {
-                    self.largest_acked
-                        .push((ack.path_id.unwrap_or_default(), max));
-                }
-            }
+            Ack(ack) => self.largest_acked = ack.ranges.max(),
             ResetStream(reset) => self
                 .retransmits_mut()
                 .reset_stream

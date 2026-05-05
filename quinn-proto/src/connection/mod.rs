@@ -1436,7 +1436,7 @@ impl Connection {
             Some(_) => {}
         }
 
-        // safe, checked above
+        // safe: from here every unwrap on path_id is safe
         let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
         if ack.largest >= pns.next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
@@ -1503,17 +1503,14 @@ impl Connection {
                         pns.unacked_non_ack_eliciting_tail.checked_sub(1).unwrap();
                 }
             }
-            for (acked_path_id, acked_pn) in info.largest_acked.iter() {
+            if let Some(acked) = info.largest_acked {
                 // Assume ACKs for all packets below the largest acknowledged in `packet` have
                 // been received. This can cause the peer to spuriously retransmit if some of
                 // our earlier ACKs were lost, but allows for simpler state tracking. See
                 // discussion at
                 // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
-                if let Some(acked_pns) =
-                    self.paths.get_mut(*acked_path_id).map(|p| p.pns_mut(epoch))
-                {
-                    acked_pns.pending_acks.subtract_below(*acked_pn);
-                }
+                let acked_pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
+                acked_pns.pending_acks.subtract_below(acked);
             }
             ack_eliciting_acked |= info.ack_eliciting;
             // safe: path verified active by process_decrypted_packet guard
