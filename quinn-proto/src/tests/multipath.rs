@@ -1243,9 +1243,10 @@ fn zero_rtt() {
     // Verify multipath still works after 0-RTT: open an additional path
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let add_path = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(client_addr, server_addr, now)
         .unwrap();
     pair.drive();
 
