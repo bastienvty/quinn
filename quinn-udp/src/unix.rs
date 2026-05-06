@@ -736,7 +736,7 @@ fn decode_recv(
     local_port: u16,
 ) -> RecvMeta {
     let name = unsafe { name.assume_init() };
-    let mut ecn_bits = 0;
+    let mut tos_bits = 0;
     let mut dst_ip = None;
     #[allow(unused_mut)] // only mutable on Linux
     let mut stride = len;
@@ -745,12 +745,12 @@ fn decode_recv(
     for cmsg in cmsg_iter {
         match (cmsg.cmsg_level, cmsg.cmsg_type) {
             (libc::IPPROTO_IP, libc::IP_TOS) => unsafe {
-                ecn_bits = cmsg::decode::<u8, libc::cmsghdr>(cmsg);
+                tos_bits = cmsg::decode::<u8, libc::cmsghdr>(cmsg);
             },
             // FreeBSD uses IP_RECVTOS here, and we can be liberal because cmsgs are opt-in.
             #[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
             (libc::IPPROTO_IP, libc::IP_RECVTOS) => unsafe {
-                ecn_bits = cmsg::decode::<u8, libc::cmsghdr>(cmsg);
+                tos_bits = cmsg::decode::<u8, libc::cmsghdr>(cmsg);
             },
             (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => unsafe {
                 // Temporary hack around broken macos ABI. Remove once upstream fixes it.
@@ -759,9 +759,9 @@ fn decode_recv(
                 if cfg!(apple)
                     && cmsg.cmsg_len as usize == libc::CMSG_LEN(mem::size_of::<u8>() as _) as usize
                 {
-                    ecn_bits = cmsg::decode::<u8, libc::cmsghdr>(cmsg);
+                    tos_bits = cmsg::decode::<u8, libc::cmsghdr>(cmsg);
                 } else {
-                    ecn_bits = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as u8;
+                    tos_bits = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as u8;
                 }
             },
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -813,8 +813,8 @@ fn decode_recv(
     };
 
     #[cfg(test)]
-    let dscp = if ecn_bits >> 2 != 0 {
-        Some(ecn_bits >> 2)
+    let dscp = if tos_bits >> 2 != 0 {
+        Some(tos_bits >> 2)
     } else {
         None
     };
@@ -825,7 +825,7 @@ fn decode_recv(
         addr,
         #[cfg(test)]
         dscp,
-        ecn: EcnCodepoint::from_bits(ecn_bits),
+        ecn: EcnCodepoint::from_bits(tos_bits),
         dst: dst_ip.map(|ip| SocketAddr::new(ip, local_port)),
     }
 }

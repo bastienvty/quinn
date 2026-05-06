@@ -66,6 +66,10 @@ impl<'a> DatagramBuilder<'a> {
     /// to `min(INITIAL_MTU, segment_size)` so loss probes can get through even
     /// if the path MTU has shrunk.
     pub(super) fn start_new_datagram(&mut self, kind: DatagramKind) {
+        debug_assert!(
+            matches!(self.pad, PadDatagram::No),
+            "pad state leaked from previous datagram",
+        );
         match kind {
             DatagramKind::Normal => self.buf.start_new_datagram(),
             DatagramKind::LossProbe => self.buf.start_new_datagram_with_size(std::cmp::min(
@@ -74,8 +78,6 @@ impl<'a> DatagramBuilder<'a> {
             )),
             DatagramKind::Probe(size) => self.buf.start_new_datagram_with_size(size as usize),
         }
-
-        self.pad = PadDatagram::No;
     }
 
     /// The maximum packet size for the current or next datagram

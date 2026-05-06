@@ -224,7 +224,7 @@ impl UdpSocketState {
         };
 
         // Decode control messages (PKTINFO and ECN)
-        let mut ecn_bits = 0;
+        let mut tos_bits = 0;
         let mut stride = len;
         let mut dst_ip = None;
 
@@ -235,11 +235,11 @@ impl UdpSocketState {
             match (cmsg.cmsg_level, cmsg.cmsg_type) {
                 (WinSock::IPPROTO_IP, WinSock::IP_ECN) => {
                     // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
-                    ecn_bits = unsafe { cmsg::decode::<c_int, WinSock::CMSGHDR>(cmsg) };
+                    tos_bits = unsafe { cmsg::decode::<c_int, WinSock::CMSGHDR>(cmsg) };
                 }
                 (WinSock::IPPROTO_IPV6, WinSock::IPV6_ECN) => {
                     // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
-                    ecn_bits = unsafe { cmsg::decode::<c_int, WinSock::CMSGHDR>(cmsg) };
+                    tos_bits = unsafe { cmsg::decode::<c_int, WinSock::CMSGHDR>(cmsg) };
                 }
                 (WinSock::IPPROTO_IP, WinSock::IP_PKTINFO) => {
                     let pktinfo =
@@ -267,7 +267,7 @@ impl UdpSocketState {
             len: len as usize,
             stride: stride as usize,
             addr: addr.unwrap(),
-            ecn: EcnCodepoint::from_bits(ecn_bits as u8),
+            ecn: EcnCodepoint::from_bits(tos_bits as u8),
             dst: dst_ip.map(|ip| std::net::SocketAddr::new(ip, local_port)),
         };
         Ok(1)

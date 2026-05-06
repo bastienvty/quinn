@@ -8,6 +8,8 @@ use super::*;
 
 const MAX_ADD_PATHS: PathId = PathId(2);
 
+// TODO(@bastienvty): use pair.time instead of Instant::now() everywhere
+
 /// Returns a connected client-server pair with multipath enabled
 fn multipath_pair(
     client_max_add_paths: PathId,

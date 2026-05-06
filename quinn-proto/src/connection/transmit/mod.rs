@@ -321,7 +321,7 @@ impl<'a> Transmitter<'a> {
             let coalesce = builder.coalesce_allowed
                 && packet_builder.coalesce_headroom() > MIN_PACKET_SPACE
                 && self.has_pending_packet(epoch, packet_builder.segment_size());
-            match self.finish_packet(coalesce, builder.pad, packet_builder) {
+            match self.finish_packet(coalesce, &mut builder.pad, packet_builder) {
                 PacketResult::Done => {}
                 PacketResult::Clip => builder.clip_segment_size(),
                 PacketResult::GsoInterrupt => break,
@@ -513,7 +513,7 @@ impl<'a> Transmitter<'a> {
             // We cannot coalesce 1-RTT packets together, we can however fill a packet with frames
             // up to its maximum size. If we need a new datagram for the next packet, this means that
             // we need to finish the current packet with/without padding.
-            match self.finish_packet(false, builder.pad, packet_builder) {
+            match self.finish_packet(false, &mut builder.pad, packet_builder) {
                 PacketResult::Done => {}
                 PacketResult::Clip => builder.clip_segment_size(),
                 PacketResult::GsoInterrupt => break,
@@ -1647,12 +1647,14 @@ impl<'a> Transmitter<'a> {
 
     /// Finishes a packet with appropriate padding and GSO handling.
     ///
-    /// Returns whether the datagram is done, clipped, or truncated.
+    /// Returns whether the datagram is done, clipped, or truncated. When the
+    /// datagram is closed (i.e. `!coalesce`), `pad` is reset to
+    /// [`PadDatagram::No`] so the next datagram starts with a clean state.
     #[hotpath::measure]
     fn finish_packet(
         &mut self,
         coalesce: bool,
-        pad_datagram: PadDatagram,
+        pad: &mut PadDatagram,
         builder: PacketBuilder,
     ) -> PacketResult {
         if coalesce {
@@ -1662,6 +1664,7 @@ impl<'a> Transmitter<'a> {
             return PacketResult::Done;
         }
 
+        let pad_datagram = std::mem::replace(pad, PadDatagram::No);
         let first_datagram = builder.first_datagram();
 
         // We need a new datagram for the next packet. Finish the current packet

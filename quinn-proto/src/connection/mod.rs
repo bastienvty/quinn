@@ -1395,12 +1395,15 @@ impl Connection {
     /// maximum, this will have no effect.
     pub fn set_max_path_id(&mut self, now: Instant, path_id: PathId) {
         if self.multipath_enabled() && path_id > self.local_max_path_id {
-            let old_max = self.local_max_path_id.0;
+            let from = self
+                .local_max_path_id
+                .next()
+                .expect("path_id > local_max_path_id implies local_max_path_id < u32::MAX");
             self.local_max_path_id = path_id;
             self.spaces[Epoch::Data].pending.max_path_id = true;
             self.issue_first_path_cids(
                 now,
-                PathId(old_max + 1),
+                from,
                 self.negotiated_max_path_id().unwrap(), // safe: multipath is enabled
             );
             self.paths.reserve(self.local_max_path_id);
@@ -3704,18 +3707,29 @@ impl Connection {
                     }));
                 }
                 Frame::MaxPathId(frame::MaxPathId(max_path_id)) => {
+                    // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-21#section-4.6
+                    // "MUST NOT be lower than the value advertised in the initial_max_path_id transport parameter"
+                    let initial_max_path_id = self
+                        .peer_params
+                        .initial_max_path_id
+                        .expect("multipath enabled implies peer advertised initial_max_path_id");
+                    if max_path_id < initial_max_path_id {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "MAX_PATH_ID lower than initial_max_path_id transport parameter",
+                        ));
+                    }
+                    // Ignore non-increasing frames
                     let old_max = self.rem_max_path_id;
-                    self.rem_max_path_id = self.rem_max_path_id.max(max_path_id);
-                    if self.rem_max_path_id > old_max {
+                    if max_path_id > old_max {
+                        let from = old_max
+                            .next()
+                            .expect("max_path_id > old_max implies old_max < u32::MAX");
+                        self.rem_max_path_id = max_path_id;
                         self.issue_first_path_cids(
                             now,
-                            PathId(old_max.0 + 1),
+                            from,
                             self.negotiated_max_path_id().unwrap(), // safe: multipath is enabled
                         );
-                    } else if max_path_id < old_max {
-                        return Err(TransportError::PROTOCOL_VIOLATION(
-                            "MAX_PATH_ID frame violates monotonicity with a lower value",
-                        ));
                     }
                 }
                 Frame::PathsBlocked(frame::PathsBlocked(max_path_id)) => {
