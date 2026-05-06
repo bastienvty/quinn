@@ -3662,7 +3662,7 @@ impl Connection {
                     }
                     self.timers.set(
                         Timer::PerPath(id, PathTimer::Abandon),
-                        now + 3 * self.pto(Epoch::Data, path_id),
+                        now + 3 * self.pto_max_path(Epoch::Data),
                     );
                     self.timers
                         .stop(Timer::PerPath(id, PathTimer::AbandonConfirm));
