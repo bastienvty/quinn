@@ -10,7 +10,6 @@ use std::{
     mem,
     ops::{Bound, Index, IndexMut},
 };
-use tinyvec::TinyVec;
 use tracing::trace;
 
 use super::assembler::Assembler;
@@ -359,7 +358,7 @@ pub(super) struct SentPacket {
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
     /// The largest packet number acknowledged by this packet
-    pub(super) largest_acked: TinyVec<[(PathId, u64); 4]>,
+    pub(super) largest_acked: Option<u64>,
     /// Data which needs to be retransmitted in case the packet is lost.
     /// The data is boxed to minimize `SentPacket` size for the typical case of
     /// packets only containing ACKs and STREAM frames.
@@ -756,10 +755,6 @@ impl PendingAcks {
 
     pub(super) fn set_immediate_ack_required(&mut self) {
         self.immediate_ack_required = true;
-    }
-
-    pub(super) fn immediate_ack_required(&self) -> bool {
-        self.immediate_ack_required
     }
 
     pub(super) fn on_max_ack_delay_timeout(&mut self) {
@@ -1163,6 +1158,6 @@ mod test {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
         let size = std::mem::size_of::<SentPacket>();
-        assert!(size <= 224, "SentPacket is {size} bytes, expected <= 224");
+        assert!(size <= 160, "SentPacket is {size} bytes, expected <= 160");
     }
 }
