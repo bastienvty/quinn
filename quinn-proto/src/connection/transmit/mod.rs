@@ -121,7 +121,6 @@ impl<'a> Transmitter<'a> {
                 let pns = path.pns(Epoch::Data);
                 if pns.immediate_ack_pending
                     || pns.pending_acks.can_send()
-                    || pns.pending_acks.immediate_ack_required() // TODO(@bastienvty): necessary?
                     || pns.ping_pending
                     || pns.loss_probes > 0
                 {

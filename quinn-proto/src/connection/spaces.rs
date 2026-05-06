@@ -757,10 +757,6 @@ impl PendingAcks {
         self.immediate_ack_required = true;
     }
 
-    pub(super) fn immediate_ack_required(&self) -> bool {
-        self.immediate_ack_required
-    }
-
     pub(super) fn on_max_ack_delay_timeout(&mut self) {
         self.immediate_ack_required = self.ack_eliciting_since_last_ack_sent > 0;
     }
