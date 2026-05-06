@@ -2,33 +2,38 @@ use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
 use crate::PathId;
 use std::sync::Arc;
 
-/// A packet scheduler that selects the path with the minimum RTT.
+/// A packet scheduler that prefers the path with the lowest RTT, with hysteresis.
 ///
-/// This scheduler chooses the path with the lowest minimum RTT observed,
-/// which typically provides the fastest packet delivery for latency-sensitive traffic.
-/// Once a path is selected, it sticks with it until congestion occurs, then switches
-/// to the next best min RTT path.
+/// Sticks with the current pick while it remains ready and reasonably competitive,
+/// switching only when a ready candidate's smoothed RTT is at least 20% lower than
+/// the current path's. This avoids flapping on small RTT fluctuations while still
+/// migrating off a much slower path when a better one is available.
 #[derive(Debug, Default)]
 pub struct LowerRTTScheduler {
     current_path: Option<PathId>,
 }
 
+/// Switch off the current path only when a candidate's smoothed RTT is at most
+/// this fraction of the current path's smoothed RTT.
+const SWITCH_THRESHOLD: f32 = 0.8;
+
 impl PacketScheduler for LowerRTTScheduler {
     fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
-        // Check if current path is still valid and ready
-        if let Some(current) = self.current_path {
-            if let Some(path) = paths.iter().find(|p| p.path_id == current) {
-                if path.is_ready {
-                    return Some(current);
-                }
-            }
-        }
-
-        // Current path is congested or invalid, select new best min RTT path
         let best = paths
             .iter()
             .filter(|p| p.is_ready)
             .min_by_key(|p| p.rtt.get())?;
+
+        if let Some(current_id) = self.current_path {
+            if let Some(current) = paths.iter().find(|p| p.path_id == current_id) {
+                if current.is_ready
+                    && best.rtt.get().as_secs_f32()
+                        > current.rtt.get().as_secs_f32() * SWITCH_THRESHOLD
+                {
+                    return Some(current_id);
+                }
+            }
+        }
 
         self.current_path = Some(best.path_id);
         Some(best.path_id)

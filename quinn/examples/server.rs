@@ -237,6 +237,11 @@ async fn handle_request(
         error!("failed: {}", e);
         format!("failed to process request: {e}\n").into_bytes()
     });
+
+    // Test the pinning of stream on path X
+    // send.set_paths(&[1])
+    //     .map_err(|e| anyhow!("failed to set paths: {}", e))?;
+
     // Write the response
     send.write_all(&resp)
         .await

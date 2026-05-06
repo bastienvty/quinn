@@ -13,7 +13,9 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use proto::{TransportConfig, crypto::rustls::QuicClientConfig, scheduler::MinRTTSchedulerConfig};
+use proto::{
+    TransportConfig, crypto::rustls::QuicClientConfig, scheduler::RoundRobinSchedulerConfig,
+};
 use rustls::pki_types::CertificateDer;
 use tracing::{error, info};
 use url::Url;
@@ -103,7 +105,7 @@ async fn run(options: Opt) -> Result<()> {
     let mut transport_config = TransportConfig::default();
     transport_config
         .max_additional_paths(1)
-        .packet_scheduler(Arc::new(MinRTTSchedulerConfig));
+        .packet_scheduler(Arc::new(RoundRobinSchedulerConfig));
 
     client_crypto.alpn_protocols = common::ALPN_QUIC_HTTP.iter().map(|&x| x.into()).collect();
     if options.keylog {

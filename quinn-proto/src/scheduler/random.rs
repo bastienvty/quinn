@@ -39,12 +39,12 @@ impl RandomScheduler {
 
 impl PacketScheduler for RandomScheduler {
     fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
-        if paths.is_empty() {
+        let ready: Vec<_> = paths.iter().filter(|p| p.is_ready).collect();
+        if ready.is_empty() {
             return None;
         }
-
-        let index = self.rng.random_range(0..paths.len());
-        Some(paths[index].path_id)
+        let index = self.rng.random_range(0..ready.len());
+        Some(ready[index].path_id)
     }
 }
 

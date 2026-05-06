@@ -2,30 +2,29 @@ use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
 use crate::PathId;
 use std::sync::Arc;
 
-/// A packet scheduler that cycles through available paths in round-robin fashion.
+/// A packet scheduler that cycles through ready paths in round-robin fashion.
 ///
-/// This scheduler ensures fair distribution of packets across all available paths,
-/// regardless of their performance characteristics.
-#[derive(Debug)]
+/// Returns the smallest ready [`PathId`] strictly greater than the previous one,
+/// wrapping to the smallest ready [`PathId`] at end of cycle. Keying on [`PathId`]
+/// (rather than on position in the candidate slice) keeps the rotation stable when
+/// paths are added, abandoned, or filtered out between calls.
+#[derive(Debug, Default)]
 pub struct RoundRobinScheduler {
-    last_path_index: usize,
-}
-
-impl RoundRobinScheduler {
-    /// Create a new RoundRobinScheduler
-    pub fn new() -> Self {
-        Self { last_path_index: 0 }
-    }
+    last_path_id: Option<PathId>,
 }
 
 impl PacketScheduler for RoundRobinScheduler {
     fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
-        if paths.is_empty() {
-            return None;
-        }
-
-        self.last_path_index = (self.last_path_index + 1) % paths.len();
-        Some(paths[self.last_path_index].path_id)
+        let ready = || paths.iter().filter(|p| p.is_ready);
+        let next = match self.last_path_id {
+            Some(last) => ready()
+                .filter(|p| p.path_id > last)
+                .min_by_key(|p| p.path_id)
+                .or_else(|| ready().min_by_key(|p| p.path_id)),
+            None => ready().min_by_key(|p| p.path_id),
+        }?;
+        self.last_path_id = Some(next.path_id);
+        Some(next.path_id)
     }
 }
 
@@ -35,6 +34,6 @@ pub struct RoundRobinSchedulerConfig;
 
 impl PacketSchedulerFactory for RoundRobinSchedulerConfig {
     fn build(self: Arc<Self>) -> Box<dyn PacketScheduler> {
-        Box::new(RoundRobinScheduler::new())
+        Box::new(RoundRobinScheduler::default())
     }
 }
