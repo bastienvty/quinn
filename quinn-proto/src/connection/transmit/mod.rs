@@ -544,14 +544,14 @@ impl<'a> Transmitter<'a> {
 
             // We implement MTU probes as ping packets padded up to the probe size
             trace!(?probe_size, "writing MTUD probe via PING");
-            let mut stats = self.conn.paths.get_mut(path_id)?.stats;
-            packet_builder.write_frame(frame::Ping, &mut stats.frame_tx);
+            let supports_ack_frequency = self.conn.peer_supports_ack_frequency();
+            let stats = &mut self.conn.paths.get_mut(path_id)?.stats.frame_tx;
+            packet_builder.write_frame(frame::Ping, stats);
 
             // If supported by the peer, we want no delays to the probe's ACK
-            if self.conn.peer_supports_ack_frequency() {
-                packet_builder.write_frame(frame::ImmediateAck, &mut stats.frame_tx);
+            if supports_ack_frequency {
+                packet_builder.write_frame(frame::ImmediateAck, stats);
             }
-            self.conn.paths.get_mut(path_id)?.stats = stats;
 
             packet_builder.finish_and_track(self.now, self.conn, PadDatagram::ToSize(probe_size));
 
@@ -663,15 +663,14 @@ impl<'a> Transmitter<'a> {
             // a better approximate on what data has been processed. This is
             // especially important with ack delay, since the peer might not
             // have gotten any other ACK for the data earlier on.
-            let mut stats = self.conn.paths.get_mut(path_id)?.stats.frame_tx;
-            if self
-                .conn
-                .paths
-                .get(path_id)
-                .is_some_and(|p| !p.pns(epoch).pending_acks.ranges().is_empty())
-            {
+            let path = self.conn.paths.get_mut(path_id)?;
+            let mut stats = path.stats.frame_tx;
+            if !path.pns(epoch).pending_acks.ranges().is_empty() {
                 self.populate_acks(self.now, path_id, epoch, &mut packet_builder, &mut stats);
             }
+
+            let path = self.conn.paths.get_mut(path_id)?;
+            path.stats.frame_tx = stats;
 
             // Since there only 64 ACK frames there will always be enough space
             // to encode the ConnectionClose frame too. However we still have the
@@ -709,9 +708,8 @@ impl<'a> Transmitter<'a> {
                         "tried to make a close packet when the connection wasn't closed"
                     ),
                 };
-                packet_builder.write_frame(close.encoder(max_frame_size), &mut stats);
+                packet_builder.write_frame(close.encoder(max_frame_size), &mut path.stats.frame_tx);
             }
-            self.conn.paths.get_mut(path_id)?.stats.frame_tx = stats;
 
             // Finalize the connection if this is the last packet in the highest epoch
             // If it's a Short Header packet, it will be for sure the highest epoch. No need to check.
@@ -1342,11 +1340,7 @@ impl<'a> Transmitter<'a> {
             self.conn.spaces[epoch].crypto.is_some(),
             "tried to send ACK in 0-RTT"
         );
-        let ecn = if path.receiving_ecn {
-            Some(&pns.ecn_counters)
-        } else {
-            None
-        };
+        let ecn = path.receiving_ecn.then_some(&pns.ecn_counters);
 
         let delay_micros = pns.pending_acks.ack_delay(now).as_micros() as u64;
 
