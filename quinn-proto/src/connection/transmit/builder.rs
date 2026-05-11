@@ -174,6 +174,14 @@ pub(in crate::connection) struct PacketBuilder<'a, 'b> {
     tag_len: usize,
     _span: tracing::span::EnteredSpan,
     sent_frames: SentFrames,
+    /// Diagnostic: bytes accounted for by [`Self::write_frame`] / [`Self::put_slice`] /
+    /// explicit padding inside this packet. Excludes the header (already on the buffer when the
+    /// builder is constructed) and the AEAD tag (added during [`Self::finish`]).
+    ///
+    /// At [`Self::finish`] this must equal `buf.len() - (encode_start + header_len)` after the
+    /// pad-to-min_size step. A divergence means `buf.len()` grew without going through one of
+    /// the tracked write paths — i.e. the encrypted packet contains stale buffer memory.
+    accounted_payload_bytes: usize,
 } // TODO(@bastienvty): add logic with qlog when rebase to upstream
 
 impl<'a, 'b> PacketBuilder<'a, 'b> {
@@ -321,6 +329,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             ack_eliciting,
             _span: span,
             sent_frames: SentFrames::default(),
+            accounted_payload_bytes: 0,
         })
     }
 
@@ -367,7 +376,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         msg: Option<&'static str>,
     ) {
         let frame = frame.into();
+        let len_before = self.buf.len();
         frame.encode(&mut self.frame_space_mut());
+        let written = self.buf.len() - len_before;
+        self.accounted_payload_bytes += written;
         stats.record(frame.get_type());
         match msg {
             Some(msg) => trace!(%frame, msg),
@@ -471,7 +483,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     ///
     /// Used for packets that are not congestion-controlled (e.g. PATH_CHALLENGE
     /// to a previous path).
-    pub(super) fn finish(self, conn: &mut Connection, now: Instant) -> (usize, bool, SentFrames) {
+    pub(super) fn finish(mut self, conn: &mut Connection, now: Instant) -> (usize, bool, SentFrames) {
         debug_assert!(
             self.buf.len() <= self.buf.datagram_max_offset() - self.tag_len,
             "packet exceeds maximum size"
@@ -481,7 +493,24 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             let padding = self.min_size - self.buf.len();
             trace!("PADDING * {}", padding);
             self.buf.put_bytes(0, padding);
+            self.accounted_payload_bytes += padding;
         }
+        // Diagnostic: every byte we are about to encrypt must have been written by a tracked
+        // path (write_frame, put_slice, or the pad-to-min_size step above). If this fires, the
+        // encrypted payload contains stale buffer memory.
+        debug_assert_eq!(
+            self.buf.len() - self.partial_encode.start - self.partial_encode.header_len,
+            self.accounted_payload_bytes,
+            "untracked bytes in packet plaintext: buf.len()={}, encode_start={}, header_len={}, \
+             accounted={}; epoch={:?} path={} pn={}",
+            self.buf.len(),
+            self.partial_encode.start,
+            self.partial_encode.header_len,
+            self.accounted_payload_bytes,
+            self.epoch,
+            self.path_id,
+            self.exact_number,
+        );
 
         let space = &conn.spaces[self.epoch];
         let (header_crypto, packet_crypto) = if let Some(ref crypto) = space.crypto {
@@ -555,6 +584,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
     pub(in crate::connection) fn put_slice(&mut self, slice: &[u8]) {
         self.buf.put_slice(slice);
+        self.accounted_payload_bytes += slice.len();
     }
 
     pub(super) fn retransmits_mut(&mut self) -> &mut Retransmits {
@@ -586,6 +616,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             tag_len: 0,
             _span: trace_span!("test").entered(),
             sent_frames: SentFrames::default(),
+            accounted_payload_bytes: 0,
         }
     }
 
