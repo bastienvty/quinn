@@ -3374,9 +3374,9 @@ fn pad_to_mtu() {
             path_config: PathConfig {
                 initial_mtu: MTU,
                 mtu_discovery_config: None,
+                pad_to_mtu: true,
                 ..PathConfig::default()
             },
-            pad_to_mtu: true,
             ..TransportConfig::default()
         };
         c_config.transport_config(t_config.into());

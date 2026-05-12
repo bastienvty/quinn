@@ -287,7 +287,7 @@ impl<'a> Transmitter<'a> {
                 self.conn.discard_space(self.now, Epoch::Initial);
             }
 
-            builder.epoch_pad(epoch, can_send.other, self.conn);
+            builder.epoch_pad(epoch, path_id, can_send.other, self.conn);
 
             let mut packet_builder = PacketBuilder::new(
                 self.now,
@@ -456,7 +456,7 @@ impl<'a> Transmitter<'a> {
                 prev.update_unacked = false;
             }
 
-            builder.epoch_pad(epoch, can_send.other, self.conn);
+            builder.epoch_pad(epoch, path_id, can_send.other, self.conn);
 
             let mut packet_builder = PacketBuilder::new(
                 self.now,
@@ -646,7 +646,7 @@ impl<'a> Transmitter<'a> {
             // Check if we can coalesce another packet
             builder.debug_assert_coalesce_space();
 
-            builder.epoch_pad(epoch, false, self.conn);
+            builder.epoch_pad(epoch, path_id, false, self.conn);
 
             let mut packet_builder = PacketBuilder::new(
                 self.now,
