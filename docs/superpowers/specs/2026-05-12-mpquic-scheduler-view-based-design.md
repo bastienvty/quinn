@@ -499,3 +499,88 @@ The view-based design preserves the wins the user asked for — multi-method sha
 schedulers — while dropping the cost the mirroring approach was paying for capabilities the live view already provides.
 
 The old spec is retained in the repo as a historical record.
+
+## 16. Rationale — why `&dyn PathView` (trait + trait object), not a struct, not generics
+
+The `PathView` argument to `select` has three plausible shapes in Rust. The spec picks the first; the other two are
+spelled out here so the choice doesn't get re-litigated during implementation or by future readers.
+
+### The three shapes
+
+- **A. Trait + trait object** (current pick): `pub trait PathView { … }`, with `select` taking
+  `ctx.paths: &'a dyn PathView`.
+- **B. Concrete struct**: `pub struct PathView<'a> { /* private fields */ }` with inherent `impl` accessor methods.
+  `select` receives `&PathView<'_>` directly.
+- **C. Generic over the view**: `pub trait PathView { … }` plus
+  `fn select<V: PathView>(&mut self, ctx: SelectContext<'_, V>) -> SchedulerDecision` — `PathView` as a constraint,
+  monomorphized per impl.
+
+### Why not generics (Option C)
+
+A trait with generic methods is **not object-safe**. `MultipathScheduler` is stored as `Box<dyn MultipathScheduler>` in
+`Connection.packet_scheduler` and produced by `Arc<dyn MultipathSchedulerFactory>` in `TransportConfig`. Both rely on
+the trait being trait-object-compatible; adding a generic method blocks `Box<dyn _>` storage entirely.
+
+Workarounds — sealing the generic to one concrete type, or splitting into a base object-safe trait plus a generic
+extension — collapse back to one of the two non-generic shapes. Option C is therefore off the table unless scheduler
+choice becomes compile-time-only, which would ripple through `TransportConfig` and break existing config ergonomics
+(users picking a scheduler at runtime via the factory `Arc<dyn _>`).
+
+### Why a trait rather than a concrete struct (B vs A)
+
+A `pub struct PathView<'a>` with private fields and public accessors would compile fine and avoid all dynamic dispatch.
+Three things are lost:
+
+- **Decoupling from internal storage.** `PathView` is part of the public surface — external scheduler authors implement
+  `MultipathScheduler` and receive `&dyn PathView`. With a concrete struct, every accessor signature, every internal
+  storage decision (does `cwnd()` call `Controller::window()` directly, or read a cache? does `mtu()` go through
+  `mtud.current_mtu()` or a per-path field?) becomes a source-level commitment to downstream impls. With a trait, the
+  impl can mutate freely under the same interface.
+- **Test mockability.** Unit tests want to feed synthetic per-path state into `select` and assert the decision. With a
+  trait, the test does `impl PathView for StubView { fn rtt(&self, id) -> &RttEstimator { … } /* … */ }` and passes
+  `&stub` to `select` — no fixtures. With a concrete struct, the test must either build a real `PathMap<Path>` populated
+  with real `PathData` (heavy fixture, large surface, brittle to internal changes) or invent a back-door — typically an
+  internal enum or another trait — that reinvents the trait shape with worse ergonomics.
+- **Composability and future impls.** Today there is exactly one impl, `ConnectionPathView`. Future possibilities — a
+  recorded/replayed view for offline debugging, a tracing decorator that logs each accessor before forwarding to an
+  inner view, a view that surfaces additional metrics for qlog — are trivial trait impls under A and either impossible
+  or require the internal-enum back-door under B.
+
+### What `&dyn PathView` adds
+
+- **Type erasure**: schedulers don't see `PathData`, `PathMap<Path>`, or any internal type. They depend only on the
+  trait.
+- **Object-safety preservation**: `MultipathScheduler` itself can remain `Box<dyn _>`-storable.
+- **Stable surface**: the trait is the contract. Internal refactors of `Connection`'s path storage don't ripple to
+  downstream impls.
+- **Cheap composition**: a wrapper that forwards to an inner `&dyn PathView` (a tracing shim, a filtering shim that
+  hides certain ids, etc.) is a few lines of mechanical impl.
+
+### What `&dyn PathView` costs
+
+- **Vtable indirection** — one indirect call per accessor invocation. ~1–2 ns each on modern CPUs with predicted
+  branches.
+- **Loss of inlining** — `view.cwnd(id)` is opaque to the compiler; the body cannot be folded into surrounding
+  arithmetic. The accessor bodies are themselves trivial here (a field read, or one indirect call into
+  `Controller::window()` which is _already_ `dyn`-dispatched everywhere else in the crate), so there is little to inline
+  anyway.
+- **Fat pointer** — `&dyn PathView` is two words (data + vtable) instead of one. 8 extra bytes on the stack per `select`
+  call.
+- **`iter_eligible` returns `Box<dyn Iterator<Item = PathId> + '_>`** — one tiny heap allocation per call. ECF and the
+  other data-path schedulers iterate the `AnyData` slice directly and never call `iter_eligible`; only the `ControlOnly`
+  fallback inside each scheduler triggers the boxed iterator. So this cost shows up at most once per control-only
+  `select`, not on the data hot path.
+
+### Concrete total at the call site
+
+ECF (the heaviest scheduler) reads ~5 view accessors per candidate path × ~4 typical paths ≈ 20 indirect calls per
+`select`. At ~1–2 ns each, that is 20–40 ns of vtable overhead per scheduling decision. Schedulers decide roughly once
+per packet sent — hundreds per second per connection in normal use — for under 10 µs/sec/connection of vtable overhead
+total. Invisible against everything else in the send path: the actual algorithm work, the framing, the crypto.
+
+### Summary
+
+Option A trades a bounded, real-but-trivial runtime cost (≈30 ns/select) for substantial structural wins (decoupling,
+test ergonomics, stable public contract, composable impls). Option B is the right call only if external scheduler
+authors don't exist and tests don't need to mock — neither of which holds here. Option C would force a different storage
+shape that the rest of the crate (TransportConfig, Connection) already rejects via its `Box<dyn _>` patterns. A wins.
