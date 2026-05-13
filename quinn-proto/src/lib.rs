@@ -85,6 +85,7 @@ pub use crate::transport_error::{Code as TransportErrorCode, Error as TransportE
 
 pub mod congestion;
 pub mod scheduler;
+pub use scheduler::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
 
 mod cid_generator;
 pub use crate::cid_generator::{
