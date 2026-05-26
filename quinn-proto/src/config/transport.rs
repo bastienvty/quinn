@@ -12,6 +12,8 @@ use crate::{
     congestion, connection::qlog::QlogSink, scheduler,
 };
 
+const DEFAULT_DATAGRAM_SEND_BUFFER_SIZE: usize = 1024 * 1024;
+
 /// Parameters governing the core QUIC state machine
 ///
 /// Default values should be suitable for most internet applications. Applications protocols which
@@ -261,13 +263,12 @@ impl TransportConfig {
         self
     }
 
-    // TODO(@bastienvty): Is this relevant to look into for multipath (per-path)?
-    /// Maximum number of outgoing application datagram bytes to buffer
+    /// Connection-wide cap on outgoing application datagram bytes buffered across all paths
     ///
-    /// While datagrams are sent ASAP, it is possible for an application to generate data faster
-    /// than the link, or even the underlying hardware, can transmit them. This limits the amount of
-    /// memory that may be consumed in that case. When the send buffer is full and a new datagram is
-    /// sent, older datagrams are dropped until sufficient space is available.
+    /// Complements the per-path [`PathConfig::datagram_send_buffer_size`] by bounding total memory
+    /// use even when many paths buffer simultaneously. The default matches a single per-path
+    /// budget, so enabling multipath without raising this cap prevents more paths from filling
+    /// their own queues entirely.
     pub fn datagram_send_buffer_size(&mut self, value: usize) -> &mut Self {
         self.datagram_send_buffer_size = value;
         self
@@ -401,7 +402,7 @@ impl Default for TransportConfig {
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
-            datagram_send_buffer_size: 1024 * 1024 * 1, // TODO(@bastienvty): by number of paths?
+            datagram_send_buffer_size: DEFAULT_DATAGRAM_SEND_BUFFER_SIZE,
             #[cfg(test)]
             deterministic_packet_numbers: false,
 
@@ -573,6 +574,17 @@ impl PathConfig {
         self
     }
 
+    /// Maximum number of outgoing application datagram bytes to buffer
+    ///
+    /// While datagrams are sent ASAP, it is possible for an application to generate data faster
+    /// than the link, or even the underlying hardware, can transmit them. This limits the amount of
+    /// memory that may be consumed in that case. When the send buffer is full and a new datagram is
+    /// sent, older datagrams are dropped until sufficient space is available.
+    pub fn datagram_send_buffer_size(&mut self, value: usize) -> &mut Self {
+        self.datagram_send_buffer_size = value;
+        self
+    }
+
     /// How to construct the `congestion::Controller` used on this path.
     ///
     /// Typically the refcounted configuration of a `congestion::Controller`,
@@ -601,7 +613,7 @@ impl Default for PathConfig {
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
-            datagram_send_buffer_size: 1024 * 1024,
+            datagram_send_buffer_size: DEFAULT_DATAGRAM_SEND_BUFFER_SIZE,
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
         }
     }
