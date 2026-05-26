@@ -51,11 +51,12 @@ pub(crate) enum PathTimer {
     Abandon = 6,
     /// When the peer failed to confirm the closure a path
     AbandonConfirm = 7,
-    // PathKeepAlive = 8, // TODO(@bastienvty): KeepAlive per path?
+    /// When to send a `PING` frame to keep the path alive
+    KeepAlive = 8,
 }
 
 impl PathTimer {
-    pub(super) const VALUES: [Self; 8] = [
+    pub(super) const VALUES: [Self; 9] = [
         Self::LossDetection,
         Self::Pacing,
         Self::PathValidation,
@@ -64,6 +65,7 @@ impl PathTimer {
         Self::BlackHoleDetection,
         Self::Abandon,
         Self::AbandonConfirm,
+        Self::KeepAlive,
     ];
 }
 

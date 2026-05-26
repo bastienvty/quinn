@@ -232,6 +232,8 @@ impl TransportConfig {
     /// `None` to disable, which is the default. Only one side of any given connection needs keep-alive
     /// enabled for the connection to be preserved. Must be set lower than the idle_timeout of both
     /// peers to be effective.
+    ///
+    /// See [`PathConfig::keep_alive_interval`] to keep an individual path active instead.
     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
         self.keep_alive_interval = value;
         self
@@ -505,6 +507,7 @@ pub struct PathConfig {
     pub(crate) min_mtu: u16,
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
+    pub(crate) keep_alive_interval: Option<Duration>,
     /// Total size of datagrams that can be buffered, at the path level.
     pub(crate) datagram_send_buffer_size: usize,
     pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
@@ -574,6 +577,19 @@ impl PathConfig {
         self
     }
 
+    /// Period of inactivity on this path before sending a keep-alive packet
+    ///
+    /// Sends a keep-alive packet once the path has carried no traffic for this long, keeping the
+    /// path active. Any traffic on the path resets the timer. Whereas
+    /// [`TransportConfig::keep_alive_interval`] keeps the whole connection from idle-timing-out,
+    /// this acts on a single path, which is useful for holding open an otherwise idle backup path.
+    ///
+    /// `None` to disable, which is the default.
+    pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
+        self.keep_alive_interval = value;
+        self
+    }
+
     /// Maximum number of outgoing application datagram bytes to buffer
     ///
     /// While datagrams are sent ASAP, it is possible for an application to generate data faster
@@ -613,6 +629,7 @@ impl Default for PathConfig {
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
+            keep_alive_interval: None,
             datagram_send_buffer_size: DEFAULT_DATAGRAM_SEND_BUFFER_SIZE,
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
         }
@@ -627,6 +644,7 @@ impl fmt::Debug for PathConfig {
             min_mtu,
             mtu_discovery_config,
             pad_to_mtu,
+            keep_alive_interval,
             datagram_send_buffer_size,
             congestion_controller_factory: _,
         } = self;
@@ -638,6 +656,7 @@ impl fmt::Debug for PathConfig {
             .field("min_mtu", min_mtu)
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
+            .field("keep_alive_interval", keep_alive_interval)
             .field("datagram_send_buffer_size", datagram_send_buffer_size);
 
         s.finish_non_exhaustive()
