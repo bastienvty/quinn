@@ -239,13 +239,6 @@ impl TransportConfig {
         self
     }
 
-    /// Period of inactivity on a path before sending a keep-alive packet, on the default
-    /// [`PathConfig`].
-    pub fn path_keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
-        self.path_config.keep_alive_interval(value);
-        self
-    }
-
     /// Maximum quantity of out-of-order crypto layer data to buffer
     pub fn crypto_buffer_size(&mut self, value: usize) -> &mut Self {
         self.crypto_buffer_size = value;
@@ -514,6 +507,7 @@ pub struct PathConfig {
     pub(crate) min_mtu: u16,
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
+    pub(crate) max_idle_timeout: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
     /// Total size of datagrams that can be buffered, at the path level.
     pub(crate) datagram_send_buffer_size: usize,
@@ -584,6 +578,24 @@ impl PathConfig {
         self
     }
 
+    /// Period of inactivity on a path before reporting it idle
+    ///
+    /// On expiry the connection emits [`crate::PathEvent::IdleTimeout`] for the path. The connection
+    /// itself is unaffected. The reset rules mirror the connection idle timeout, scoped to the path.
+    ///
+    /// `None` to disable, which is the default. Independent of [`Self::keep_alive_interval`]. Pair it
+    /// with a `keep_alive_interval` shorter than this value so a healthy path keeps receiving
+    /// acknowledgements and never reports idle. Distinct from the connection-wide
+    /// [`TransportConfig::max_idle_timeout`].
+    ///
+    /// In a multipath connection this measures inbound silence on the path, which is a coarse
+    /// liveness signal because the peer chooses which paths to send on. It is not reported while the
+    /// path is acting as backup.
+    pub fn max_idle_timeout(&mut self, value: Option<Duration>) -> &mut Self {
+        self.max_idle_timeout = value;
+        self
+    }
+
     /// Period of inactivity on a path before sending a keep-alive packet
     ///
     /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out. The
@@ -637,6 +649,7 @@ impl Default for PathConfig {
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
+            max_idle_timeout: None,
             keep_alive_interval: None,
             datagram_send_buffer_size: DEFAULT_DATAGRAM_SEND_BUFFER_SIZE,
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
@@ -652,6 +665,7 @@ impl fmt::Debug for PathConfig {
             min_mtu,
             mtu_discovery_config,
             pad_to_mtu,
+            max_idle_timeout,
             keep_alive_interval,
             datagram_send_buffer_size,
             congestion_controller_factory: _,
@@ -664,6 +678,7 @@ impl fmt::Debug for PathConfig {
             .field("min_mtu", min_mtu)
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
+            .field("max_idle_timeout", max_idle_timeout)
             .field("keep_alive_interval", keep_alive_interval)
             .field("datagram_send_buffer_size", datagram_send_buffer_size);
 

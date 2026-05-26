@@ -1331,3 +1331,46 @@ fn datagram_send_on_path() {
         Err(SendDatagramError::PathNotFound)
     );
 }
+
+#[test]
+fn per_path_idle_timeout() {
+    let _guard = subscribe();
+    const PATH_IDLE: u64 = 10;
+    // Per-path idle timeout on the server's default path. The connection idle timeout is left at its
+    // long default and no keep-alive is configured, so the path goes silent and reports idle while
+    // the connection itself stays up.
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            path_config: PathConfig {
+                max_idle_timeout: Some(Duration::from_millis(PATH_IDLE)),
+                ..PathConfig::default()
+            },
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+
+    let end = pair.time + Duration::from_millis(20 * PATH_IDLE);
+    let mut saw_idle = false;
+    while pair.time < end && !saw_idle {
+        if !pair.step() {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time;
+            }
+        }
+        while let Some(event) = pair.server_conn_mut(server_ch).poll() {
+            if matches!(event, Event::Path(PathEvent::IdleTimeout { .. })) {
+                saw_idle = true;
+            }
+        }
+        // The per-path idle timer must not bring the connection down.
+        assert!(!pair.client_conn_mut(client_ch).is_closed());
+        assert!(!pair.server_conn_mut(server_ch).is_closed());
+    }
+    assert!(
+        saw_idle,
+        "expected PathEvent::IdleTimeout for the idle path"
+    );
+}

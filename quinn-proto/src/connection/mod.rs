@@ -848,6 +848,11 @@ impl Connection {
                             trace!("sending a keep-alive on path ID {path_id}");
                             self.ping_on_path(path_id);
                         }
+                        PathTimer::Idle => {
+                            trace!("path {path_id} idle timeout");
+                            self.events
+                                .push_back(Event::Path(PathEvent::IdleTimeout { id: path_id }));
+                        }
                     }
                 }
             }
@@ -1098,6 +1103,13 @@ impl Connection {
                     .pending
                     .path_status_updates
                     .insert(path_id);
+                // TODO(@bastienvty): work with effective status rather
+                // match (prev_status, status) {
+                //     (PathStatusType::Available, PathStatusType::Backup) => {
+                //         self.timers.stop_per_path(path_id);
+                //     }
+                //     _ => {}
+                // }
                 Ok(prev_status)
             }
             None => Err(ClosePathError::AlreadyClosed),
@@ -1383,6 +1395,7 @@ impl Connection {
             data.config = config;
             data.reset(now, path_id);
             self.reset_keep_alive(now, path_id);
+            self.reset_path_idle_timeout(now, path_id);
         }
     }
 
@@ -2249,8 +2262,10 @@ impl Connection {
         self.reset_keep_alive(now, path_id);
         self.reset_idle_timeout(now, epoch);
         self.permit_idle_reset = true;
+        self.reset_path_idle_timeout(now, path_id);
         // safe: we know for sure the path exists if we're processing a packet for it
         let path = self.paths.get_mut(path_id).unwrap();
+        path.permit_idle_reset = true;
         path.receiving_ecn |= ecn.is_some();
         let pns = path.pns_mut(epoch);
         if let Some(x) = ecn {
@@ -2315,26 +2330,41 @@ impl Connection {
         self.timers.set(Timer::Conn(ConnTimer::Idle), now + dt);
     }
 
+    fn reset_path_idle_timeout(&mut self, now: Instant, path_id: PathId) {
+        if !self.state.is_established() {
+            return;
+        }
+        let deadline = self.path(path_id).and_then(|p| {
+            if p.path_status.effective_status() == PathStatusType::Backup {
+                return None;
+            }
+            p.config.max_idle_timeout
+        });
+        self.timers.set_or_stop(
+            Timer::PerPath(path_id, PathTimer::Idle),
+            deadline.map(|m| now + m),
+        );
+    }
+
     /// Resets both the [`ConnTimer::KeepAlive`] and [`PathTimer::KeepAlive`] timers
     fn reset_keep_alive(&mut self, now: Instant, path_id: PathId) {
         if !self.state.is_established() {
             return;
         }
 
-        if let Some(interval) = self.config.keep_alive_interval {
-            self.timers
-                .set(Timer::Conn(ConnTimer::KeepAlive), now + interval);
-        }
+        self.timers.set_or_stop(
+            Timer::Conn(ConnTimer::KeepAlive),
+            self.config
+                .keep_alive_interval
+                .map(|interval| now + interval),
+        );
 
-        if let Some(interval) = self
-            .path(path_id)
-            .and_then(|p| p.config.keep_alive_interval)
-        {
-            self.timers.set(
-                Timer::PerPath(path_id, PathTimer::KeepAlive),
-                now + interval,
-            );
-        }
+        self.timers.set_or_stop(
+            Timer::PerPath(path_id, PathTimer::KeepAlive),
+            self.path(path_id)
+                .and_then(|p| p.config.keep_alive_interval)
+                .map(|interval| now + interval),
+        );
     }
 
     /// Reset the CID retirement timer for a specific path
@@ -4353,7 +4383,8 @@ impl Connection {
             .saturating_sub(self.path_data(PathId(0)).in_flight.bytes)
     }
 
-    /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running
+    /// Whether no timers but keepalive, idle, pushnewcid, and key discard
+    /// are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         let current_timers = self.timers.values();
@@ -4369,7 +4400,12 @@ impl Connection {
                 )
             })
             .min_by_key(|(_, time)| *time)
-            .is_none_or(|(timer, _)| timer == Timer::Conn(ConnTimer::Idle))
+            .is_none_or(|(timer, _)| {
+                matches!(
+                    timer,
+                    Timer::Conn(ConnTimer::Idle) | Timer::PerPath(_, PathTimer::Idle)
+                )
+            })
     }
 
     /// Whether explicit congestion notification is in use on outgoing packets.

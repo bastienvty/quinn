@@ -461,16 +461,19 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 .on_transmit(size, rate_sampler, exact_number);
         }
 
-        conn.reset_keep_alive(now, path_id);
         if size != 0 {
             if ack_eliciting {
-                if conn.permit_idle_reset {
+                use std::mem::take;
+                if take(&mut path.permit_idle_reset) {
+                    conn.reset_path_idle_timeout(now, path_id);
+                }
+                if take(&mut conn.permit_idle_reset) {
                     conn.reset_idle_timeout(now, epoch);
                 }
-                conn.permit_idle_reset = false;
             }
             conn.set_loss_detection_timer(now, path_id);
         }
+        conn.reset_keep_alive(now, path_id);
     }
 
     /// Finish the current packet: encrypt only, without tracking
