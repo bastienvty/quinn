@@ -1592,8 +1592,11 @@ fn keep_alive() {
     const IDLE_TIMEOUT: u64 = 10;
     let server = ServerConfig {
         transport: Arc::new(TransportConfig {
-            keep_alive_interval: Some(Duration::from_millis(IDLE_TIMEOUT / 2)),
             max_idle_timeout: Some(VarInt(IDLE_TIMEOUT)),
+            path_config: PathConfig {
+                keep_alive_interval: Some(Duration::from_millis(IDLE_TIMEOUT / 2)),
+                ..PathConfig::default()
+            },
             ..TransportConfig::default()
         }),
         ..server_config()

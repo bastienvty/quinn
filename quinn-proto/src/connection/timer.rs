@@ -25,12 +25,10 @@ pub(crate) enum ConnTimer {
     Close = 1,
     /// When keys are discarded because they should not be needed anymore
     KeyDiscard = 2,
-    /// When to send a `PING` frame to keep the connection alive
-    KeepAlive = 3,
 }
 
 impl ConnTimer {
-    const VALUES: [Self; 4] = [Self::Idle, Self::Close, Self::KeyDiscard, Self::KeepAlive];
+    const VALUES: [Self; 3] = [Self::Idle, Self::Close, Self::KeyDiscard];
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
@@ -51,7 +49,7 @@ pub(crate) enum PathTimer {
     Abandon = 6,
     /// When the peer failed to confirm the closure a path
     AbandonConfirm = 7,
-    /// When to send a `PING` frame to keep the path alive
+    /// When to send a `PING` frame to keep the path (or connection) alive
     KeepAlive = 8,
 }
 

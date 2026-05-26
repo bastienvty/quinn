@@ -461,7 +461,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 .on_transmit(size, rate_sampler, exact_number);
         }
 
-        conn.reset_keep_alive(path_id, now);
+        conn.reset_keep_alive(now, path_id);
         if size != 0 {
             if ack_eliciting {
                 if conn.permit_idle_reset {

@@ -717,11 +717,6 @@ impl Connection {
                     ConnTimer::Idle => {
                         self.kill(ConnectionError::TimedOut);
                     }
-                    ConnTimer::KeepAlive => {
-                        let path_id = self.paths.keys().next().unwrap_or(PathId::INITIAL);
-                        trace!("sending keep-alive on path {}", path_id);
-                        self.ping_on_path(path_id);
-                    }
                     ConnTimer::KeyDiscard => {
                         self.zero_rtt_crypto = None;
                         self.prev_crypto = None;
@@ -838,7 +833,7 @@ impl Connection {
                             self.close_inner(now, reason, false);
                         }
                         PathTimer::KeepAlive => {
-                            trace!("sending a path keep-alive on path ID {path_id}");
+                            trace!("sending a keep-alive on path ID {path_id}");
                             self.ping_on_path(path_id);
                         }
                     }
@@ -1375,6 +1370,7 @@ impl Connection {
         {
             data.config = config;
             data.reset(now, path_id);
+            self.reset_keep_alive(now, path_id);
         }
     }
 
@@ -2238,7 +2234,7 @@ impl Connection {
         is_1rtt: bool,
     ) {
         self.total_authed_packets += 1;
-        self.reset_keep_alive(path_id, now);
+        self.reset_keep_alive(now, path_id);
         self.reset_idle_timeout(now, epoch);
         self.permit_idle_reset = true;
         // safe: we know for sure the path exists if we're processing a packet for it
@@ -2307,26 +2303,19 @@ impl Connection {
         self.timers.set(Timer::Conn(ConnTimer::Idle), now + dt);
     }
 
-    /// Resets both the [`ConnTimer::KeepAlive`] and [`PathTimer::KeepAlive`] timers
-    fn reset_keep_alive(&mut self, path_id: PathId, now: Instant) {
+    /// Resets the [`PathTimer::KeepAlive`] timer for `path_id`
+    fn reset_keep_alive(&mut self, now: Instant, path_id: PathId) {
         if !self.state.is_established() {
             return;
         }
 
-        if let Some(interval) = self.config.keep_alive_interval {
-            self.timers
-                .set(Timer::Conn(ConnTimer::KeepAlive), now + interval);
-        }
-
-        if let Some(interval) = self
+        let deadline = self
             .path(path_id)
             .and_then(|p| p.config.keep_alive_interval)
-        {
-            self.timers.set(
-                Timer::PerPath(path_id, PathTimer::KeepAlive),
-                now + interval,
-            );
-        }
+            .map(|interval| now + interval);
+
+        self.timers
+            .set_or_stop(Timer::PerPath(path_id, PathTimer::KeepAlive), deadline);
     }
 
     /// Reset the CID retirement timer for a specific path
@@ -4354,8 +4343,7 @@ impl Connection {
             .filter(|(timer, _)| {
                 !matches!(
                     timer,
-                    Timer::Conn(ConnTimer::KeepAlive)
-                        | Timer::PerPath(_, PathTimer::KeepAlive)
+                    Timer::PerPath(_, PathTimer::KeepAlive)
                         | Timer::PerPath(_, PathTimer::PushNewCid)
                         | Timer::Conn(ConnTimer::KeyDiscard)
                 )
