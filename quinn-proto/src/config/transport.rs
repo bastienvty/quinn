@@ -40,7 +40,6 @@ pub struct TransportConfig {
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
 
     pub(crate) persistent_congestion_threshold: u32,
-    pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
@@ -225,17 +224,9 @@ impl TransportConfig {
         self
     }
 
-    /// Period of inactivity before sending a keep-alive packet
-    ///
-    /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out.
-    ///
-    /// `None` to disable, which is the default. Only one side of any given connection needs keep-alive
-    /// enabled for the connection to be preserved. Must be set lower than the idle_timeout of both
-    /// peers to be effective.
-    ///
-    /// See [`PathConfig::keep_alive_interval`] to keep an individual path active instead.
+    /// Period of inactivity before sending a keep-alive packet, on the default [`PathConfig`].
     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
-        self.keep_alive_interval = value;
+        self.path_config.keep_alive_interval(value);
         self
     }
 
@@ -400,7 +391,6 @@ impl Default for TransportConfig {
             ack_frequency_config: None,
 
             persistent_congestion_threshold: 3,
-            keep_alive_interval: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
@@ -433,7 +423,6 @@ impl fmt::Debug for TransportConfig {
             time_threshold,
             ack_frequency_config,
             persistent_congestion_threshold,
-            keep_alive_interval,
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
@@ -462,7 +451,6 @@ impl fmt::Debug for TransportConfig {
                 "persistent_congestion_threshold",
                 persistent_congestion_threshold,
             )
-            .field("keep_alive_interval", keep_alive_interval)
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
@@ -577,14 +565,15 @@ impl PathConfig {
         self
     }
 
-    /// Period of inactivity on this path before sending a keep-alive packet
+    /// Period of inactivity on a path before sending a keep-alive packet
     ///
-    /// Sends a keep-alive packet once the path has carried no traffic for this long, keeping the
-    /// path active. Any traffic on the path resets the timer. Whereas
-    /// [`TransportConfig::keep_alive_interval`] keeps the whole connection from idle-timing-out,
-    /// this acts on a single path, which is useful for holding open an otherwise idle backup path.
+    /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out. The
+    /// timer runs per path and is reset by any traffic on that path, so a keep-alive is sent once a
+    /// path has been idle for the full interval.
     ///
-    /// `None` to disable, which is the default.
+    /// `None` to disable, which is the default. Only one side of a connection needs keep-alive
+    /// enabled for it to be preserved. To be effective the interval must be shorter than the idle
+    /// timeout negotiated by both peers (see [`TransportConfig::max_idle_timeout`]).
     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
         self.keep_alive_interval = value;
         self
