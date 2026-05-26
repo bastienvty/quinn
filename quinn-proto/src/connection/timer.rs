@@ -53,10 +53,12 @@ pub(crate) enum PathTimer {
     AbandonConfirm = 7,
     /// When to send a `PING` frame to keep the path alive
     KeepAlive = 8,
+    /// When to report the path idle after no activity
+    Idle = 9,
 }
 
 impl PathTimer {
-    pub(super) const VALUES: [Self; 9] = [
+    pub(super) const VALUES: [Self; 10] = [
         Self::LossDetection,
         Self::Pacing,
         Self::PathValidation,
@@ -66,6 +68,7 @@ impl PathTimer {
         Self::Abandon,
         Self::AbandonConfirm,
         Self::KeepAlive,
+        Self::Idle,
     ];
 }
 

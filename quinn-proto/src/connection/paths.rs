@@ -116,6 +116,7 @@ pub(super) struct PathState {
     pub(super) prev: Option<(ConnectionId, PathData)>,
     /// Whether the most recently received packet had an ECN codepoint set for this path
     pub(super) receiving_ecn: bool,
+    pub(super) permit_idle_reset: bool,
     /// Incremented every time we see a new path
     ///
     /// Stored separately from `path.generation` to account for aborted migrations
@@ -146,6 +147,7 @@ impl PathState {
             },
             prev: None,
             receiving_ecn: false,
+            permit_idle_reset: true,
             migration_counter: 0,
             stateless_reset_token: None,
             stats: PathStats::default(),
@@ -1340,6 +1342,14 @@ pub enum PathEvent {
         prev_addr: SocketAddr,
         /// The new address to which the path has been migrated
         addr: SocketAddr,
+    },
+    /// No packet was received on this path within its configured `max_idle_timeout`
+    ///
+    /// The connection itself is unaffected. The application decides whether to fail over, for
+    /// example by demoting the path to backup or closing it.
+    IdleTimeout {
+        /// The path that went idle
+        id: PathId,
     },
 }
 
