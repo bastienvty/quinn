@@ -40,6 +40,7 @@ pub struct TransportConfig {
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
 
     pub(crate) persistent_congestion_threshold: u32,
+    pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
@@ -224,8 +225,23 @@ impl TransportConfig {
         self
     }
 
-    /// Period of inactivity before sending a keep-alive packet, on the default [`PathConfig`].
+    /// Period of inactivity before sending a keep-alive packet
+    ///
+    /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out.
+    ///
+    /// `None` to disable, which is the default. Only one side of any given connection needs keep-alive
+    /// enabled for the connection to be preserved. Must be set lower than the idle_timeout of both
+    /// peers to be effective.
+    ///
+    /// See [`PathConfig::keep_alive_interval`] to keep an individual path active instead.
     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
+        self.keep_alive_interval = value;
+        self
+    }
+
+    /// Period of inactivity on a path before sending a keep-alive packet, on the default
+    /// [`PathConfig`].
+    pub fn path_keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
         self.path_config.keep_alive_interval(value);
         self
     }
@@ -387,6 +403,7 @@ impl Default for TransportConfig {
             send_fairness: true,
 
             packet_threshold: 3,
+            keep_alive_interval: None,
             time_threshold: 9.0 / 8.0,
             ack_frequency_config: None,
 
@@ -420,6 +437,7 @@ impl fmt::Debug for TransportConfig {
             send_window,
             send_fairness,
             packet_threshold,
+            keep_alive_interval,
             time_threshold,
             ack_frequency_config,
             persistent_congestion_threshold,
@@ -451,6 +469,7 @@ impl fmt::Debug for TransportConfig {
                 "persistent_congestion_threshold",
                 persistent_congestion_threshold,
             )
+            .field("keep_alive_interval", keep_alive_interval)
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
