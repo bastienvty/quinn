@@ -18,8 +18,8 @@ use super::{
     spaces::{PacketNumberSpace, SentPacket},
 };
 use crate::{
-    ConnectionError, ConnectionId, Duration, FourTuple, Instant, PathStats, RateSampler,
-    TIMER_GRANULARITY, TransportConfig, TransportErrorCode, VarInt,
+    ConnectionError, ConnectionId, Duration, FourTuple, Instant, PathConfig, PathStats,
+    RateSampler, TIMER_GRANULARITY, TransportErrorCode, VarInt,
     cid_queue::CidQueue,
     coding, congestion,
     frame::{PathStatus, Status},
@@ -476,6 +476,7 @@ pub(super) struct PathData {
     pub(crate) ack_timestamp_builder: Option<AckTimestampBuilder>,
     /// Whether the path is currently congested
     pub(super) congested: bool,
+    pub(super) config: PathConfig,
 }
 
 impl PathData {
@@ -485,7 +486,7 @@ impl PathData {
         peer_max_udp_payload_size: Option<u16>,
         generation: u64,
         now: Instant,
-        config: &TransportConfig,
+        config: PathConfig,
         path_id: PathId,
     ) -> Self {
         Self {
@@ -494,7 +495,7 @@ impl PathData {
             dscp: None,
             // TODO(@bastienvty): make this configurable and true by default
             sending_ecn: true,
-            congestion: CongestionType::new(config, now, path_id),
+            congestion: CongestionType::new(&config, now, path_id),
             app_limited: false,
             challenge: None,
             challenge_pending: false,
@@ -529,6 +530,7 @@ impl PathData {
             #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: None,
             congested: false,
+            config,
         }
     }
 
@@ -570,16 +572,18 @@ impl PathData {
             #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: prev.ack_timestamp_builder.clone(),
             congested: prev.congested,
+            config: prev.config.clone(),
         }
     }
 
     /// Resets RTT, congestion control and MTU states.
     ///
     /// This is useful when it is known the underlying path has changed.
-    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig, path_id: PathId) {
-        self.rtt = RttEstimator::new(config.initial_rtt);
-        self.congestion = CongestionType::new(config, now, path_id);
-        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+    pub(super) fn reset(&mut self, now: Instant, path_id: PathId) {
+        self.rtt = RttEstimator::new(self.config.initial_rtt);
+        self.congestion = CongestionType::new(&self.config, now, path_id);
+        self.mtud
+            .reset(self.config.get_initial_mtu(), self.config.min_mtu);
     }
 
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
@@ -858,7 +862,7 @@ impl DerefMut for CongestionType {
 }
 
 impl CongestionType {
-    fn new(config: &TransportConfig, now: Instant, path_id: PathId) -> Self {
+    fn new(config: &PathConfig, now: Instant, path_id: PathId) -> Self {
         let congestion = config.congestion_controller_factory.clone().build_for_path(
             now,
             config.get_initial_mtu(),

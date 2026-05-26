@@ -133,12 +133,18 @@ impl<'a> DatagramBuilder<'a> {
     }
 
     /// Accumulate epoch-specific padding requirements before starting a packet.
-    pub(super) fn epoch_pad(&mut self, epoch: Epoch, ack_eliciting: bool, conn: &Connection) {
+    pub(super) fn epoch_pad(
+        &mut self,
+        epoch: Epoch,
+        path_id: PathId,
+        ack_eliciting: bool,
+        conn: &Connection,
+    ) {
         match epoch {
             Epoch::Initial if conn.side.is_client() || ack_eliciting => {
                 self.pad |= PadDatagram::ToMinMtu;
             }
-            Epoch::Data if conn.config.pad_to_mtu => {
+            Epoch::Data if conn.path_data(path_id).config.pad_to_mtu => {
                 self.pad |= PadDatagram::ToSegmentSize;
             }
             _ => {}

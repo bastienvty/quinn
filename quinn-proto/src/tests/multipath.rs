@@ -301,7 +301,7 @@ fn paths_blocked() {
     let remote = pair.server.addr;
     assert_matches!(
         pair.client_conn_mut(client_ch)
-            .open_path(local, remote, Instant::now()),
+            .open_path(Instant::now(), local, remote, None),
         Err(PathError::MaxPathIdReached(MaxPathIdError::Both))
     );
     pair.drive();
@@ -328,7 +328,7 @@ fn paths_blocked() {
     let client_conn = pair.client_conn_mut(client_ch);
     client_conn.set_max_path_id(Instant::now(), PathId(1));
     assert_matches!(
-        client_conn.open_path(local, remote, Instant::now()),
+        client_conn.open_path(Instant::now(), local, remote, None),
         Err(PathError::MaxPathIdReached(MaxPathIdError::Remote))
     );
     pair.drive();
@@ -364,9 +364,9 @@ fn paths_blocked() {
     pair.drive();
 
     let client_conn = pair.client_conn_mut(client_ch);
-    assert!(client_conn.open_path(local, remote, now).is_ok());
+    assert!(client_conn.open_path(now, local, remote, None).is_ok());
     assert_matches!(
-        client_conn.open_path(local, remote, now),
+        client_conn.open_path(now, local, remote, None),
         Err(PathError::MaxPathIdReached(MaxPathIdError::Local))
     );
     pair.drive();
@@ -405,7 +405,7 @@ fn path_cids_blocked() {
     let remote = pair.server.addr;
     assert_matches!(
         pair.client_conn_mut(client_ch)
-            .open_path(local, remote, Instant::now()),
+            .open_path(Instant::now(), local, remote, None),
         Err(PathError::RemoteCidsExhausted)
     );
     pair.drive();
@@ -657,7 +657,7 @@ fn open_path() {
     let server_addr = pair.server.addr;
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     let client_conn = pair.client_conn_mut(client_ch);
@@ -692,7 +692,7 @@ fn path_validation_failure() {
     let client_addr = pair.client.addr;
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, wrong_server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, wrong_server_addr, None)
         .unwrap();
 
     pair.drive();
@@ -718,7 +718,7 @@ fn path_abandon_unconfirmed() {
     let server_addr = pair.server.addr;
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -758,7 +758,7 @@ fn close_path() {
     let server_addr = pair.server.addr;
     let path_one = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -804,7 +804,7 @@ fn close_path_stops_pinned_stream() {
     let server_addr = pair.server.addr;
     let path_one = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -895,7 +895,7 @@ fn stateless_reset_token() {
     let server_addr = pair.server.addr;
     let path_id_1 = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -935,7 +935,7 @@ fn paths_available_backup() {
     let server_addr = pair.server.addr;
     let client_conn = pair.client_conn_mut(client_ch);
     let _path_one = client_conn
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -1005,7 +1005,7 @@ fn key_update() {
     let server_addr = pair.server.addr;
     let client_conn = pair.client_conn_mut(client_ch);
     let add_path = client_conn
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -1146,7 +1146,7 @@ fn zero_rtt() {
     let server_addr = pair.server.addr;
     let _path_one = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1248,7 +1248,7 @@ fn zero_rtt() {
     let now = pair.time;
     let add_path = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, now)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -1278,7 +1278,7 @@ fn datagram_send_on_path() {
     // Open and validate a second path
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(client_addr, server_addr, Instant::now())
+        .open_path(Instant::now(), client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}

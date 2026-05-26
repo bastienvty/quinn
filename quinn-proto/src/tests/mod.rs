@@ -3371,9 +3371,12 @@ fn pad_to_mtu() {
     let client_config = {
         let mut c_config = client_config();
         let t_config = TransportConfig {
-            initial_mtu: MTU,
-            mtu_discovery_config: None,
-            pad_to_mtu: true,
+            path_config: PathConfig {
+                initial_mtu: MTU,
+                mtu_discovery_config: None,
+                pad_to_mtu: true,
+                ..PathConfig::default()
+            },
             ..TransportConfig::default()
         };
         c_config.transport_config(t_config.into());

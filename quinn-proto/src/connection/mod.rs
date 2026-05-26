@@ -15,7 +15,7 @@ use crate::{
     TransportErrorCode, VarInt,
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
-    config::{ServerConfig, TransportConfig},
+    config::{PathConfig, ServerConfig, TransportConfig},
     congestion::Controller,
     crypto::{self, KeyPair, Keys, PacketKey},
     frame::{self, Ack, ApplicationClose, Close, ConnectionClose, Crypto, MaybeFrame, PathStatus},
@@ -277,7 +277,7 @@ impl Connection {
             None,
             0,
             now,
-            &config,
+            config.path_config.clone(),
             initial_path_id,
         );
         let initial_space = PacketSpace {
@@ -420,6 +420,7 @@ impl Connection {
         local: SocketAddr,
         remote: SocketAddr,
         now: Instant,
+        config: Option<PathConfig>,
         pn: Option<u64>,
     ) {
         if let Some(path) = self
@@ -437,7 +438,7 @@ impl Connection {
                 Some(peer_max_udp_payload_size),
                 path.migration_counter,
                 now,
-                &self.config,
+                config.unwrap_or(self.config.path_config.clone()),
                 path_id,
             );
             #[cfg(feature = "recv-ts")]
@@ -1113,12 +1114,21 @@ impl Connection {
         self.path(path_id)?.dscp.or(self.dscp)
     }
 
-    /// Opens a new path
+    /// Open a new network path to `remote` from `local`
+    ///
+    /// Establishes another concurrent path on a multipath QUIC connection. When `config` is
+    /// provided it acts as a per-path override for this path only. Otherwise the path
+    /// inherits the connection's default [`PathConfig`] from the [`TransportConfig`].
+    ///
+    /// Returns the [`PathId`] assigned to the new path, which starts in a pending state
+    /// until address validation against `remote` completes. Requires the multipath extension
+    /// to have been negotiated with the peer and may only be called on the client side.
     pub fn open_path(
         &mut self,
+        now: Instant,
         local: SocketAddr,
         remote: SocketAddr,
-        now: Instant,
+        config: Option<PathConfig>,
     ) -> Result<PathId, PathError> {
         if !self.multipath_negotiated() {
             return Err(PathError::MultipathNotNegotiated);
@@ -1176,7 +1186,7 @@ impl Connection {
             return Err(PathError::RemoteCidsExhausted);
         }
 
-        self.ensure_path(path_id, local, remote, now, None);
+        self.ensure_path(path_id, local, remote, now, config, None);
 
         Ok(path_id)
     }
@@ -1342,7 +1352,25 @@ impl Connection {
             .get_mut(path_id)
             .and_then(|path| path.data.active_mut())
         {
-            data.reset(now, &self.config, path_id);
+            data.reset(now, path_id);
+        }
+    }
+
+    /// Apply a new [`PathConfig`] to an existing path and restart its path-specific subsystems
+    ///
+    /// Replaces the [`PathConfig`] currently associated with `path_id` and resets the
+    /// congestion controller, round-trip estimator, and MTU discovery using the new values.
+    /// Future calls to [`Self::path_changed`] will also use this configuration.
+    ///
+    /// Has no effect if `path_id` refers to an unknown path or one that is not yet active.
+    pub fn reconfigure_path(&mut self, now: Instant, path_id: PathId, config: PathConfig) {
+        if let Some(data) = self
+            .paths
+            .get_mut(path_id)
+            .and_then(|path| path.data.active_mut())
+        {
+            data.config = config;
+            data.reset(now, path_id);
         }
     }
 
@@ -2733,7 +2761,9 @@ impl Connection {
 
                         // Create a new path if this is the first packet from a client and if its path ID is higher than 0
                         if self.side().is_server() && !self.abandoned_paths.contains(&path_id) {
-                            self.ensure_path(path_id, local, remote, now, number);
+                            // Server cannot "guess" the config of the path opened by the client, this is a local-scoped
+                            // decision. It will use the default `PathConfig`
+                            self.ensure_path(path_id, local, remote, now, None, number);
                         }
 
                         if self.path(path_id).is_some() {
@@ -3893,7 +3923,7 @@ impl Connection {
                 Some(peer_max_udp_payload_size),
                 generation,
                 now,
-                &self.config,
+                data.config.clone(),
                 path_id,
             )
         };

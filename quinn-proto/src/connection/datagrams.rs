@@ -48,6 +48,12 @@ impl Datagrams<'_> {
         if self.conn.datagrams.outgoing.get(path_id).is_none() {
             return Err(SendDatagramError::PathNotFound);
         }
+        let size = self
+            .conn
+            .path(path_id)
+            .ok_or(SendDatagramError::PathNotFound)?
+            .config
+            .datagram_send_buffer_size;
         let max = self
             .max_size(Some(path_id))
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
@@ -56,16 +62,24 @@ impl Datagrams<'_> {
         }
         let outgoing = self.conn.datagrams.outgoing.get_mut(path_id).unwrap();
         if drop {
-            // TODO(@bastienvty): drop beyond the current path may need to be considered as well if total size is reached too
-            while outgoing.total > self.conn.config.datagram_send_buffer_size {
+            // TODO(@bastienvty): if this path's queue empties while the connection-wide
+            // total is still over cap (because other paths have data), we fall through
+            // and enqueue anyway, briefly exceeding the cap by one datagram. Fixing this
+            // needs a cross-path drop policy (e.g. oldest-first across all queues).
+            while !outgoing.queue.is_empty()
+                && (outgoing.total > size
+                    || self.conn.datagrams.outgoing_total
+                        > self.conn.config.datagram_send_buffer_size)
+            {
                 let prev = outgoing
                     .pop_front()
                     .expect("datagrams.outgoing_total desynchronized");
                 trace!(len = prev.data.len(), "dropping outgoing datagram");
                 self.conn.datagrams.outgoing_total -= prev.data.len();
             }
-        } else if self.conn.datagrams.outgoing_total + data.len()
-            > self.conn.config.datagram_send_buffer_size
+        } else if outgoing.total + data.len() > size
+            || self.conn.datagrams.outgoing_total + data.len()
+                > self.conn.config.datagram_send_buffer_size
         {
             self.conn.datagrams.send_blocked = true;
             return Err(SendDatagramError::Blocked(data));
@@ -115,8 +129,6 @@ impl Datagrams<'_> {
     /// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
     /// guaranteed not to cause older datagrams to be dropped.
     pub fn send_buffer_space(&self) -> usize {
-        // TODO(@bastienvty): this is wrong. we cannot use the same config field as `send_path_buffer_space`,
-        // we should add another one (same issue as other TODO in this file)
         self.conn
             .config
             .datagram_send_buffer_size
@@ -127,14 +139,15 @@ impl Datagrams<'_> {
     ///
     /// When greater than zero, [`send_on_path`](Self::send_on_path)ing a datagram of at most this
     /// size on the specified path is guaranteed not to cause older datagrams on that path to be
-    /// dropped. Returns `None` if the path does not exist.
+    /// dropped. Returns `None` if the path does not exist or is not yet active.
     pub fn send_path_buffer_space(&self, path_id: PathId) -> Option<usize> {
-        self.conn.datagrams.outgoing.get(path_id).map(|q| {
-            self.conn
-                .config
+        let path = self.conn.path(path_id)?;
+        let queue = self.conn.datagrams.outgoing.get(path_id)?;
+        Some(
+            path.config
                 .datagram_send_buffer_size
-                .saturating_sub(q.total)
-        })
+                .saturating_sub(queue.total),
+        )
     }
 }
 

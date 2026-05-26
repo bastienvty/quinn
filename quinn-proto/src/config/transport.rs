@@ -12,6 +12,8 @@ use crate::{
     congestion, connection::qlog::QlogSink, scheduler,
 };
 
+const DEFAULT_DATAGRAM_SEND_BUFFER_SIZE: usize = 1024 * 1024;
+
 /// Parameters governing the core QUIC state machine
 ///
 /// Default values should be suitable for most internet applications. Applications protocols which
@@ -35,11 +37,6 @@ pub struct TransportConfig {
 
     pub(crate) packet_threshold: u32,
     pub(crate) time_threshold: f32,
-    pub(crate) initial_rtt: Duration,
-    pub(crate) initial_mtu: u16,
-    pub(crate) min_mtu: u16,
-    pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
-    pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
 
     pub(crate) persistent_congestion_threshold: u32,
@@ -47,12 +44,10 @@ pub struct TransportConfig {
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
+    /// Total size of datagrams that can be buffered, at the connection level.
     pub(crate) datagram_send_buffer_size: usize,
-    // pub(crate) datagram_send_buffer_size_per_path: usize, // TODO
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
-
-    pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
 
     pub(crate) enable_segmentation_offload: bool,
 
@@ -60,6 +55,13 @@ pub struct TransportConfig {
 
     pub(crate) max_additional_paths: Option<PathId>,
     pub(crate) packet_scheduler: Option<Arc<dyn scheduler::PacketSchedulerFactory + Send + Sync>>,
+
+    /// Default [`PathConfig`] inherited by every path opened on the connection
+    ///
+    /// The mirrored setters (e.g. [`Self::initial_mtu`], [`Self::congestion_controller_factory`])
+    /// write through to this field. Each path clones it into its own storage at creation, so
+    /// changes here only affect paths created afterwards.
+    pub(crate) path_config: PathConfig,
 }
 
 impl TransportConfig {
@@ -171,66 +173,36 @@ impl TransportConfig {
         self
     }
 
-    /// The RTT used before an RTT sample is taken
+    /// The RTT used before an RTT sample is taken on the default [`PathConfig`].
     pub fn initial_rtt(&mut self, value: Duration) -> &mut Self {
-        self.initial_rtt = value;
+        self.path_config.initial_rtt(value);
         self
     }
 
     /// The initial value to be used as the maximum UDP payload size before running MTU discovery
-    /// (see [`TransportConfig::mtu_discovery_config`]).
-    ///
-    /// Must be at least 1200, which is the default, and known to be safe for typical internet
-    /// applications. Larger values are more efficient, but increase the risk of packet loss due to
-    /// exceeding the network path's IP MTU. If the provided value is higher than what the network
-    /// path actually supports, packet loss will eventually trigger black hole detection and bring
-    /// it down to [`TransportConfig::min_mtu`].
+    /// on the default [`PathConfig`] (see [`Self::mtu_discovery_config`]).
     pub fn initial_mtu(&mut self, value: u16) -> &mut Self {
-        self.initial_mtu = value.max(INITIAL_MTU);
+        self.path_config.initial_mtu(value);
         self
     }
 
-    pub(crate) fn get_initial_mtu(&self) -> u16 {
-        self.initial_mtu.max(self.min_mtu)
-    }
-
-    /// The maximum UDP payload size guaranteed to be supported by the network.
-    ///
-    /// Must be at least 1200, which is the default, and lower than or equal to
-    /// [`TransportConfig::initial_mtu`].
-    ///
-    /// Real-world MTUs can vary according to ISP, VPN, and properties of intermediate network links
-    /// outside of either endpoint's control. Extreme care should be used when raising this value
-    /// outside of private networks where these factors are fully controlled. If the provided value
-    /// is higher than what the network path actually supports, the result will be unpredictable and
-    /// catastrophic packet loss, without a possibility of repair. Prefer
-    /// [`TransportConfig::initial_mtu`] together with
-    /// [`TransportConfig::mtu_discovery_config`] to set a maximum UDP payload size that robustly
-    /// adapts to the network.
+    /// The maximum UDP payload size guaranteed to be supported by the network on the default
+    /// [`PathConfig`].
     pub fn min_mtu(&mut self, value: u16) -> &mut Self {
-        self.min_mtu = value.max(INITIAL_MTU);
+        self.path_config.min_mtu(value);
         self
     }
 
-    /// Specifies the MTU discovery config (see [`MtuDiscoveryConfig`] for details).
-    ///
+    /// MTU discovery config on the default [`PathConfig`] (see [`MtuDiscoveryConfig`] for details).
     /// Enabled by default.
     pub fn mtu_discovery_config(&mut self, value: Option<MtuDiscoveryConfig>) -> &mut Self {
-        self.mtu_discovery_config = value;
+        self.path_config.mtu_discovery_config(value);
         self
     }
 
-    /// Pad UDP datagrams carrying application data to current maximum UDP payload size
-    ///
-    /// Disabled by default. UDP datagrams containing loss probes are exempt from padding.
-    ///
-    /// Enabling this helps mitigate traffic analysis by network observers, but it increases
-    /// bandwidth usage. Without this mitigation precise plain text size of application datagrams as
-    /// well as the total size of stream write bursts can be inferred by observers under certain
-    /// conditions. This analysis requires either an uncongested connection or application datagrams
-    /// too large to be coalesced.
+    /// Whether to pad application data UDP datagrams to MTU on the default [`PathConfig`].
     pub fn pad_to_mtu(&mut self, value: bool) -> &mut Self {
-        self.pad_to_mtu = value;
+        self.path_config.pad_to_mtu(value);
         self
     }
 
@@ -291,13 +263,12 @@ impl TransportConfig {
         self
     }
 
-    // TODO(@bastienvty): Is this relevant to look into for multipath (per-path)?
-    /// Maximum number of outgoing application datagram bytes to buffer
+    /// Connection-wide cap on outgoing application datagram bytes buffered across all paths
     ///
-    /// While datagrams are sent ASAP, it is possible for an application to generate data faster
-    /// than the link, or even the underlying hardware, can transmit them. This limits the amount of
-    /// memory that may be consumed in that case. When the send buffer is full and a new datagram is
-    /// sent, older datagrams are dropped until sufficient space is available.
+    /// Complements the per-path [`PathConfig::datagram_send_buffer_size`] by bounding total memory
+    /// use even when many paths buffer simultaneously. The default matches a single per-path
+    /// budget, so enabling multipath without raising this cap prevents more paths from filling
+    /// their own queues entirely.
     pub fn datagram_send_buffer_size(&mut self, value: usize) -> &mut Self {
         self.datagram_send_buffer_size = value;
         self
@@ -313,7 +284,7 @@ impl TransportConfig {
         self
     }
 
-    /// How to construct new `congestion::Controller`s
+    /// How to construct new `congestion::Controller`s on the default [`PathConfig`].
     ///
     /// Typically the refcounted configuration of a `congestion::Controller`,
     /// e.g. a `congestion::NewRenoConfig`.
@@ -328,7 +299,7 @@ impl TransportConfig {
         &mut self,
         factory: Arc<dyn congestion::ControllerFactory + Send + Sync + 'static>,
     ) -> &mut Self {
-        self.congestion_controller_factory = factory;
+        self.path_config.congestion_controller_factory(factory);
         self
     }
 
@@ -390,6 +361,18 @@ impl TransportConfig {
         self.packet_scheduler = Some(factory);
         self
     }
+
+    /// Replaces the default [`PathConfig`] carried by this [`TransportConfig`]
+    ///
+    /// Takes effect for connections subsequently built from this [`TransportConfig`]. Existing
+    /// connections keep the [`PathConfig`] they were built with. To change settings on a live
+    /// path, use [`Connection::reconfigure_path`].
+    ///
+    /// [`Connection::reconfigure_path`]: crate::Connection::reconfigure_path
+    pub fn path_config(&mut self, config: PathConfig) -> &mut Self {
+        self.path_config = config;
+        self
+    }
 }
 
 impl Default for TransportConfig {
@@ -412,11 +395,6 @@ impl Default for TransportConfig {
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
-            initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
-            initial_mtu: INITIAL_MTU,
-            min_mtu: INITIAL_MTU,
-            mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
-            pad_to_mtu: false,
             ack_frequency_config: None,
 
             persistent_congestion_threshold: 3,
@@ -424,11 +402,9 @@ impl Default for TransportConfig {
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
-            datagram_send_buffer_size: 1024 * 1024,
+            datagram_send_buffer_size: DEFAULT_DATAGRAM_SEND_BUFFER_SIZE,
             #[cfg(test)]
             deterministic_packet_numbers: false,
-
-            congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
 
             enable_segmentation_offload: true,
 
@@ -436,6 +412,7 @@ impl Default for TransportConfig {
 
             max_additional_paths: None,
             packet_scheduler: None,
+            path_config: PathConfig::default(),
         }
     }
 }
@@ -452,11 +429,6 @@ impl fmt::Debug for TransportConfig {
             send_fairness,
             packet_threshold,
             time_threshold,
-            initial_rtt,
-            initial_mtu,
-            min_mtu,
-            mtu_discovery_config,
-            pad_to_mtu,
             ack_frequency_config,
             persistent_congestion_threshold,
             keep_alive_interval,
@@ -466,11 +438,11 @@ impl fmt::Debug for TransportConfig {
             datagram_send_buffer_size,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
-            congestion_controller_factory: _,
             enable_segmentation_offload,
             qlog_sink,
             max_additional_paths,
             packet_scheduler,
+            path_config: initial_path_config,
         } = self;
         let mut s = fmt.debug_struct("TransportConfig");
 
@@ -483,11 +455,6 @@ impl fmt::Debug for TransportConfig {
             .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)
-            .field("initial_rtt", initial_rtt)
-            .field("initial_mtu", initial_mtu)
-            .field("min_mtu", min_mtu)
-            .field("mtu_discovery_config", mtu_discovery_config)
-            .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)
             .field(
                 "persistent_congestion_threshold",
@@ -504,10 +471,174 @@ impl fmt::Debug for TransportConfig {
                 "max_additional_paths",
                 &max_additional_paths.map(|x| x.to_string()),
             )
-            .field("packet_scheduler", &packet_scheduler);
+            .field("packet_scheduler", &packet_scheduler)
+            .field("path_config", initial_path_config);
         if cfg!(feature = "qlog") {
             s.field("qlog_stream", &qlog_sink.is_enabled());
         }
+
+        s.finish_non_exhaustive()
+    }
+}
+
+/// Parameters governing a single network path within a QUIC connection
+///
+/// A `PathConfig` applies at two levels:
+///
+/// - As the connection-wide default, configured through the mirrored setters on
+///   [`TransportConfig`] (e.g. [`TransportConfig::initial_mtu`],
+///   [`TransportConfig::congestion_controller_factory`]). Every path the connection
+///   opens without an explicit override inherits these values.
+/// - As a per-path override supplied to [`Connection::open_path`] when opening a new
+///   path, or to [`Connection::reconfigure_path`] to replace the config of an
+///   existing path.
+///
+/// Default values are suitable for a typical internet path. See the individual setters
+/// for accepted ranges and trade-offs.
+///
+/// [`Connection::open_path`]: crate::Connection::open_path
+/// [`Connection::reconfigure_path`]: crate::Connection::reconfigure_path
+#[derive(Clone)]
+pub struct PathConfig {
+    pub(crate) initial_rtt: Duration,
+    pub(crate) initial_mtu: u16,
+    pub(crate) min_mtu: u16,
+    pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
+    pub(crate) pad_to_mtu: bool,
+    /// Total size of datagrams that can be buffered, at the path level.
+    pub(crate) datagram_send_buffer_size: usize,
+    pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
+}
+
+impl PathConfig {
+    /// The RTT estimate used on this path before the first RTT sample is collected.
+    pub fn initial_rtt(&mut self, value: Duration) -> &mut Self {
+        self.initial_rtt = value;
+        self
+    }
+
+    /// The initial maximum UDP payload size used on this path before MTU discovery runs
+    /// (see [`Self::mtu_discovery_config`]).
+    ///
+    /// Must be at least 1200, which is the default, and known to be safe for typical internet
+    /// applications. Larger values are more efficient, but increase the risk of packet loss due to
+    /// exceeding the path's IP MTU. If the provided value is higher than what the path actually
+    /// supports, packet loss will eventually trigger black hole detection and bring it down to
+    /// [`Self::min_mtu`].
+    pub fn initial_mtu(&mut self, value: u16) -> &mut Self {
+        self.initial_mtu = value.max(INITIAL_MTU);
+        self
+    }
+
+    pub(crate) fn get_initial_mtu(&self) -> u16 {
+        self.initial_mtu.max(self.min_mtu)
+    }
+
+    /// The maximum UDP payload size guaranteed to be supported on this path.
+    ///
+    /// Must be at least 1200, which is the default, and lower than or equal to
+    /// [`Self::initial_mtu`].
+    ///
+    /// Real-world MTUs can vary according to ISP, VPN, and properties of intermediate network links
+    /// outside of either endpoint's control. Extreme care should be used when raising this value
+    /// outside of private networks where these factors are fully controlled. If the provided value
+    /// is higher than what the path actually supports, the result will be unpredictable and
+    /// catastrophic packet loss, without a possibility of repair. Prefer [`Self::initial_mtu`]
+    /// together with [`Self::mtu_discovery_config`] to set a maximum UDP payload size that robustly
+    /// adapts to the path.
+    pub fn min_mtu(&mut self, value: u16) -> &mut Self {
+        self.min_mtu = value.max(INITIAL_MTU);
+        self
+    }
+
+    /// Specifies the MTU discovery config for this path (see [`MtuDiscoveryConfig`] for details).
+    ///
+    /// Enabled by default.
+    pub fn mtu_discovery_config(&mut self, value: Option<MtuDiscoveryConfig>) -> &mut Self {
+        self.mtu_discovery_config = value;
+        self
+    }
+
+    /// Pad UDP datagrams carrying application data on this path to the current maximum UDP
+    /// payload size
+    ///
+    /// Disabled by default. UDP datagrams containing loss probes are exempt from padding.
+    ///
+    /// Enabling this helps mitigate traffic analysis by network observers, but it increases
+    /// bandwidth usage. Without this mitigation precise plain text size of application datagrams as
+    /// well as the total size of stream write bursts can be inferred by observers under certain
+    /// conditions. This analysis requires either an uncongested connection or application datagrams
+    /// too large to be coalesced.
+    pub fn pad_to_mtu(&mut self, value: bool) -> &mut Self {
+        self.pad_to_mtu = value;
+        self
+    }
+
+    /// Maximum number of outgoing application datagram bytes to buffer
+    ///
+    /// While datagrams are sent ASAP, it is possible for an application to generate data faster
+    /// than the link, or even the underlying hardware, can transmit them. This limits the amount of
+    /// memory that may be consumed in that case. When the send buffer is full and a new datagram is
+    /// sent, older datagrams are dropped until sufficient space is available.
+    pub fn datagram_send_buffer_size(&mut self, value: usize) -> &mut Self {
+        self.datagram_send_buffer_size = value;
+        self
+    }
+
+    /// How to construct the `congestion::Controller` used on this path.
+    ///
+    /// Typically the refcounted configuration of a `congestion::Controller`,
+    /// e.g. a `congestion::NewRenoConfig`.
+    ///
+    /// # Example
+    /// ```
+    /// # use quinn_proto::*; use std::sync::Arc;
+    /// let mut config = PathConfig::default();
+    /// config.congestion_controller_factory(Arc::new(congestion::NewRenoConfig::default()));
+    /// ```
+    pub fn congestion_controller_factory(
+        &mut self,
+        factory: Arc<dyn congestion::ControllerFactory + Send + Sync + 'static>,
+    ) -> &mut Self {
+        self.congestion_controller_factory = factory;
+        self
+    }
+}
+
+impl Default for PathConfig {
+    fn default() -> Self {
+        Self {
+            initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
+            initial_mtu: INITIAL_MTU,
+            min_mtu: INITIAL_MTU,
+            mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
+            pad_to_mtu: false,
+            datagram_send_buffer_size: DEFAULT_DATAGRAM_SEND_BUFFER_SIZE,
+            congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
+        }
+    }
+}
+
+impl fmt::Debug for PathConfig {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            initial_rtt,
+            initial_mtu,
+            min_mtu,
+            mtu_discovery_config,
+            pad_to_mtu,
+            datagram_send_buffer_size,
+            congestion_controller_factory: _,
+        } = self;
+        let mut s = fmt.debug_struct("PathConfig");
+
+        // congestion_controller_factory not debug
+        s.field("initial_rtt", initial_rtt)
+            .field("initial_mtu", initial_mtu)
+            .field("min_mtu", min_mtu)
+            .field("mtu_discovery_config", mtu_discovery_config)
+            .field("pad_to_mtu", pad_to_mtu)
+            .field("datagram_send_buffer_size", datagram_send_buffer_size);
 
         s.finish_non_exhaustive()
     }

@@ -150,7 +150,7 @@ async fn run(options: Opt) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(10)).await;
     let mut paths: Vec<quinn::Path> = Vec::new();
     for path in additional_paths {
-        paths.push(conn.open_path(*path, second_remote)?.await?);
+        paths.push(conn.open_path(*path, second_remote, None)?.await?);
     }
     let (mut send, mut recv) = conn
         .open_bi()
