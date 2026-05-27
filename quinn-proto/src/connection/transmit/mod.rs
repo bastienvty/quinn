@@ -141,6 +141,7 @@ impl<'a> Transmitter<'a> {
 
         // If no packet scheduler is configured, it was not set correctly,
         // fall back to using the initial path
+        let side = self.conn.side();
         let scheduler = self.conn.packet_scheduler.as_mut()?;
 
         // Preferring available over backup
@@ -161,8 +162,14 @@ impl<'a> Transmitter<'a> {
             .filter_map(|(id, p)| Some((id, p.data.active()?)))
         {
             if !self.conn.abandoned_paths.contains(&path_id) && path.validated {
-                let status = path.path_status.effective_status();
-                let is_available = matches!(status, PathStatusType::Available);
+                let is_available = matches!(
+                    path.path_status.effective_status(side),
+                    PathStatusType::Available
+                );
+
+                if has_available && !is_available {
+                    continue;
+                }
 
                 let cwnd = path.congestion.window();
                 let in_flight = path.in_flight.bytes;
@@ -377,10 +384,9 @@ impl<'a> Transmitter<'a> {
         };
         let epoch = Epoch::Data;
 
-        let has_available_path = self
-            .conn
-            .active_paths()
-            .any(|(_, d)| d.path_status.effective_status() == PathStatusType::Available);
+        let has_available_path = self.conn.active_paths().any(|(_, d)| {
+            d.path_status.effective_status(self.conn.side()) == PathStatusType::Available
+        });
 
         let mut builder = DatagramBuilder::new(
             buf,
@@ -401,7 +407,11 @@ impl<'a> Transmitter<'a> {
 
         // Is the path backup when available paths exist?
         let is_backup = has_available_path
-            && self.conn.path_data(path_id).path_status.effective_status()
+            && self
+                .conn
+                .path_data(path_id)
+                .path_status
+                .effective_status(self.conn.side())
                 == PathStatusType::Backup;
 
         loop {

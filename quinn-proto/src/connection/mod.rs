@@ -725,7 +725,8 @@ impl Connection {
                         let path_id = self
                             .active_paths()
                             .find(|(_, p)| {
-                                p.path_status.effective_status() == PathStatusType::Available
+                                p.path_status.effective_status(self.side())
+                                    == PathStatusType::Available
                             })
                             .or_else(|| self.active_paths().next())
                             .map(|(id, _)| id)
@@ -2335,7 +2336,7 @@ impl Connection {
             return;
         }
         let deadline = self.path(path_id).and_then(|p| {
-            if p.path_status.effective_status() == PathStatusType::Backup {
+            if p.path_status.effective_status(self.side()) == PathStatusType::Backup {
                 return None;
             }
             p.config.max_idle_timeout
