@@ -12,14 +12,14 @@ use thiserror::Error;
 use tracing::trace;
 
 use super::{
-    delivery_rate,
+    ConnectionError, PathStats, RateSampler, Side, delivery_rate,
     mtud::MtuDiscovery,
     pacing::Pacer,
     spaces::{PacketNumberSpace, SentPacket},
 };
 use crate::{
-    ConnectionError, ConnectionId, Duration, FourTuple, Instant, PathConfig, PathStats,
-    RateSampler, TIMER_GRANULARITY, TransportErrorCode, VarInt,
+    ConnectionId, Duration, FourTuple, Instant, PathConfig, TIMER_GRANULARITY, TransportErrorCode,
+    VarInt,
     cid_queue::CidQueue,
     coding, congestion,
     frame::{PathStatus, Status},
@@ -116,6 +116,10 @@ pub(super) struct PathState {
     pub(super) prev: Option<(ConnectionId, PathData)>,
     /// Whether the most recently received packet had an ECN codepoint set for this path
     pub(super) receiving_ecn: bool,
+    /// Whether this path's idle timer should be reset the next time an ack-eliciting packet is sent on it
+    ///
+    /// Set when a packet is received and processed on this path, then taken when the next
+    /// ack-eliciting packet is sent, so the timer restarts at most once per received packet.
     pub(super) permit_idle_reset: bool,
     /// Incremented every time we see a new path
     ///
@@ -1229,13 +1233,15 @@ impl PathStatusState {
         seq
     }
 
-    pub(super) fn effective_status(&self) -> PathStatusType {
-        match (self.local_status, self.remote_status) {
-            (PathStatusType::Available, _) => PathStatusType::Available,
-            (PathStatusType::Backup, Some((_, PathStatusType::Available))) => {
-                PathStatusType::Available
-            }
-            (PathStatusType::Backup, _) => PathStatusType::Backup,
+    /// Path status that governs scheduling, resolved for the given [`Side`]
+    ///
+    /// In multipath QUIC the client owns each path's status. A client therefore reports its own
+    /// local status, while a server reports the [`PathStatusType`] the client last advertised in a
+    /// path status frame, falling back to the local default until one arrives.
+    pub(super) fn effective_status(&self, side: Side) -> PathStatusType {
+        match side {
+            Side::Client => self.local_status,
+            Side::Server => self.remote_status().unwrap_or(self.local_status),
         }
     }
 }
