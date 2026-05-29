@@ -90,11 +90,10 @@ impl Path {
     ///
     /// Returns the previous status on success.
     pub fn set_status(&self, status: PathStatusType) -> Result<PathStatusType, ClosePathError> {
-        self.conn
-            .state
-            .lock("set_path_status")
-            .inner
-            .set_path_status(self.id, status)
+        let mut state = self.conn.state.lock("set_path_status");
+        let status = state.inner.set_path_status(self.id, status);
+        state.wake();
+        status
     }
 
     /// The current remote [`PathStatusType`] of this path.
@@ -108,11 +107,12 @@ impl Path {
 
     /// Request that a PING frame be sent on this path
     pub fn ping(&self) {
-        self.conn
-            .state
-            .lock("ping_path")
-            .inner
-            .ping_on_path(self.id);
+        let mut state = self.conn.state.lock("ping_path");
+        if state.error.is_some() {
+            return;
+        }
+        state.inner.ping_on_path(self.id);
+        state.wake();
     }
 
     /// The DSCP value of this path, if any
