@@ -1045,10 +1045,8 @@ impl<'a> Transmitter<'a> {
         }
 
         // ACK
-        if !path_exclusive_only {
-            if pns.pending_acks.can_send() {
-                self.populate_acks(now, path_id, epoch, builder, &mut stats);
-            }
+        if pns.pending_acks.can_send() {
+            self.populate_acks(now, path_id, epoch, builder, &mut stats);
         }
         let rtt = self
             .conn
@@ -1567,10 +1565,12 @@ impl<'a> Transmitter<'a> {
         }
         let mut can_send = {
             let pns = path.pns(epoch);
-            let path_exclusive = pns.ping_pending || pns.immediate_ack_pending;
+            let acks = pns.pending_acks.can_send();
+            // acks are path-exclusive and need to be send regardless of their status
+            let path_exclusive = pns.ping_pending || pns.immediate_ack_pending || acks;
 
             SendableFrames {
-                acks: pns.pending_acks.can_send(),
+                acks,
                 other: !is_backup && !self.conn.spaces[epoch].pending.is_empty(&self.conn.streams)
                     || path_exclusive,
                 path_exclusive,
