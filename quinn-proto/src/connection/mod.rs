@@ -54,8 +54,7 @@ use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
 pub use paths::{
-    ClosePathError, IntoPathId, MaxPathIdError, PathError, PathEvent, PathId, PathStatusType,
-    RttEstimator,
+    ClosePathError, MaxPathIdError, PathError, PathEvent, PathId, PathStatusType, RttEstimator,
 };
 use paths::{PathData, PathDataState, PathMap, PathSpace, PathState};
 
@@ -1292,6 +1291,16 @@ impl Connection {
         self.active_paths().map(|(id, _)| id)
     }
 
+    /// Resolve a path identifier against the active paths, returning its [`PathId`] if present
+    ///
+    /// Accepts a raw `u32` or an existing [`PathId`]. Returns `None` when no such path is active.
+    /// This is the only way a [`PathId`] is handed out, so one can never name a path that does
+    /// not exist.
+    pub fn path_id(&self, path: impl IntoPathId) -> Option<PathId> {
+        let id = PathId(path.as_raw());
+        self.paths.get(id).map(|_| id)
+    }
+
     /// The peer's UDP address for the given path
     ///
     /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if the path doesn't exist or was closed.
@@ -1447,7 +1456,8 @@ impl Connection {
     ///
     /// If multipath is not enabled or that the `path_id` given is lower than the current
     /// maximum, this will have no effect.
-    pub fn set_max_path_id(&mut self, now: Instant, path_id: PathId) {
+    pub fn set_max_path_id(&mut self, now: Instant, path_id: impl IntoPathId) {
+        let path_id = PathId(path_id.as_raw());
         if self.multipath_enabled() && path_id > self.local_max_path_id {
             let from = self
                 .local_max_path_id
@@ -4791,6 +4801,34 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
         (Some(VarInt(0)) | None, Some(y)) => Some(Duration::from_millis(y.0)),
         (Some(x), Some(VarInt(0)) | None) => Some(Duration::from_millis(x.0)),
         (Some(x), Some(y)) => Some(Duration::from_millis(cmp::min(x, y).0)),
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::PathId {}
+    impl Sealed for u32 {}
+}
+
+/// A value usable as a path identifier: a raw `u32`, or an existing [`PathId`]
+///
+/// This yields only the raw identifier number, never a [`PathId`]. The connection validates
+/// the number and issues the handle, so a [`PathId`] naming a path that does not exist can
+/// never be constructed outside this crate.
+pub trait IntoPathId: sealed::Sealed {
+    /// The raw path-identifier number
+    fn as_raw(&self) -> u32;
+}
+
+impl IntoPathId for PathId {
+    fn as_raw(&self) -> u32 {
+        self.0
+    }
+}
+
+impl IntoPathId for u32 {
+    fn as_raw(&self) -> u32 {
+        *self
     }
 }
 

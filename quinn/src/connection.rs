@@ -579,14 +579,11 @@ impl Connection {
     /// and `u32`. A `u32` that does not correspond to an active path yields
     /// [`PathError::NotFound`].
     pub fn path(&self, path_id: impl IntoPathId) -> Result<Path, PathError> {
-        let path_id = path_id.into_path_id();
         let state = self.0.state.lock("path");
         if let Some(ref e) = state.error {
             return Err(PathError::ConnectionLost(e.clone()));
         }
-        if !state.inner.paths().any(|p| p == path_id) {
-            return Err(PathError::NotFound);
-        }
+        let path_id = state.inner.path_id(path_id).ok_or(PathError::NotFound)?;
         drop(state);
         Ok(Path {
             id: path_id,
@@ -864,7 +861,7 @@ impl Connection {
     pub fn set_max_path_id(&self, path_id: impl IntoPathId) {
         let mut conn = self.0.state.lock("set_max_path_id");
         let now = conn.runtime.now();
-        conn.inner.set_max_path_id(now, path_id.into_path_id());
+        conn.inner.set_max_path_id(now, path_id);
         // May need to send MAX_PATH_ID to make progress
         conn.wake();
     }
