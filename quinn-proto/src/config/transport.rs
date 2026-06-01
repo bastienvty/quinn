@@ -335,7 +335,7 @@ impl TransportConfig {
     /// By specifying `0`, multipath is enabled but no additional paths are allowed for this
     /// endpoint. To open concurrent paths, a higher value must be specified.
     pub fn max_additional_paths(&mut self, value: impl IntoPathId) -> &mut Self {
-        self.max_additional_paths = Some(value.into_path_id());
+        self.max_additional_paths = Some(PathId(value.as_raw()));
         if self.packet_scheduler.is_none() {
             self.packet_scheduler = Some(Arc::new(scheduler::MinRTTSchedulerConfig));
         }

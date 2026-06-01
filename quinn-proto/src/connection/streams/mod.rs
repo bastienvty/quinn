@@ -8,7 +8,7 @@ use thiserror::Error;
 use tracing::trace;
 
 use super::spaces::Retransmits;
-use crate::{Dir, IntoPathId, StreamId, VarInt, frame};
+use crate::{Dir, IntoPathId, PathId, StreamId, VarInt, frame};
 
 mod recv;
 use recv::Recv;
@@ -409,7 +409,7 @@ impl<'a> SendStream<'a> {
         stream.allowed_paths.clear();
         stream
             .allowed_paths
-            .extend(paths.iter().map(|id| id.into_path_id()));
+            .extend(paths.iter().map(|id| PathId(id.as_raw())));
 
         // If the stream already has buffered data, eagerly enqueue it on the newly
         // allowed paths so it becomes schedulable there immediately. We use
@@ -429,7 +429,7 @@ impl<'a> SendStream<'a> {
                 });
             } else {
                 for path in paths.iter() {
-                    self.state.pending.get_mut(path.into_path_id()).map(|p| {
+                    self.state.pending.get_mut(PathId(path.as_raw())).map(|p| {
                         if !p.contains(self.id) {
                             p.push_pending(self.id, priority);
                         }
