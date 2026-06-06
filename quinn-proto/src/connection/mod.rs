@@ -3799,7 +3799,7 @@ impl Connection {
                     } else if !self.paths.contains_key(path_id) || next_sequence < cur_next_seq {
                         // next_seq is not 0 and we never sent CIDs for this path or it is
                         // lower than current value, this is an error, we ignore the frame
-                        break;
+                        continue;
                     } else {
                         // If the peer has at least one space for a new CID, we request the next CID.
                         // If he does not and did not retire CIDs before sending this frame, we ignore it.

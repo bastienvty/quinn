@@ -146,11 +146,14 @@ impl Endpoint {
                 }
             }
             ClosePath(path_id) => {
-                self.connections[ch].loc_cids.remove(&path_id);
-                self.index
-                    .connection_ids
-                    .retain(|_, (_, pid)| *pid != path_id);
-                self.index.connection_reset_tokens.clear(path_id);
+                if let Some(path_cids) = self.connections[ch].loc_cids.remove(&path_id) {
+                    for cid in path_cids.cids.values() {
+                        self.index.connection_ids.remove(cid);
+                    }
+                }
+                if let Some((remote, token)) = self.connections[ch].reset_tokens.remove(&path_id) {
+                    self.index.connection_reset_tokens.remove(remote, token);
+                }
             }
         }
         None
@@ -1404,12 +1407,5 @@ impl ResetTokenTable {
     fn get(&self, remote: SocketAddr, token: &[u8]) -> Option<&(ConnectionHandle, PathId)> {
         let token = ResetToken::from(<[u8; RESET_TOKEN_SIZE]>::try_from(token).ok()?);
         self.0.get(&remote)?.get(&token)
-    }
-
-    fn clear(&mut self, path_id: PathId) {
-        for (_, tokens) in self.0.iter_mut() {
-            tokens.retain(|_, (_, id)| *id != path_id);
-        }
-        self.0.retain(|_, tokens| !tokens.is_empty());
     }
 }
