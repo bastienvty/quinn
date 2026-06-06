@@ -7,7 +7,7 @@ use tracing::{debug, trace};
 use crate::{Duration, Instant, TransportError, shared::IssuedCid};
 
 /// Local connection ID management
-pub(super) struct CidState {
+pub(crate) struct CidState {
     /// Timestamp when issued cids should be retired
     retire_timestamp: VecDeque<CidTimestamp>,
     /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.

@@ -13,7 +13,7 @@ use crate::{ApplicationClose, ConnectionClose, ConnectionError, TransportError, 
 ///
 /// [`Connection`]: super::Connection
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(super) enum StateType {
+pub(crate) enum StateType {
     /// Before the handshake is *confirmed*.
     Handshake,
     /// Once the handshake is *confirmed*.
@@ -55,19 +55,19 @@ fn is_legal_transition(from: StateType, to: StateType) -> bool {
 
 #[allow(unreachable_pub)] // fuzzing only
 #[derive(Debug, Clone)]
-pub(super) struct Handshake {
+pub(crate) struct Handshake {
     /// Whether the remote CID has been set by the peer yet
     ///
     /// Always set for servers
-    pub(super) rem_cid_set: bool,
+    pub(crate) rem_cid_set: bool,
     /// Stateless retry token received in the first Initial by a server.
     ///
     /// Must be present in every Initial. Always empty for clients.
-    pub(super) expected_token: Bytes,
+    pub(crate) expected_token: Bytes,
     /// First cryptographic message
     ///
     /// Only set for clients
-    pub(super) client_hello: Option<Bytes>,
+    pub(crate) client_hello: Option<Bytes>,
 }
 
 #[allow(unreachable_pub)] // fuzzing only
@@ -102,7 +102,7 @@ pub struct State {
 }
 
 impl State {
-    pub(super) fn handshake(hs: Handshake) -> Self {
+    pub(crate) fn handshake(hs: Handshake) -> Self {
         Self {
             inner: InnerState::Handshake(hs),
             handshake_complete: false,
@@ -119,7 +119,7 @@ impl State {
         }
     }
 
-    pub(super) fn as_type(&self) -> StateType {
+    pub(crate) fn as_type(&self) -> StateType {
         match self.inner {
             InnerState::Handshake(_) => StateType::Handshake,
             InnerState::Established => StateType::Established,
@@ -129,31 +129,31 @@ impl State {
         }
     }
 
-    pub(super) fn is_handshake(&self) -> bool {
+    pub(crate) fn is_handshake(&self) -> bool {
         matches!(self.inner, InnerState::Handshake(_))
     }
 
-    pub(super) fn is_established(&self) -> bool {
+    pub(crate) fn is_established(&self) -> bool {
         matches!(self.inner, InnerState::Established)
     }
 
     /// Returns true for Closed, Draining, and Drained.
-    pub(super) fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         matches!(
             self.inner,
             InnerState::Closed { .. } | InnerState::Draining { .. } | InnerState::Drained { .. }
         )
     }
 
-    pub(super) fn is_drained(&self) -> bool {
+    pub(crate) fn is_drained(&self) -> bool {
         matches!(self.inner, InnerState::Drained { .. })
     }
 
-    pub(super) fn handshake_complete(&self) -> bool {
+    pub(crate) fn handshake_complete(&self) -> bool {
         self.handshake_complete
     }
 
-    pub(super) fn as_handshake(&self) -> Option<&Handshake> {
+    pub(crate) fn as_handshake(&self) -> Option<&Handshake> {
         if let InnerState::Handshake(ref hs) = self.inner {
             Some(hs)
         } else {
@@ -161,7 +161,7 @@ impl State {
         }
     }
 
-    pub(super) fn as_handshake_mut(&mut self) -> Option<&mut Handshake> {
+    pub(crate) fn as_handshake_mut(&mut self) -> Option<&mut Handshake> {
         if let InnerState::Handshake(ref mut hs) = self.inner {
             Some(hs)
         } else {
@@ -169,7 +169,7 @@ impl State {
         }
     }
 
-    pub(super) fn as_closed(&self) -> Option<&CloseReason> {
+    pub(crate) fn as_closed(&self) -> Option<&CloseReason> {
         if let InnerState::Closed { ref reason, .. } = self.inner {
             Some(reason)
         } else {
@@ -177,14 +177,14 @@ impl State {
         }
     }
 
-    pub(super) fn move_to_established(&mut self) {
+    pub(crate) fn move_to_established(&mut self) {
         self.debug_assert_legal_transition(StateType::Established);
         self.inner = InnerState::Established;
         self.handshake_complete = true;
     }
 
     /// Locally-initiated immediate close. Will NOT surface as `ConnectionLost`.
-    pub(super) fn close_locally<R: Into<CloseReason>>(&mut self, reason: R) {
+    pub(crate) fn close_locally<R: Into<CloseReason>>(&mut self, reason: R) {
         self.debug_assert_legal_transition(StateType::Closed);
         self.inner = InnerState::Closed {
             reason: reason.into(),
@@ -195,7 +195,7 @@ impl State {
 
     /// Close triggered by peer behaviour or a transport error. Will surface
     /// as `ConnectionLost` via `take_error`.
-    pub(super) fn close_by_peer<R: Into<CloseReason>>(&mut self, reason: R) {
+    pub(crate) fn close_by_peer<R: Into<CloseReason>>(&mut self, reason: R) {
         self.debug_assert_legal_transition(StateType::Closed);
         self.inner = InnerState::Closed {
             reason: reason.into(),
@@ -204,7 +204,7 @@ impl State {
         };
     }
 
-    pub(super) fn move_to_draining(&mut self, error: Option<ConnectionError>) {
+    pub(crate) fn move_to_draining(&mut self, error: Option<ConnectionError>) {
         self.debug_assert_legal_transition(StateType::Draining);
         debug_assert!(
             !matches!(error, Some(ConnectionError::LocallyClosed)),
@@ -224,7 +224,7 @@ impl State {
         self.inner = InnerState::Draining { error, is_local };
     }
 
-    pub(super) fn move_to_drained(&mut self, error: Option<ConnectionError>) {
+    pub(crate) fn move_to_drained(&mut self, error: Option<ConnectionError>) {
         self.debug_assert_legal_transition(StateType::Drained);
         debug_assert!(
             !matches!(error, Some(ConnectionError::LocallyClosed)),
@@ -265,6 +265,34 @@ impl State {
             }
             InnerState::Handshake(_) | InnerState::Established => None,
         }
+    }
+
+    /// Silently terminate the connection on idle timeout (RFC 9000 §10.1: straight to Drained with a
+    /// `TimedOut` error, no CONNECTION_CLOSE). Used by the `conn` rewrite's idle-timer firing; the
+    /// error surfaces through [`Self::take_error`] as `Event::ConnectionLost`.
+    pub(crate) fn kill_timed_out(&mut self) {
+        self.move_to_drained(Some(ConnectionError::TimedOut));
+    }
+
+    /// The CONNECTION_CLOSE frame to send while closing or draining, or `None` if not closing. Used
+    /// by the `conn` rewrite's closing-transmit path.
+    pub(crate) fn close_frame(&self) -> Option<Close> {
+        match self.as_type() {
+            StateType::Closed => Some(self.as_closed()?.clone().into()),
+            // Draining sends a single generic close in response to the peer's.
+            StateType::Draining => Some(Close::Connection(ConnectionClose {
+                error_code: crate::TransportErrorCode::NO_ERROR,
+                frame_type: crate::frame::MaybeFrame::None,
+                reason: Bytes::new(),
+            })),
+            _ => None,
+        }
+    }
+
+    /// Move to the terminal Drained state (the close timer expired); preserves the close reason.
+    /// Used by the `conn` rewrite's close-timer firing.
+    pub(crate) fn drain(&mut self) {
+        self.move_to_drained(None);
     }
 
     /// Consumes the error once. Returns `None` for locally-initiated closes
@@ -345,7 +373,7 @@ impl State {
 /// it. Without this, some closes would lose their original detail before
 /// reaching the application.
 #[derive(Debug, Clone)]
-pub(super) enum CloseReason {
+pub(crate) enum CloseReason {
     TransportError(TransportError),
     Connection(ConnectionClose),
     Application(ApplicationClose),

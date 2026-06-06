@@ -1,27 +1,27 @@
 use crate::Duration;
-use crate::connection::spaces::PendingAcks;
+use crate::conn::spaces::PendingAcks;
 use crate::frame::AckFrequency;
 use crate::transport_parameters::TransportParameters;
 use crate::{AckFrequencyConfig, TIMER_GRANULARITY, TransportError, VarInt};
 
 /// State associated to ACK frequency
-pub(super) struct AckFrequencyState {
+pub(crate) struct AckFrequencyState {
     //
     // Sending ACK_FREQUENCY frames
     //
     in_flight_ack_frequency_frame: Option<(u64, Duration)>,
     next_outgoing_sequence_number: VarInt,
-    pub(super) peer_max_ack_delay: Duration,
+    pub(crate) peer_max_ack_delay: Duration,
 
     //
     // Receiving ACK_FREQUENCY frames
     //
     last_ack_frequency_frame: Option<u64>,
-    pub(super) max_ack_delay: Duration,
+    pub(crate) max_ack_delay: Duration,
 }
 
 impl AckFrequencyState {
-    pub(super) fn new(default_max_ack_delay: Duration) -> Self {
+    pub(crate) fn new(default_max_ack_delay: Duration) -> Self {
         Self {
             in_flight_ack_frequency_frame: None,
             next_outgoing_sequence_number: VarInt(0),
@@ -32,9 +32,15 @@ impl AckFrequencyState {
         }
     }
 
+    /// The peer's current `max_ack_delay`, the ceiling applied to a received ACK's decoded delay
+    /// before it feeds the RTT estimate.
+    pub(crate) fn peer_max_ack_delay(&self) -> Duration {
+        self.peer_max_ack_delay
+    }
+
     /// Returns the `max_ack_delay` that should be requested of the peer when sending an
     /// ACK_FREQUENCY frame
-    pub(super) fn candidate_max_ack_delay(
+    pub(crate) fn candidate_max_ack_delay(
         &self,
         rtt: Duration,
         config: &AckFrequencyConfig,
@@ -54,7 +60,7 @@ impl AckFrequencyState {
     /// This `max_ack_delay` is defined as the maximum of the peer's current `max_ack_delay` and all
     /// in-flight `max_ack_delay`s (i.e. proposed values that haven't been acknowledged yet, but
     /// might be already in use by the peer).
-    pub(super) fn max_ack_delay_for_pto(&self) -> Duration {
+    pub(crate) fn max_ack_delay_for_pto(&self) -> Duration {
         // Note: we have at most one in-flight ACK_FREQUENCY frame
         if let Some((_, max_ack_delay)) = self.in_flight_ack_frequency_frame {
             self.peer_max_ack_delay.max(max_ack_delay)
@@ -64,7 +70,7 @@ impl AckFrequencyState {
     }
 
     /// Returns the next sequence number for an ACK_FREQUENCY frame
-    pub(super) fn next_sequence_number(&mut self) -> VarInt {
+    pub(crate) fn next_sequence_number(&mut self) -> VarInt {
         assert!(self.next_outgoing_sequence_number <= VarInt::MAX);
 
         let seq = self.next_outgoing_sequence_number;
@@ -73,7 +79,7 @@ impl AckFrequencyState {
     }
 
     /// Returns true if we should send an ACK_FREQUENCY frame
-    pub(super) fn should_send_ack_frequency(
+    pub(crate) fn should_send_ack_frequency(
         &self,
         rtt: Duration,
         config: &AckFrequencyConfig,
@@ -92,12 +98,12 @@ impl AckFrequencyState {
     }
 
     /// Notifies the [`AckFrequencyState`] that a packet containing an ACK_FREQUENCY frame was sent
-    pub(super) fn ack_frequency_sent(&mut self, pn: u64, requested_max_ack_delay: Duration) {
+    pub(crate) fn ack_frequency_sent(&mut self, pn: u64, requested_max_ack_delay: Duration) {
         self.in_flight_ack_frequency_frame = Some((pn, requested_max_ack_delay));
     }
 
     /// Notifies the [`AckFrequencyState`] that a packet has been ACKed
-    pub(super) fn on_acked(&mut self, pn: u64) {
+    pub(crate) fn on_acked(&mut self, pn: u64) {
         match self.in_flight_ack_frequency_frame {
             Some((number, requested_max_ack_delay)) if number == pn => {
                 self.in_flight_ack_frequency_frame = None;
@@ -114,7 +120,7 @@ impl AckFrequencyState {
     ///
     /// Returns `true` if the frame was processed and `false` if it was ignored because of being
     /// stale.
-    pub(super) fn ack_frequency_received(
+    pub(crate) fn ack_frequency_received(
         &mut self,
         frame: &AckFrequency,
         pending_acks: &mut PendingAcks,

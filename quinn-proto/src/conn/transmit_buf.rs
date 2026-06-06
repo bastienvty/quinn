@@ -5,7 +5,7 @@ use tracing::trace;
 
 use crate::packet::BufLen;
 
-/// The buffer in which to write datagrams for [`Connection::poll_transmit`]
+/// The buffer in which to write datagrams for a connection's `poll_transmit`
 ///
 /// The `poll_transmit` function writes zero or more datagrams to a buffer. Multiple
 /// datagrams are possible if GSO (Generic Segmentation Offload) is supported.
@@ -25,10 +25,8 @@ use crate::packet::BufLen;
 /// The buffer managed here is passed straight to the OS' `sendmsg` call (or variant) once
 /// `poll_transmit` returns.  So needs to contain the datagrams as they are sent on the
 /// wire.
-///
-/// [`Connection::poll_transmit`]: super::Connection::poll_transmit
 #[derive(Debug)]
-pub(in crate::connection) struct TransmitBuf<'a> {
+pub(crate) struct TransmitBuf<'a> {
     /// The buffer itself, packets are written to this buffer
     buf: &'a mut Vec<u8>,
     /// Offset into the buffer at which the current datagram starts
@@ -60,7 +58,7 @@ pub(in crate::connection) struct TransmitBuf<'a> {
 }
 
 impl<'a> TransmitBuf<'a> {
-    pub(in crate::connection) fn new(
+    pub(crate) fn new(
         buf: &'a mut Vec<u8>,
         max_datagrams: NonZeroUsize,
         mtu: usize,
@@ -83,7 +81,7 @@ impl<'a> TransmitBuf<'a> {
     /// If the underlying buffer does not have enough capacity yet this will allocate enough
     /// capacity for all the datagrams allowed in a single batch. Use
     /// [`TransmitBuf::start_new_datagram_with_size`] if you know you will need less.
-    pub(super) fn start_new_datagram(&mut self) {
+    pub(crate) fn start_new_datagram(&mut self) {
         // We reserve the maximum space for sending `max_datagrams` upfront to avoid any
         // reallocations if more datagrams have to be appended later on.  Benchmarks have
         // shown a 5-10% throughput improvement compared to continuously resizing the
@@ -102,7 +100,7 @@ impl<'a> TransmitBuf<'a> {
     ///
     /// After the first datagram you can never increase the segment size. If you decrease
     /// the size of a datagram in a batch, it must be the last datagram of the batch.
-    pub(super) fn start_new_datagram_with_size(&mut self, datagram_size: usize) {
+    pub(crate) fn start_new_datagram_with_size(&mut self, datagram_size: usize) {
         // Only reserve space for this datagram, usually it is the last one in the batch.
         let max_capacity_hint = datagram_size;
         self.new_datagram_inner(datagram_size, max_capacity_hint)
@@ -150,7 +148,7 @@ impl<'a> TransmitBuf<'a> {
     ///
     /// Use [`TransmitBuf::start_new_datagram_with_size`] if you need to reduce the size of
     /// the last datagram in a batch.
-    pub(super) fn clip_segment_size(&mut self) {
+    pub(crate) fn clip_segment_size(&mut self) {
         debug_assert_eq!(self.num_datagrams, 1);
         if self.buf.len() < self.segment_size {
             trace!(
@@ -173,26 +171,26 @@ impl<'a> TransmitBuf<'a> {
     /// the the segment size will be greater than the current datagram is allowed to be.
     /// Thus [`TransmitBuf::datagram_remaining_mut`] should be used if you need to know the
     /// amount of data that can be written into the datagram.
-    pub(super) fn segment_size(&self) -> usize {
+    pub(crate) fn segment_size(&self) -> usize {
         self.segment_size
     }
 
     /// Returns the number of datagrams written into the buffer
     ///
     /// The last datagram is not necessarily finished yet.
-    pub(super) fn num_datagrams(&self) -> usize {
+    pub(crate) fn num_datagrams(&self) -> usize {
         self.num_datagrams
     }
 
     /// Returns the maximum number of datagrams allowed to be written into the buffer
-    pub(super) fn max_datagrams(&self) -> NonZeroUsize {
+    pub(crate) fn max_datagrams(&self) -> NonZeroUsize {
         self.max_datagrams
     }
 
     /// Returns the start offset of the current datagram in the buffer
     ///
     /// In other words, this offset contains the first byte of the current datagram.
-    pub(super) fn datagram_start_offset(&self) -> usize {
+    pub(crate) fn datagram_start_offset(&self) -> usize {
         self.datagram_start
     }
 
@@ -200,22 +198,22 @@ impl<'a> TransmitBuf<'a> {
     ///
     /// The first and last datagram in a batch are allowed to be smaller than the maximum
     /// segment size. All datagrams in between need to be exactly this size.
-    pub(super) fn datagram_max_offset(&self) -> usize {
+    pub(crate) fn datagram_max_offset(&self) -> usize {
         self.datagram_max_offset
     }
 
     /// Returns `true` if the buffer did not have anything written into it
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
     /// The number of bytes written into the buffer so far
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.buf.len()
     }
 
     /// Returns the already written bytes in the buffer
-    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         self.buf.as_mut_slice()
     }
 }

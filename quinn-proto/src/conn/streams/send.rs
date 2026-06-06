@@ -2,25 +2,25 @@ use bytes::Bytes;
 use rustc_hash::FxHashSet;
 use thiserror::Error;
 
-use crate::{PathId, VarInt, connection::send_buffer::SendBuffer, frame};
+use crate::{PathId, VarInt, conn::send_buffer::SendBuffer, frame};
 
 #[derive(Debug)]
-pub(super) struct Send {
-    pub(super) max_data: u64,
-    pub(super) state: SendState,
-    pub(super) pending: SendBuffer,
-    pub(super) priority: i32,
+pub(crate) struct Send {
+    pub(crate) max_data: u64,
+    pub(crate) state: SendState,
+    pub(crate) pending: SendBuffer,
+    pub(crate) priority: i32,
     /// Whether a frame containing a FIN bit must be transmitted, even if we don't have any new data
-    pub(super) fin_pending: bool,
+    pub(crate) fin_pending: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
-    pub(super) connection_blocked: bool,
+    pub(crate) connection_blocked: bool,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
-    pub(super) stop_reason: Option<VarInt>,
-    pub(super) allowed_paths: FxHashSet<PathId>,
+    pub(crate) stop_reason: Option<VarInt>,
+    pub(crate) allowed_paths: FxHashSet<PathId>,
 }
 
 impl Send {
-    pub(super) fn new(max_data: VarInt) -> Box<Self> {
+    pub(crate) fn new(max_data: VarInt) -> Box<Self> {
         Box::new(Self {
             max_data: max_data.into(),
             state: SendState::Ready,
@@ -34,11 +34,11 @@ impl Send {
     }
 
     /// Whether the stream has been reset
-    pub(super) fn is_reset(&self) -> bool {
+    pub(crate) fn is_reset(&self) -> bool {
         matches!(self.state, SendState::ResetSent)
     }
 
-    pub(super) fn finish(&mut self) -> Result<(), FinishError> {
+    pub(crate) fn finish(&mut self) -> Result<(), FinishError> {
         if let Some(error_code) = self.stop_reason {
             Err(FinishError::Stopped(error_code))
         } else if self.state == SendState::Ready {
@@ -52,7 +52,7 @@ impl Send {
         }
     }
 
-    pub(super) fn write<S: BytesSource>(
+    pub(crate) fn write<S: BytesSource>(
         &mut self,
         source: &mut S,
         limit: u64,
@@ -87,7 +87,7 @@ impl Send {
     }
 
     /// Update stream state due to a reset sent by the local application
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         use SendState::*;
         if let DataSent { .. } | Ready = self.state {
             self.state = ResetSent;
@@ -98,7 +98,7 @@ impl Send {
     ///
     /// Returns true if the stream was stopped due to this frame, and false
     /// if it had been stopped before
-    pub(super) fn try_stop(&mut self, error_code: VarInt) -> bool {
+    pub(crate) fn try_stop(&mut self, error_code: VarInt) -> bool {
         if self.stop_reason.is_none() {
             self.stop_reason = Some(error_code);
             true
@@ -108,7 +108,7 @@ impl Send {
     }
 
     /// Returns whether the stream has been finished and all data has been acknowledged by the peer
-    pub(super) fn ack(&mut self, frame: frame::StreamMeta) -> bool {
+    pub(crate) fn ack(&mut self, frame: frame::StreamMeta) -> bool {
         self.pending.ack(frame.offsets);
         match self.state {
             SendState::DataSent {
@@ -124,7 +124,7 @@ impl Send {
     /// Handle increase to stream-level flow control limit
     ///
     /// Returns whether the stream was unblocked
-    pub(super) fn increase_max_data(&mut self, offset: u64) -> bool {
+    pub(crate) fn increase_max_data(&mut self, offset: u64) -> bool {
         if offset <= self.max_data || self.state != SendState::Ready {
             return false;
         }
@@ -133,15 +133,15 @@ impl Send {
         was_blocked
     }
 
-    pub(super) fn offset(&self) -> u64 {
+    pub(crate) fn offset(&self) -> u64 {
         self.pending.offset()
     }
 
-    pub(super) fn is_pending(&self) -> bool {
+    pub(crate) fn is_pending(&self) -> bool {
         self.pending.has_unsent_data() || self.fin_pending
     }
 
-    pub(super) fn is_writable(&self) -> bool {
+    pub(crate) fn is_writable(&self) -> bool {
         matches!(self.state, SendState::Ready)
     }
 }
@@ -230,7 +230,7 @@ impl BytesSource for ByteSlice<'_> {
 ///
 /// The purpose of this data type is to defer conversion as long as possible,
 /// so that no heap allocation is required in case no data is writable.
-pub(super) trait BytesSource {
+pub(crate) trait BytesSource {
     /// Returns the next chunk from the source of owned chunks.
     ///
     /// This method will consume parts of the source.
@@ -282,7 +282,7 @@ pub enum WriteError {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(super) enum SendState {
+pub(crate) enum SendState {
     /// Sending new data
     Ready,
     /// Stream was finished; now sending retransmits only

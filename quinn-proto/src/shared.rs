@@ -3,7 +3,7 @@ use std::{fmt, net::SocketAddr};
 use bytes::{Buf, BufMut, BytesMut};
 
 use crate::{
-    FourTuple, Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, connection::PathId,
+    FourTuple, Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, conn::paths::PathId,
     packet::PartialDecode,
 };
 

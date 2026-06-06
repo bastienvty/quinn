@@ -1,6 +1,6 @@
 use identity_hash::{IdentityHashable, IntMap};
 
-use super::PathId;
+use crate::conn::paths::PathId;
 use crate::{
     Instant,
     // connection::qlog::{QlogSink, QlogSinkWithTime}, // TODO(@bastienvty): when rebase with quinn, re-enable qlog
@@ -58,7 +58,7 @@ pub(crate) enum PathTimer {
 }
 
 impl PathTimer {
-    pub(super) const VALUES: [Self; 10] = [
+    pub(crate) const VALUES: [Self; 10] = [
         Self::LossDetection,
         Self::Pacing,
         Self::PathValidation,
@@ -78,16 +78,35 @@ pub(crate) struct PathTimerTable {
 }
 
 impl PathTimerTable {
-    fn set(&mut self, timer: PathTimer, time: Instant) {
+    pub(crate) fn set(&mut self, timer: PathTimer, time: Instant) {
         self.timers[timer as usize] = Some(time);
     }
 
-    fn stop(&mut self, timer: PathTimer) {
+    pub(crate) fn stop(&mut self, timer: PathTimer) {
         self.timers[timer as usize] = None;
     }
 
+    /// Set the timer to `time`, or stop it if `None` — the natural shape for re-arming from a
+    /// recompute that may decide the timer should not be armed.
+    pub(crate) fn set_or_stop(&mut self, timer: PathTimer, time: Option<Instant>) {
+        match time {
+            Some(time) => self.set(timer, time),
+            None => self.stop(timer),
+        }
+    }
+
+    /// Disarm every timer on this path (used when a path or the connection is torn down).
+    pub(crate) fn clear(&mut self) {
+        self.timers = [None; PathTimer::VALUES.len()];
+    }
+
+    /// The nearest armed timeout on this path, if any (used to fold into `Connection::poll_timeout`).
+    pub(crate) fn peek(&self) -> Option<Instant> {
+        self.timers.iter().flatten().copied().min()
+    }
+
     /// Remove the next timer up until `now`, including it
-    fn expire_before(&mut self, now: Instant) -> Option<(PathTimer, Instant)> {
+    pub(crate) fn expire_before(&mut self, now: Instant) -> Option<(PathTimer, Instant)> {
         for timer in PathTimer::VALUES {
             if self.timers[timer as usize].is_some()
                 && self.timers[timer as usize].expect("checked") <= now
@@ -116,7 +135,7 @@ impl TimerTable {
     /// Sets the timer unconditionally.
     ///
     /// If the timer is already set, this will change the timer's value.
-    pub(super) fn set(&mut self, timer: Timer, time: Instant) {
+    pub(crate) fn set(&mut self, timer: Timer, time: Instant) {
         match timer {
             Timer::Conn(timer) => {
                 self.generic[timer as usize] = Some(time);
@@ -134,14 +153,14 @@ impl TimerTable {
         }
     }
 
-    pub(super) fn set_or_stop(&mut self, timer: Timer, time: Option<Instant>) {
+    pub(crate) fn set_or_stop(&mut self, timer: Timer, time: Option<Instant>) {
         match time {
             Some(time) => self.set(timer, time),
             None => self.stop(timer),
         }
     }
 
-    pub(super) fn stop(&mut self, timer: Timer) {
+    pub(crate) fn stop(&mut self, timer: Timer) {
         match timer {
             Timer::Conn(timer) => {
                 self.generic[timer as usize] = None;
@@ -155,12 +174,12 @@ impl TimerTable {
     }
 
     /// Stops all per-path timers
-    pub(super) fn stop_per_path(&mut self, path_id: PathId) {
+    pub(crate) fn stop_per_path(&mut self, path_id: PathId) {
         self.path_timers.remove(&path_id);
     }
 
     /// Get the next queued timeout
-    pub(super) fn peek(&self) -> Option<Instant> {
+    pub(crate) fn peek(&self) -> Option<Instant> {
         let min_generic = self.generic.iter().filter_map(|&x| x).min();
         let min_path = self
             .path_timers
@@ -177,7 +196,7 @@ impl TimerTable {
     }
 
     /// Remove the next timer up until `now`, including it
-    pub(super) fn expire_before(&mut self, now: Instant) -> Option<(Timer, Instant)> {
+    pub(crate) fn expire_before(&mut self, now: Instant) -> Option<(Timer, Instant)> {
         let (timer, instant) = self.expire_before_inner(now)?;
         Some((timer, instant))
     }
@@ -209,7 +228,7 @@ impl TimerTable {
         res
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         for timer in ConnTimer::VALUES {
             self.generic[timer as usize] = None;
         }
@@ -217,7 +236,7 @@ impl TimerTable {
     }
 
     #[cfg(test)]
-    pub(super) fn values(&self) -> Vec<(Timer, Instant)> {
+    pub(crate) fn values(&self) -> Vec<(Timer, Instant)> {
         let mut values = Vec::new();
 
         for timer in ConnTimer::VALUES {
@@ -440,7 +459,7 @@ pub mod bench_helpers {
 mod tests {
     use std::time::Duration;
 
-    // use crate::connection::qlog::QlogSink;
+    // use crate::conn::qlog::QlogSink;
 
     use super::*;
 

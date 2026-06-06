@@ -7,7 +7,7 @@ use tracing::debug;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::{
     TransportError, VarInt,
-    connection::{
+    conn::{
         assembler::{Assembler, Chunk, IllegalOrderedRead},
         streams::state::{StreamRecv, get_or_insert_recv},
     },
@@ -15,17 +15,17 @@ use crate::{
 };
 
 #[derive(Debug, Default)]
-pub(super) struct Recv {
+pub(crate) struct Recv {
     // NB: when adding or removing fields, remember to update `reinit`.
     state: RecvState,
-    pub(super) assembler: Assembler,
+    pub(crate) assembler: Assembler,
     sent_max_stream_data: u64,
-    pub(super) end: u64,
-    pub(super) stopped: bool,
+    pub(crate) end: u64,
+    pub(crate) stopped: bool,
 }
 
 impl Recv {
-    pub(super) fn new(initial_max_data: u64) -> Box<Self> {
+    pub(crate) fn new(initial_max_data: u64) -> Box<Self> {
         Box::new(Self {
             state: RecvState::default(),
             assembler: Assembler::new(),
@@ -36,7 +36,7 @@ impl Recv {
     }
 
     /// Reset to the initial state
-    pub(super) fn reinit(&mut self, initial_max_data: u64) {
+    pub(crate) fn reinit(&mut self, initial_max_data: u64) {
         self.state = RecvState::default();
         self.assembler.reinit();
         self.sent_max_stream_data = initial_max_data;
@@ -47,7 +47,7 @@ impl Recv {
     /// Process a STREAM frame
     ///
     /// Return value is `(number_of_new_bytes_ingested, stream_is_closed)`
-    pub(super) fn ingest(
+    pub(crate) fn ingest(
         &mut self,
         frame: frame::Stream,
         payload_len: usize,
@@ -88,7 +88,7 @@ impl Recv {
         Ok((new_bytes, frame.fin && self.stopped))
     }
 
-    pub(super) fn stop(&mut self) -> Result<(u64, ShouldTransmit), ClosedStream> {
+    pub(crate) fn stop(&mut self) -> Result<(u64, ShouldTransmit), ClosedStream> {
         if self.stopped {
             return Err(ClosedStream { _private: () });
         }
@@ -111,8 +111,21 @@ impl Recv {
     /// transmission of the value is recommended. If the boolean value is
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
-    pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+    pub(crate) fn max_stream_data(
+        &mut self,
+        stream_receive_window: u64,
+        receipt_cap: Option<u64>,
+    ) -> (u64, ShouldTransmit) {
+        let bytes_read = self.assembler.bytes_read();
+        let max_stream_data = match receipt_cap {
+            // Credit-on-receipt: anchor on the received high-water `end` so the window advances as
+            // data is buffered (decoupling it from a reorder gap in the in-order read frontier),
+            // bounded to `cap` bytes of unread buffer ahead of `bytes_read`. `cap` is floored to
+            // `stream_receive_window` so the window never drops below the read-coupled baseline.
+            Some(cap) => (self.end + stream_receive_window).min(bytes_read + cap.max(stream_receive_window)),
+            // Read-coupled (default, single-path): window tracks the in-order read frontier.
+            None => bytes_read + stream_receive_window,
+        };
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
@@ -131,7 +144,7 @@ impl Recv {
     /// This will suppress enqueuing further `MAX_STREAM_DATA` frames unless
     /// either the previous transmission was not acknowledged or the window
     /// further increased.
-    pub(super) fn record_sent_max_stream_data(&mut self, sent_value: u64) {
+    pub(crate) fn record_sent_max_stream_data(&mut self, sent_value: u64) {
         if sent_value > self.sent_max_stream_data {
             self.sent_max_stream_data = sent_value;
         }
@@ -144,19 +157,19 @@ impl Recv {
     /// Implies that the sender might benefit from stream-level flow control updates, and we might
     /// need to issue connection-level flow control updates due to flow control budget use by this
     /// stream in the future, even if it's been stopped.
-    pub(super) fn final_offset_unknown(&self) -> bool {
+    pub(crate) fn final_offset_unknown(&self) -> bool {
         matches!(self.state, RecvState::Recv { size: None })
     }
 
     /// Whether stream-level flow control updates should be sent for this stream
-    pub(super) fn can_send_flow_control(&self) -> bool {
+    pub(crate) fn can_send_flow_control(&self) -> bool {
         // Stream-level flow control is redundant if the sender has already sent the whole stream,
         // and moot if we no longer want data on this stream.
         self.final_offset_unknown() && !self.stopped
     }
 
     /// Whether data is still being accepted from the peer
-    pub(super) fn is_receiving(&self) -> bool {
+    pub(crate) fn is_receiving(&self) -> bool {
         matches!(self.state, RecvState::Recv { .. })
     }
 
@@ -168,7 +181,7 @@ impl Recv {
     }
 
     /// Returns `false` iff the reset was redundant
-    pub(super) fn reset(
+    pub(crate) fn reset(
         &mut self,
         error_code: VarInt,
         final_offset: VarInt,
@@ -202,7 +215,7 @@ impl Recv {
         Ok(true)
     }
 
-    pub(super) fn reset_code(&self) -> Option<VarInt> {
+    pub(crate) fn reset_code(&self) -> Option<VarInt> {
         match self.state {
             RecvState::ResetRecvd { error_code, .. } => Some(error_code),
             _ => None,
@@ -256,7 +269,7 @@ pub struct Chunks<'a> {
 }
 
 impl<'a> Chunks<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         id: StreamId,
         ordered: bool,
         streams: &'a mut StreamsState,
@@ -362,9 +375,13 @@ impl<'a> Chunks<'a> {
         // recorded by `stream_freed` calls in `next`.
         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
 
-        // If the stream hasn't finished, we may need to issue stream-level flow control credit
+        // If the stream hasn't finished, we may need to issue stream-level flow control credit.
+        // Under credit-on-receipt the window is anchored on the received high-water (and bounded by
+        // the cap), so reads advancing `bytes_read` slide the cap ceiling forward; the same
+        // `max_stream_data` call handles both modes.
         if let ChunksState::Readable(mut rs) = state {
-            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
+            let (_, max_stream_data) =
+                rs.max_stream_data(self.streams.stream_receive_window, self.streams.receipt_cap);
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);
@@ -375,8 +392,14 @@ impl<'a> Chunks<'a> {
                 .insert(self.id, Some(StreamRecv::Open(rs)));
         }
 
-        // Issue connection-level flow control credit for any data we read regardless of state
-        let max_data = self.streams.add_read_credits(self.read);
+        // Issue connection-level flow control credit for any data we read regardless of state —
+        // EXCEPT under credit-on-receipt, where the connection window was already advanced when the
+        // data was buffered (in `StreamsState::received`); crediting again on read would double it.
+        let max_data = if self.streams.receipt_cap.is_some() {
+            ShouldTransmit(false)
+        } else {
+            self.streams.add_read_credits(self.read)
+        };
         self.pending.max_data |= max_data.0;
         should_transmit |= max_data.0;
         ShouldTransmit(should_transmit)
@@ -485,7 +508,7 @@ mod tests {
             "full connection flow control credit is issued by stop"
         );
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW, None);
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
@@ -510,7 +533,7 @@ mod tests {
         assert_eq!(new_bytes, RECV_WINDOW - (INITIAL_OFFSET + INITIAL_BYTES));
         assert!(!is_closed);
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW, None);
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
@@ -537,11 +560,78 @@ mod tests {
         );
         assert!(!is_closed);
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW, None);
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
             "stream flow control credit isn't issued after stop"
+        );
+    }
+
+    // Credit-on-receipt anchors the advertised window on the received high-water, so buffered-but-
+    // unread data advances the window past the read frontier (the read-coupled window does not).
+    #[test]
+    fn credit_on_receipt_window_anchors_on_received_high_water() {
+        const W: u64 = 1024;
+        const CAP: u64 = 4 * W;
+        let mut s = Recv::new(W);
+        // Buffer 512 bytes in order, no reads: end = 512, bytes_read = 0.
+        s.ingest(
+            frame::Stream {
+                id: StreamId::new(Side::Client, Dir::Uni, 0),
+                offset: 0,
+                fin: false,
+                data: Bytes::from_static(&[0; 512]),
+            },
+            512,
+            0,
+            1 << 30,
+        )
+        .unwrap();
+
+        let (read_coupled, _) = s.max_stream_data(W, None);
+        assert_eq!(
+            read_coupled, W,
+            "read-coupled window ignores buffered-but-unread data (bytes_read + W)"
+        );
+
+        let (receipt, transmit) = s.max_stream_data(W, Some(CAP));
+        assert_eq!(
+            receipt,
+            512 + W,
+            "receipt-anchored window tracks the received high-water (end + W)"
+        );
+        assert!(receipt > read_coupled, "receipt window admits more than read-coupled");
+        assert!(transmit.should_transmit(), "the advance exceeds the W/8 hysteresis");
+    }
+
+    // The memory cap bounds the receipt-anchored window to `bytes_read + cap`, restoring head-of-line
+    // backpressure when the application is not reading.
+    #[test]
+    fn credit_on_receipt_window_bounded_by_cap() {
+        const W: u64 = 1024;
+        const CAP: u64 = 2 * W;
+        let mut s = Recv::new(W);
+        // Pretend we've already advertised up to the cap so the peer may fill it.
+        s.record_sent_max_stream_data(CAP);
+        // Buffer 2*W bytes unread: end = 2W, bytes_read = 0.
+        s.ingest(
+            frame::Stream {
+                id: StreamId::new(Side::Client, Dir::Uni, 0),
+                offset: 0,
+                fin: false,
+                data: Bytes::from_static(&[0; 2048]),
+            },
+            2048,
+            0,
+            1 << 30,
+        )
+        .unwrap();
+        // Uncapped this would be end + W = 3W; the cap pins it at bytes_read + cap = 2W.
+        let (window, _) = s.max_stream_data(W, Some(CAP));
+        assert_eq!(
+            window, CAP,
+            "the memory cap bounds the advertised window to bytes_read + cap"
         );
     }
 }

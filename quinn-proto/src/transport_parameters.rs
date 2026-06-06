@@ -22,7 +22,7 @@ use crate::{
     cid_queue::CidQueue,
     coding::{BufExt, BufMutExt, UnexpectedEnd},
     config::{EndpointConfig, ServerConfig, TransportConfig},
-    connection::PathId,
+    conn::paths::PathId,
     shared::ConnectionId,
 };
 

@@ -1,11 +1,11 @@
 //! Implementation of the delivery rate samples from the BBR spec
 
 use crate::RttEstimator;
-use crate::connection::spaces::SentPacket;
+use crate::conn::spaces::SentPacket;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
-pub(super) struct PacketState {
+pub(crate) struct PacketState {
     /// The total number of bytes considered as delivered when the packet was sent.
     delivered: u64,
 
@@ -59,7 +59,7 @@ struct DeliveryState {
 /// # Path-Specific Tracking
 ///
 /// In multipath configurations, each path has its own `RateSampler` instance (stored in
-/// [`PathData`](crate::connection::PathData)). The sampler maintains path-specific state about delivered bytes, timing
+/// [`PathData`](crate::conn::PathData)). The sampler maintains path-specific state about delivered bytes, timing
 /// information, and application limitations to compute an accurate delivery rate that
 /// reflects the capacity of that specific path.
 #[derive(Debug, Clone)]
@@ -87,7 +87,7 @@ pub struct RateSampler {
 }
 
 impl RateSampler {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             state: DeliveryState {
                 delivered: 0,
@@ -108,7 +108,7 @@ impl RateSampler {
         }
     }
 
-    pub(super) fn new_packet_state(
+    pub(crate) fn new_packet_state(
         &mut self,
         now: Instant,
         in_flight: u64,
@@ -134,7 +134,7 @@ impl RateSampler {
         self.state.app_limited = Some(last_packet_number);
     }
 
-    pub(super) fn update(&mut self, now: Instant, packet_number: u64, acked_packet: &SentPacket) {
+    pub(crate) fn update(&mut self, now: Instant, packet_number: u64, acked_packet: &SentPacket) {
         self.state.delivered += acked_packet.size as u64;
         self.state.delivered_time = now;
         let packet_state = &acked_packet.rate_sampler_state;
@@ -161,7 +161,7 @@ impl RateSampler {
         }
     }
 
-    pub(super) fn on_packet_lost(&mut self, _pkt_id: u64, info: &SentPacket) {
+    pub(crate) fn on_packet_lost(&mut self, _pkt_id: u64, info: &SentPacket) {
         if info.size == 0 {
             return;
         }
@@ -172,7 +172,7 @@ impl RateSampler {
         self.is_app_limited = info.rate_sampler_state.is_app_limited;
     }
 
-    pub(super) fn generate(&mut self, rtt: &RttEstimator) {
+    pub(crate) fn generate(&mut self, rtt: &RttEstimator) {
         match (self.state.app_limited, self.last_packet_number) {
             (Some(last_app_limited_pkt), Some(pkt_number)) => {
                 if pkt_number > last_app_limited_pkt {

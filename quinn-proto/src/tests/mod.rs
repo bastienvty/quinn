@@ -49,6 +49,47 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 const PATH_ID: PathId = PathId::INITIAL;
 
+// The established handoff (Phase 5 of the conn rewrite): after a real handshake, the established
+// connection state is moved into a `conn::Connection` via `into_conn`, and 1-RTT stream data flows
+// through the handed-off connections using the real negotiated keys/limits — proving the negotiated
+// state transferred faithfully (wrong keys would fail decode; wrong limits would fail the write).
+#[test]
+fn conn_handoff_exchanges_1rtt_data() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive(); // ensure both sides reach the confirmed handshake (client past HANDSHAKE_DONE)
+    let now = pair.time;
+
+    // Consume both established connections and hand them to the multipath rewrite.
+    let live_client = pair.client.connections.remove(&client_ch).unwrap();
+    let live_server = pair.server.connections.remove(&server_ch).unwrap();
+    let mut client = live_client.into_conn(now, None);
+    let mut server = live_server.into_conn(now, None);
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+
+    // Exchange real 1-RTT stream data through the handed-off connections.
+    let id = client.open(Dir::Uni).expect("open a uni stream");
+    let payload: &[u8] = b"data sent after the established handoff";
+    client.write_stream(id, payload).expect("write");
+
+    let max_dg = std::num::NonZeroUsize::new(4).unwrap();
+    loop {
+        let mut buf = Vec::new();
+        let Some(t) = client.poll_transmit(now, max_dg, &mut buf) else {
+            break;
+        };
+        server
+            .handle_datagrams(vec![(PathId::INITIAL, now, Bytes::from(buf[..t.size].to_vec()))])
+            .expect("server processes the datagram");
+    }
+    assert_eq!(
+        server.read_stream(id),
+        payload,
+        "the handed-off server reassembles the stream the handed-off client sent"
+    );
+}
+
 #[test]
 fn version_negotiate_server() {
     let _guard = subscribe();

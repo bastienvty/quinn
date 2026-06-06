@@ -9,7 +9,7 @@ use qlog::streamer::QlogStreamer;
 use crate::QlogStream;
 use crate::{
     Duration, INITIAL_MTU, IntoPathId, MAX_UDP_PAYLOAD, PathId, VarInt, VarIntBoundsExceeded,
-    congestion, connection::qlog::QlogSink, scheduler,
+    congestion, conn::qlog::QlogSink, scheduler,
 };
 
 const DEFAULT_DATAGRAM_SEND_BUFFER_SIZE: usize = 1024 * 1024;

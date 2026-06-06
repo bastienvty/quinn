@@ -11,13 +11,13 @@ use crate::{
     Dir, MAX_CID_SIZE, RESET_TOKEN_SIZE, ResetToken, StreamId, TransportError, TransportErrorCode,
     VarInt,
     coding::{self, BufExt, BufMutExt, Decodable, Encodable, UnexpectedEnd},
-    connection::{PathId, PathStatusType},
+    conn::paths::{PathId, PathStatusType},
     range_set::ArrayRangeSet,
     shared::{ConnectionId, EcnCodepoint},
 };
 
 #[cfg(feature = "recv-ts")]
-use crate::connection::ack_recv_timestamp::AckTimestampValues;
+use crate::conn::ack_recv_timestamp::AckTimestampValues;
 
 #[cfg(feature = "arbitrary")]
 use arbitrary::Arbitrary;

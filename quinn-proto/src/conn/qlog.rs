@@ -19,7 +19,7 @@ use tracing::warn;
 
 use crate::{
     ConnectionId, Instant,
-    connection::{PathData, SentPacket},
+    conn::{PathData, SentPacket},
     packet::Epoch,
 };
 
@@ -61,7 +61,7 @@ impl QlogSink {
         }
     }
 
-    pub(super) fn emit_recovery_metrics(
+    pub(crate) fn emit_recovery_metrics(
         &self,
         pto_count: u32,
         path: &mut PathData,
@@ -82,7 +82,7 @@ impl QlogSink {
         }
     }
 
-    pub(super) fn emit_packet_lost(
+    pub(crate) fn emit_packet_lost(
         &self,
         pn: u64,
         info: &SentPacket,
@@ -115,7 +115,7 @@ impl QlogSink {
         }
     }
 
-    pub(super) fn emit_packet_sent(
+    pub(crate) fn emit_packet_sent(
         &self,
         pn: u64,
         len: usize,
@@ -144,7 +144,7 @@ impl QlogSink {
         }
     }
 
-    pub(super) fn emit_packet_received(
+    pub(crate) fn emit_packet_received(
         &self,
         pn: u64,
         epoch: Epoch,

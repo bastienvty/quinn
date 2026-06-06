@@ -38,16 +38,33 @@ mod bloom_token_log;
 #[cfg(feature = "bloom")]
 pub use bloom_token_log::BloomTokenLog;
 
-mod connection;
-pub use crate::connection::{
-    Chunk, Chunks, ClosePathError, ClosedStream, Connection, ConnectionError, ConnectionStats,
-    Datagrams, Event, FinishError, FrameStats, IntoPathId, MaxPathIdError, PathError, PathEvent,
-    PathId, PathStats, PathStatusType, RateSampler, ReadError, ReadableError, RecvStream,
-    RttEstimator, SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, Transmitter,
-    UdpStats, WriteError, Written,
+// Multipath-native connection. The former `connection` module was deleted; `conn` is now the sole
+// connection implementation (handshake port in progress).
+#[allow(
+    dead_code,
+    unreachable_pub,
+    unused_imports,
+    unused_variables,
+    unreachable_code
+)]
+mod conn;
+pub use crate::conn::assembler::Chunk;
+pub use crate::conn::datagrams::SendDatagramError;
+pub use crate::conn::delivery_rate::RateSampler;
+pub use crate::conn::paths::{
+    ClosePathError, IntoPathId, MaxPathIdError, PathError, PathEvent, PathId, PathStatusType,
+    RttEstimator,
 };
+pub use crate::conn::stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
+pub use crate::conn::streams::{
+    Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
+    ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+};
+pub use crate::conn::{Connection, ConnectionError, Event};
+// TODO(handshake-port): `Datagrams` (datagram API wrapper) and `Transmitter` are not yet rebuilt on
+// `conn::Connection`; re-export once the public API is ported.
 #[cfg(feature = "qlog")]
-pub use connection::qlog::QlogStream;
+pub use conn::qlog::QlogStream;
 
 #[cfg(feature = "rustls")]
 pub use rustls;
@@ -111,12 +128,14 @@ pub(crate) use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Helpers for benchmarking internals
 #[cfg(feature = "bench")]
 pub mod bench {
-    pub use crate::connection::timer::bench_helpers::*;
+    pub use crate::conn::timer::bench_helpers::*;
 }
 
 #[cfg(fuzzing)]
 pub mod fuzzing {
-    pub use crate::connection::{Retransmits, State as ConnectionState, StreamsState};
+    pub use crate::conn::spaces::Retransmits;
+    pub use crate::conn::state::State as ConnectionState;
+    pub use crate::conn::streams::StreamsState;
     pub use crate::frame::ResetStream;
     pub use crate::packet::PartialDecode;
     pub use crate::transport_parameters::TransportParameters;

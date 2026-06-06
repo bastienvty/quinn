@@ -1,6 +1,6 @@
 //! Logic for controlling the rate at which data is sent
 
-use crate::connection::RttEstimator;
+use crate::conn::paths::RttEstimator;
 use crate::{Instant, PathId, RateSampler};
 use std::any::Any;
 use std::sync::Arc;

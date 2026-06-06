@@ -31,7 +31,7 @@ pub(crate) struct AckTimestampBuilder {
 /// the previous one
 pub(crate) type AckTimestampValues = TinyVec<[(u64, TinyVec<[u64; 5]>); 1]>;
 impl AckTimestampBuilder {
-    pub(super) fn new(shift: u64, max_timestamps: u64) -> Self {
+    pub(crate) fn new(shift: u64, max_timestamps: u64) -> Self {
         Self {
             start: None,
             shift,
@@ -40,7 +40,7 @@ impl AckTimestampBuilder {
         }
     }
 
-    pub(super) fn on_recv(&mut self, packet: u64, now: Instant) {
+    pub(crate) fn on_recv(&mut self, packet: u64, now: Instant) {
         self.start.get_or_insert(now);
 
         self.received_packets.push_back(ReceivedPacketsInfo {

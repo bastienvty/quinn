@@ -3,7 +3,7 @@ use std::cmp;
 use std::sync::Arc;
 
 use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
-use crate::connection::RttEstimator;
+use crate::conn::paths::RttEstimator;
 use crate::{Duration, Instant};
 
 /// CUBIC Constants.

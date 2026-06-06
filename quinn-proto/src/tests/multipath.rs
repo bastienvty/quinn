@@ -802,9 +802,10 @@ fn close_path_stops_pinned_stream() {
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let path_one = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -818,9 +819,10 @@ fn close_path_stops_pinned_stream() {
         send.write(b"payload").unwrap();
     }
 
+    let now = pair.time;
     assert!(
         pair.client_conn_mut(client_ch)
-            .close_path(Instant::now(), path_one)
+            .close_path(now, path_one)
             .is_ok()
     );
     pair.drive();
@@ -1003,9 +1005,10 @@ fn key_update() {
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
     let add_path = client_conn
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 

@@ -4,7 +4,7 @@ use std::{
     mem,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, trace};
 
 use super::{
@@ -13,14 +13,14 @@ use super::{
 };
 use crate::{
     Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, TransportErrorCode, VarInt,
-    connection::{PacketBuilder, PathId, PathMap, stats::FrameStats},
+    conn::{PathId, PathMap, stats::FrameStats},
     frame::{self, FrameStruct},
     transport_parameters::TransportParameters,
 };
 
 /// Wrapper around `Recv` that facilitates reusing `Recv` instances
 #[derive(Debug)]
-pub(super) enum StreamRecv {
+pub(crate) enum StreamRecv {
     /// A `Recv` that is ready to be opened
     Free(Box<Recv>),
     /// A `Recv` that has been opened
@@ -29,7 +29,7 @@ pub(super) enum StreamRecv {
 
 impl StreamRecv {
     /// Returns a reference to the inner `Recv` if the stream is open
-    pub(super) fn as_open_recv(&self) -> Option<&Recv> {
+    pub(crate) fn as_open_recv(&self) -> Option<&Recv> {
         match self {
             Self::Open(r) => Some(r),
             _ => None,
@@ -37,7 +37,7 @@ impl StreamRecv {
     }
 
     // Returns a mutable reference to the inner `Recv` if the stream is open
-    pub(super) fn as_open_recv_mut(&mut self) -> Option<&mut Recv> {
+    pub(crate) fn as_open_recv_mut(&mut self) -> Option<&mut Recv> {
         match self {
             Self::Open(r) => Some(r),
             _ => None,
@@ -45,14 +45,14 @@ impl StreamRecv {
     }
 
     // Returns the inner `Recv`
-    pub(super) fn into_inner(self) -> Box<Recv> {
+    pub(crate) fn into_inner(self) -> Box<Recv> {
         match self {
             Self::Free(r) | Self::Open(r) => r,
         }
     }
 
     // Reinitialize the stream so the inner `Recv` can be reused
-    pub(super) fn free(self, initial_max_data: u64) -> Self {
+    pub(crate) fn free(self, initial_max_data: u64) -> Self {
         match self {
             Self::Free(_) => unreachable!("Self::Free on reinit()"),
             Self::Open(mut recv) => {
@@ -65,49 +65,49 @@ impl StreamRecv {
 
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
-    pub(super) side: Side,
+    pub(crate) side: Side,
     // Set of streams that are currently open, or could be immediately opened by the peer
-    pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
-    pub(super) recv: FxHashMap<StreamId, Option<StreamRecv>>,
-    pub(super) free_recv: Vec<StreamRecv>,
-    pub(super) next: [u64; 2],
+    pub(crate) send: FxHashMap<StreamId, Option<Box<Send>>>,
+    pub(crate) recv: FxHashMap<StreamId, Option<StreamRecv>>,
+    pub(crate) free_recv: Vec<StreamRecv>,
+    pub(crate) next: [u64; 2],
     /// Maximum number of locally-initiated streams that may be opened over the lifetime of the
     /// connection so far, per direction
-    pub(super) max: [u64; 2],
+    pub(crate) max: [u64; 2],
     /// Maximum number of remotely-initiated streams that may be opened over the lifetime of the
     /// connection so far, per direction
-    pub(super) max_remote: [u64; 2],
+    pub(crate) max_remote: [u64; 2],
     /// Value of `max_remote` most recently transmitted to the peer in a `MAX_STREAMS` frame
     sent_max_remote: [u64; 2],
     /// Number of streams that we've given the peer permission to open and which aren't fully closed
-    pub(super) allocated_remote_count: [u64; 2],
+    pub(crate) allocated_remote_count: [u64; 2],
     /// Size of the desired stream flow control window. May be smaller than `allocated_remote_count`
     /// due to `set_max_concurrent` calls.
     max_concurrent_remote_count: [u64; 2],
     /// Whether `max_concurrent_remote_count` has ever changed
     flow_control_adjusted: bool,
     /// Lowest remotely-initiated stream index that haven't actually been opened by the peer
-    pub(super) next_remote: [u64; 2],
+    pub(crate) next_remote: [u64; 2],
     /// Whether the remote endpoint has opened any streams the application doesn't know about yet,
     /// per directionality
     opened: [bool; 2],
     // Next Unidirectional stream to report to the application, once opened
-    pub(super) next_reported_remote: [u64; 2],
+    pub(crate) next_reported_remote: [u64; 2],
     /// Number of outbound streams
     ///
     /// This differs from `self.send.len()` in that it does not include streams that the peer is
     /// permitted to open but which have not yet been opened.
-    pub(super) send_streams: usize,
+    pub(crate) send_streams: usize,
     /// Streams with outgoing data queued, sorted by priority
-    pub(super) pending: PathMap<PendingStreamsQueue>,
+    pub(crate) pending: PathMap<PendingStreamsQueue>,
 
     events: VecDeque<StreamEvent>,
     /// Streams blocked on connection-level flow control or stream window space
     ///
     /// Streams are only added to this list when a write fails.
-    pub(super) connection_blocked: Vec<StreamId>,
+    pub(crate) connection_blocked: Vec<StreamId>,
     /// Connection-level flow control budget dictated by the peer
-    pub(super) max_data: u64,
+    pub(crate) max_data: u64,
     /// The initial receive window
     receive_window: u64,
     /// Limit on incoming data, which is transmitted through `MAX_DATA` frames
@@ -116,17 +116,17 @@ pub struct StreamsState {
     /// an outgoing `MAX_DATA` frame
     sent_max_data: VarInt,
     /// Sum of current offsets of all send streams.
-    pub(super) data_sent: u64,
+    pub(crate) data_sent: u64,
     /// Sum of end offsets of all receive streams. Includes gaps, so it's an upper bound.
     data_recvd: u64,
     /// Total quantity of unacknowledged outgoing data
-    pub(super) unacked_data: u64,
+    pub(crate) unacked_data: u64,
     /// Configured upper bound for `unacked_data`.
     ///
     /// Note this may be less than `unacked_data` if the user has set a new value.
-    pub(super) send_window: u64,
+    pub(crate) send_window: u64,
     /// Configured upper bound for how much unacked data the peer can send us per stream
-    pub(super) stream_receive_window: u64,
+    pub(crate) stream_receive_window: u64,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -135,6 +135,19 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
+
+    /// When `Some(cap)`, issue inbound flow-control credit on buffered RECEIPT rather than on
+    /// in-order reads: the advertised stream and connection windows advance as data is buffered, so
+    /// a reorder gap on one path cannot stall a faster path. `cap` bounds per-stream buffered-unread
+    /// (`end - bytes_read`), restoring head-of-line backpressure once the application stops reading.
+    /// `None` (the default) keeps read-coupled flow control. The multipath rewrite opts in via
+    /// [`Self::set_credit_on_receipt`]; the single-path connection never sets it, so its behavior is
+    /// unchanged.
+    pub(crate) receipt_cap: Option<u64>,
+    /// Streams whose advertised window advanced on receipt and therefore owe a `MAX_STREAM_DATA`
+    /// (the receipt-side analogue of the read-path's `Retransmits::max_stream_data`). Only populated
+    /// when `receipt_cap` is set; drained by [`Self::take_receipt_max_stream_data`].
+    receipt_max_stream_data: FxHashSet<StreamId>,
 }
 
 impl StreamsState {
@@ -179,6 +192,8 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
+            receipt_cap: None,
+            receipt_max_stream_data: FxHashSet::default(),
         };
 
         for dir in Dir::iter() {
@@ -281,6 +296,18 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
+            if let Some(cap) = self.receipt_cap {
+                // Credit-on-receipt: advance the per-stream window on buffered receipt (bounded by
+                // `cap`) and issue connection-level credit now, instead of waiting for in-order
+                // reads. This is the sole connection-credit emitter for in-order bytes under the
+                // flag; the read/reset/stop paths are adjusted to not re-credit the same span.
+                let (_, transmit) = rs.max_stream_data(self.stream_receive_window, Some(cap));
+                if transmit.0 {
+                    self.receipt_max_stream_data.insert(id);
+                }
+                self.on_stream_frame(true, id);
+                return Ok(self.add_read_credits(new_bytes));
+            }
             self.on_stream_frame(true, id);
             return Ok(ShouldTransmit(false));
         }
@@ -351,7 +378,16 @@ impl StreamsState {
             self.data_recvd = self
                 .data_recvd
                 .saturating_add(u64::from(final_offset) - end);
-            self.add_read_credits(u64::from(final_offset) - bytes_read)
+            // Under credit-on-receipt the span [bytes_read, end) was already credited when the data
+            // was buffered, so only the residual past the high-water (final_offset - end) is new;
+            // crediting final_offset - bytes_read here would double-count it and inflate the window.
+            // (final_offset >= end is guaranteed by the final-size check in Recv::reset.)
+            let credit = if self.receipt_cap.is_some() {
+                u64::from(final_offset) - end
+            } else {
+                u64::from(final_offset) - bytes_read
+            };
+            self.add_read_credits(credit)
         } else {
             ShouldTransmit(false)
         })
@@ -428,196 +464,110 @@ impl StreamsState {
             .unwrap_or(0)
     }
 
-    pub(in crate::connection) fn write_control_frames(
+    /// Draw up to `max_bytes` of pending STREAM frames for `path_id` into `buf` (a plain byte
+    /// buffer), returning whether any data was written. This is the `conn` coordinator's
+    /// `TransmitBuf`-free counterpart to [`StreamsState::write_stream_frames`]: it reuses the same
+    /// per-path pending heap + `SendBuffer` draw, advancing the per-stream `unsent` cursor.
+    ///
+    /// v0: round-robin fairness, no `SentFrames`/retransmit tracking (deferred until `conn` has a
+    /// loss-recovery path to re-queue lost stream data).
+    pub(crate) fn draw_stream_frames(
         &mut self,
-        builder: &mut PacketBuilder,
-        pending: &mut Retransmits,
-        stats: &mut FrameStats,
-    ) {
-        // RESET_STREAM
-        while builder.frame_space_remaining() > frame::ResetStream::SIZE_BOUND {
-            let (id, error_code) = match pending.reset_stream.pop() {
-                Some(x) => x,
-                None => break,
-            };
-            let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                Some(x) => x,
-                None => continue,
-            };
-            let frame = frame::ResetStream {
-                id,
-                error_code,
-                final_offset: VarInt::try_from(stream.offset()).expect("impossibly large offset"),
-            };
-            builder.write_frame(frame, stats);
-        }
-
-        // STOP_SENDING
-        while builder.frame_space_remaining() > frame::StopSending::SIZE_BOUND {
-            let frame = match pending.stop_sending.pop() {
-                Some(x) => x,
-                None => break,
-            };
-            // We may need to transmit STOP_SENDING even for streams whose state we have discarded,
-            // because we are able to discard local state for stopped streams immediately upon
-            // receiving FIN, even if the peer still has arbitrarily large amounts of data to
-            // (re)transmit due to loss or unconventional sending strategy. We could fine-tune this
-            // a little by dropping the frame if we specifically know the stream's been reset by the
-            // peer, but we discard that information as soon as the application consumes it, so it
-            // can't be relied upon regardless.
-            builder.write_frame(frame, stats);
-        }
-
-        // MAX_DATA
-        if pending.max_data && builder.frame_space_remaining() > frame::MaxData::SIZE_BOUND {
-            pending.max_data = false;
-
-            // `local_max_data` can grow bigger than `VarInt`.
-            // For transmission inside QUIC frames we need to clamp it to the
-            // maximum allowed `VarInt` size.
-            let max = VarInt::try_from(self.local_max_data).unwrap_or(VarInt::MAX);
-
-            if max > self.sent_max_data {
-                // Record that a `MAX_DATA` announcing a certain window was sent. This will
-                // suppress enqueuing further `MAX_DATA` frames unless either the previous
-                // transmission was not acknowledged or the window further increased.
-                self.sent_max_data = max;
-            }
-
-            builder.write_frame(frame::MaxData(max), stats);
-        }
-
-        // MAX_STREAM_DATA
-        while builder.frame_space_remaining() > frame::MaxStreamData::SIZE_BOUND {
-            let id = match pending.max_stream_data.iter().next() {
-                Some(x) => *x,
-                None => break,
-            };
-            pending.max_stream_data.remove(&id);
-            let rs = match self
-                .recv
-                .get_mut(&id)
-                .and_then(|s| s.as_mut())
-                .and_then(|s| s.as_open_recv_mut())
-            {
-                Some(x) => x,
-                None => continue,
-            };
-            if !rs.can_send_flow_control() {
-                continue;
-            }
-
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
-            rs.record_sent_max_stream_data(max);
-
-            builder.write_frame(frame::MaxStreamData { id, offset: max }, stats);
-        }
-
-        // MAX_STREAMS
-        for dir in Dir::iter() {
-            if !pending.max_stream_id[dir as usize]
-                || builder.frame_space_remaining() <= frame::MaxStreams::SIZE_BOUND
-            {
-                continue;
-            }
-
-            pending.max_stream_id[dir as usize] = false;
-            self.sent_max_remote[dir as usize] = self.max_remote[dir as usize];
-            builder.write_frame(
-                frame::MaxStreams {
-                    dir,
-                    count: self.max_remote[dir as usize],
-                },
-                stats,
-            );
-        }
-    }
-
-    pub(in crate::connection) fn write_stream_frames(
-        &mut self,
-        builder: &mut PacketBuilder,
         path_id: PathId,
-        fair: bool,
-        stats: &mut FrameStats,
-    ) {
-        let pending = match self.pending.get_mut(path_id) {
-            Some(p) => p,
-            None => return,
+        max_bytes: usize,
+        buf: &mut Vec<u8>,
+    ) -> bool {
+        use crate::coding::Encodable;
+        use bytes::BufMut;
+
+        let Some(pending) = self.pending.get_mut(path_id) else {
+            return false;
         };
-        while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
-            // Pop the stream of the highest priority that currently has pending data
-            // If the stream still has some pending data left after writing, it will be reinserted, otherwise not
+        let mut remaining = max_bytes;
+        let mut wrote = false;
+        while remaining > frame::Stream::SIZE_BOUND {
             let Some(stream) = pending.pop() else {
                 break;
             };
-
             let id = stream.id;
-
             let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                 Some(s) if s.allowed_paths.is_empty() || s.allowed_paths.contains(&path_id) => s,
-                // Stream was reset, re-pinned to different paths, or has no pending data
                 _ => continue,
             };
-
-            // Reset streams aren't removed from the pending list and still exist while the peer
-            // hasn't acknowledged the reset, but should not generate STREAM frames, so we need to
-            // check for them explicitly.
             if stream.is_reset() {
                 continue;
             }
-
-            // Now that we know the `StreamId`, we can better account for how many bytes
-            // are required to encode it.
-            let max_buf_size = builder.frame_space_remaining() - 1 - VarInt::size(id.into());
-            let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+            // Reserve room for the type byte, the stream id, and an always-present length field (up
+            // to 8 bytes): unlike the live PacketBuilder, the `conn` coordinator appends an AEAD tag
+            // (and possibly other frames) after this one, so STREAM frames here must be
+            // length-delimited rather than run to the end of the packet.
+            let max_buf_size = remaining.saturating_sub(1 + VarInt::size(id.into()) + 8);
+            let (offsets, _encode_length) = stream.pending.poll_transmit(max_buf_size);
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
                 stream.fin_pending = false;
             }
-
+            let priority = stream.priority;
             if stream.is_pending() {
-                // If the stream still has pending data, reinsert it, possibly with an updated priority value
-                // Fairness with other streams is achieved by implementing round-robin scheduling,
-                // so that the other streams will have a chance to write data
-                // before we touch this stream again.
-                if fair {
-                    pending.push_pending(id, stream.priority);
-                } else {
-                    pending.reinsert_pending(id, stream.priority);
-                }
+                pending.push_pending(id, priority);
             }
-
             let meta = frame::StreamMeta { id, offsets, fin };
-            let mut offsets = meta.offsets.clone();
-            builder.write_frame(meta.encoder(encode_length), stats);
-
-            // The range might not be retrievable in a single `get` if it is
-            // stored in noncontiguous fashion. Therefore this loop iterates
-            // until the range is fully copied into the frame.
-            while offsets.start != offsets.end {
-                let data = stream.pending.get(offsets.clone());
-                offsets.start += data.len() as u64;
-                builder.put_slice(data);
+            let mut copy = meta.offsets.clone();
+            let start = buf.len();
+            // Always encode the length so the frame is self-delimiting (see above).
+            meta.encoder(true).encode(buf);
+            while copy.start != copy.end {
+                let data = stream.pending.get(copy.clone());
+                copy.start += data.len() as u64;
+                buf.put_slice(data);
             }
+            remaining = remaining.saturating_sub(buf.len() - start);
+            wrote = true;
+        }
+        wrote
+    }
+
+    /// Draw pending connection/stream flow-control frames (MAX_DATA, MAX_STREAM_DATA) for the
+    /// `conn` coordinator into `buf`, clearing the corresponding pending flags. This is the
+    /// `TransmitBuf`-free counterpart to the MAX_DATA / MAX_STREAM_DATA arms of
+    /// [`StreamsState::write_control_frames`]; it advances `sent_max_data` /
+    /// `record_sent_max_stream_data` so updates are not re-sent until the window grows further.
+    ///
+    /// v0: drains all pending entries unconditionally (no per-packet space budget — the caller
+    /// carries them on one carrier path). With credit-on-receipt these are the windows the receiver
+    /// advertises as data is buffered.
+    pub(crate) fn draw_flow_control_frames(&mut self, pending: &mut Retransmits, buf: &mut Vec<u8>) {
+        use crate::coding::Encodable;
+
+        if std::mem::take(&mut pending.max_data) {
+            let max = VarInt::try_from(self.local_max_data).unwrap_or(VarInt::MAX);
+            if max > self.sent_max_data {
+                self.sent_max_data = max;
+            }
+            frame::MaxData(max).encode(buf);
+        }
+
+        let ids: Vec<StreamId> = pending.max_stream_data.iter().copied().collect();
+        for id in ids {
+            pending.max_stream_data.remove(&id);
+            let Some(rs) = self
+                .recv
+                .get_mut(&id)
+                .and_then(|s| s.as_mut())
+                .and_then(|s| s.as_open_recv_mut())
+            else {
+                continue;
+            };
+            if !rs.can_send_flow_control() {
+                continue;
+            }
+            let (max, _) = rs.max_stream_data(self.stream_receive_window, self.receipt_cap);
+            rs.record_sent_max_stream_data(max);
+            frame::MaxStreamData { id, offset: max }.encode(buf);
         }
     }
 
-    #[cfg(test)]
-    fn write_frames_for_test(
-        &mut self,
-        path_id: PathId,
-        capacity: usize,
-        fair: bool,
-    ) -> frame::StreamMetaVec {
-        use crate::connection::transmit::TransmitBuf;
-        let mut buf = Vec::with_capacity(capacity);
-        let mut transmit_buf = TransmitBuf::new(&mut buf, std::num::NonZeroUsize::MIN, 1_200);
-        let builder = &mut PacketBuilder::simple_data_buf(&mut transmit_buf, capacity);
-        let stats = &mut FrameStats::default();
-        self.write_stream_frames(builder, path_id, fair, stats);
-        builder.stream_frames().clone()
-    }
 
     /// Notify the application that new streams were opened or a stream became readable.
     fn on_stream_frame(&mut self, notify_readable: bool, stream: StreamId) {
@@ -900,7 +850,47 @@ impl StreamsState {
         expanded
     }
 
-    pub(super) fn insert(&mut self, remote: bool, id: StreamId) {
+    /// Enable credit-on-receipt flow control with the given per-stream buffered-unread cap, or
+    /// disable it with `None` (the default, read-coupled). See [`Self::receipt_cap`]. The cap is
+    /// expected to be at least `stream_receive_window`; smaller values are floored to it so the
+    /// advertised window never drops below the read-coupled baseline.
+    pub(crate) fn set_credit_on_receipt(&mut self, cap: Option<u64>) {
+        self.receipt_cap = cap;
+    }
+
+    /// Drain the streams that advanced their window on receipt and owe a `MAX_STREAM_DATA`. The
+    /// caller (the multipath receive merge) queues these onto its send path.
+    pub(crate) fn take_receipt_max_stream_data(&mut self) -> impl Iterator<Item = StreamId> + '_ {
+        self.receipt_max_stream_data.drain()
+    }
+
+    /// Convert the per-path send-pending map to multipath, with a queue for each of `paths`, so a
+    /// written stream is offered to every path and can be drawn (and thus split) across them.
+    #[cfg(test)]
+    pub(crate) fn init_multipath_pending(&mut self, paths: &[PathId]) {
+        let max = paths.iter().copied().max().unwrap_or(PathId::INITIAL);
+        let mut pending = PathMap::new(max);
+        for &p in paths {
+            pending.insert(p, PendingStreamsQueue::new());
+        }
+        self.pending = pending;
+    }
+
+    /// Grant generous peer-side send limits for tests (in lieu of applying the peer's transport
+    /// parameters via a handshake): the connection send budget, the per-direction stream count, and
+    /// the per-stream send window.
+    #[cfg(test)]
+    pub(crate) fn grant_send_limits(&mut self, max_data: u64, max_streams: u64, max_stream_data: u32) {
+        self.max_data = max_data;
+        self.max[Dir::Bi as usize] = max_streams;
+        self.max[Dir::Uni as usize] = max_streams;
+        let v = VarInt::from_u32(max_stream_data);
+        self.initial_max_stream_data_uni = v;
+        self.initial_max_stream_data_bidi_local = v;
+        self.initial_max_stream_data_bidi_remote = v;
+    }
+
+    pub(crate) fn insert(&mut self, remote: bool, id: StreamId) {
         let bi = id.dir() == Dir::Bi;
         // bidirectional OR (unidirectional AND NOT remote)
         if bi || !remote {
@@ -921,7 +911,7 @@ impl StreamsState {
     /// queued, the [`Recv::record_sent_max_stream_data`] function should be called to
     /// suppress sending further updates until the window increases significantly
     /// again.
-    pub(super) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
+    pub(crate) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
         if credits > self.receive_window_shrink_debt {
             let net_credits = credits - self.receive_window_shrink_debt;
             self.local_max_data = self.local_max_data.saturating_add(net_credits);
@@ -944,7 +934,7 @@ impl StreamsState {
     }
 
     /// Update counters for removal of a stream
-    pub(super) fn stream_freed(&mut self, id: StreamId, half: StreamHalf) {
+    pub(crate) fn stream_freed(&mut self, id: StreamId, half: StreamHalf) {
         if id.initiator() != self.side {
             let fully_free = id.dir() == Dir::Uni
                 || match half {
@@ -961,12 +951,12 @@ impl StreamsState {
         }
     }
 
-    pub(super) fn stream_recv_freed(&mut self, id: StreamId, recv: StreamRecv) {
+    pub(crate) fn stream_recv_freed(&mut self, id: StreamId, recv: StreamRecv) {
         self.free_recv.push(recv.free(self.stream_receive_window));
         self.stream_freed(id, StreamHalf::Recv);
     }
 
-    pub(super) fn max_send_data(&self, id: StreamId) -> VarInt {
+    pub(crate) fn max_send_data(&self, id: StreamId) -> VarInt {
         let remote = self.side != id.initiator();
         match id.dir() {
             Dir::Uni => self.initial_max_stream_data_uni,
@@ -1030,14 +1020,14 @@ impl StreamsState {
 }
 
 #[inline]
-pub(super) fn get_or_insert_send(
+pub(crate) fn get_or_insert_send(
     max_data: VarInt,
 ) -> impl Fn(&mut Option<Box<Send>>) -> &mut Box<Send> {
     move |opt| opt.get_or_insert_with(|| Send::new(max_data))
 }
 
 #[inline]
-pub(super) fn get_or_insert_recv(
+pub(crate) fn get_or_insert_recv(
     initial_max_data: u64,
 ) -> impl FnMut(&mut Option<StreamRecv>) -> &mut Recv {
     move |opt| {
@@ -1056,7 +1046,7 @@ mod tests {
     use super::*;
     use crate::{
         PathId, ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
-        connection::{State as ConnState, Streams},
+        conn::{State as ConnState, streams::Streams},
     };
     use bytes::Bytes;
 
@@ -1071,6 +1061,113 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    const RECEIPT_CAP: u64 = 4 * 1024 * 1024;
+
+    // Credit-on-receipt advances the connection window when data is buffered, not only when it is
+    // read; with the flag off (read-coupled) receipt issues no connection credit.
+    #[test]
+    fn credit_on_receipt_advances_conn_window_on_receipt() {
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+        const N: usize = 4096;
+        let frame = || frame::Stream {
+            id,
+            offset: 0,
+            fin: false,
+            data: Bytes::from_static(&[0; N]),
+        };
+
+        let mut on = make(Side::Server);
+        on.set_credit_on_receipt(Some(RECEIPT_CAP));
+        let base = on.local_max_data;
+        let _ = on.received(frame(), N).unwrap();
+        assert_eq!(
+            on.local_max_data,
+            base + N as u64,
+            "receipt advances the connection window under credit-on-receipt"
+        );
+
+        let mut off = make(Side::Server);
+        let base_off = off.local_max_data;
+        let _ = off.received(frame(), N).unwrap();
+        assert_eq!(
+            off.local_max_data, base_off,
+            "read-coupled: buffered receipt issues no connection credit"
+        );
+    }
+
+    // Conservation under RESET: receipt already credited [bytes_read, end), so the reset must credit
+    // only the residual past the high-water. Total connection credit equals final_offset, not more.
+    #[test]
+    fn credit_on_receipt_no_double_credit_on_reset() {
+        let mut s = make(Side::Server);
+        s.set_credit_on_receipt(Some(RECEIPT_CAP));
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+        let base = s.local_max_data;
+        const E: usize = 4096;
+        const F: u64 = 6000;
+        let _ = s
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; E]),
+                },
+                E,
+            )
+            .unwrap();
+        assert_eq!(s.local_max_data, base + E as u64);
+        let _ = s
+            .received_reset(frame::ResetStream {
+                id,
+                error_code: VarInt::from_u32(0),
+                final_offset: VarInt::from_u32(F as u32),
+            })
+            .unwrap();
+        assert_eq!(
+            s.local_max_data,
+            base + F,
+            "total connection credit equals final_offset — no double-count of [bytes_read, end)"
+        );
+    }
+
+    // Conservation under application STOP: the buffered span was credited on receipt, so stop must
+    // not credit it again.
+    #[test]
+    fn credit_on_receipt_no_double_credit_on_stop() {
+        let mut s = make(Side::Server);
+        s.set_credit_on_receipt(Some(RECEIPT_CAP));
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+        let base = s.local_max_data;
+        const E: usize = 4096;
+        let _ = s
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; E]),
+                },
+                E,
+            )
+            .unwrap();
+        assert_eq!(s.local_max_data, base + E as u64);
+
+        let mut pending = Retransmits::default();
+        RecvStream {
+            id,
+            state: &mut s,
+            pending: &mut pending,
+        }
+        .stop(VarInt::from_u32(0))
+        .unwrap();
+        assert_eq!(
+            s.local_max_data,
+            base + E as u64,
+            "stop must not re-credit receipt-credited bytes"
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{
     ConnectionId,
     coding::{self, BufExt, BufMutExt},
-    connection::PathId,
+    conn::paths::PathId,
     crypto,
 };
 

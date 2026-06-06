@@ -1,15 +1,15 @@
 use tracing::{debug, trace};
 
 use crate::Instant;
-use crate::connection::PathId;
-use crate::connection::spaces::PacketSpace;
+use crate::conn::paths::PathId;
+use crate::conn::spaces::PacketSpace;
 use crate::crypto::{HeaderKey, KeyPair, PacketKey};
 use crate::packet::{Epoch, Packet, PartialDecode};
 use crate::token::ResetToken;
 use crate::{RESET_TOKEN_SIZE, TransportError};
 
 /// Removes header protection of a packet, or returns `None` if the packet was dropped
-pub(super) fn unprotect_header(
+pub(crate) fn unprotect_header(
     partial_decode: PartialDecode,
     spaces: &[PacketSpace; 3],
     zero_rtt_crypto: Option<&ZeroRttCrypto>,
@@ -58,18 +58,18 @@ pub(super) fn unprotect_header(
     }
 }
 
-pub(super) struct UnprotectHeaderResult {
+pub(crate) struct UnprotectHeaderResult {
     /// The packet with the now unprotected header (`None` in the case of stateless reset packets
     /// that fail to be decoded)
-    pub(super) packet: Option<Packet>,
+    pub(crate) packet: Option<Packet>,
     /// Whether the packet was a stateless reset packet
-    pub(super) stateless_reset: bool,
+    pub(crate) stateless_reset: bool,
 }
 
 /// Decrypts a packet's body in-place
 ///
 /// Use `None` for `path_id` if MPQUIC is not enabled.
-pub(super) fn decrypt_packet_body(
+pub(crate) fn decrypt_packet_body(
     packet: &mut Packet,
     spaces: &[PacketSpace; 3],
     path_id: Option<PathId>,
@@ -159,31 +159,31 @@ pub(super) fn decrypt_packet_body(
     }))
 }
 
-pub(super) struct DecryptPacketResult {
+pub(crate) struct DecryptPacketResult {
     /// The packet number
-    pub(super) number: u64,
+    pub(crate) number: u64,
     /// Whether a locally initiated key update has been acknowledged by the peer
-    pub(super) outgoing_key_update_acked: bool,
+    pub(crate) outgoing_key_update_acked: bool,
     /// Whether the peer has initiated a key update
-    pub(super) incoming_key_update: bool,
+    pub(crate) incoming_key_update: bool,
 }
 
-pub(super) struct PrevCrypto {
+pub(crate) struct PrevCrypto {
     /// The keys used for the previous key phase, temporarily retained to decrypt packets sent by
     /// the peer prior to its own key update.
-    pub(super) crypto: KeyPair<Box<dyn PacketKey>>,
+    pub(crate) crypto: KeyPair<Box<dyn PacketKey>>,
     /// The incoming packet that ends the interval for which these keys are applicable, and the time
     /// of its receipt.
     ///
     /// Incoming packets should be decrypted using these keys iff this is `None` or their packet
     /// number is lower. `None` indicates that we have not yet received a packet using newer keys,
     /// which implies that the update was locally initiated.
-    pub(super) end_packet: Option<(u64, Instant)>,
+    pub(crate) end_packet: Option<(u64, Instant)>,
     /// Whether the following key phase is from a remotely initiated update that we haven't acked
-    pub(super) update_unacked: bool,
+    pub(crate) update_unacked: bool,
 }
 
-pub(super) struct ZeroRttCrypto {
-    pub(super) header: Box<dyn HeaderKey>,
-    pub(super) packet: Box<dyn PacketKey>,
+pub(crate) struct ZeroRttCrypto {
+    pub(crate) header: Box<dyn HeaderKey>,
+    pub(crate) packet: Box<dyn PacketKey>,
 }

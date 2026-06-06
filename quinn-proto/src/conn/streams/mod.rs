@@ -26,14 +26,20 @@ use state::{get_or_insert_recv, get_or_insert_send};
 
 /// Access to streams
 pub struct Streams<'a> {
-    pub(super) state: &'a mut StreamsState,
-    pub(super) conn_state: &'a super::State,
+    pub(crate) state: &'a mut StreamsState,
+    pub(crate) conn_state: &'a super::State,
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
 impl<'a> Streams<'a> {
     #[cfg(fuzzing)]
     pub fn new(state: &'a mut StreamsState, conn_state: &'a super::State) -> Self {
+        Self { state, conn_state }
+    }
+
+    /// Construct a streams accessor over shared state (used by the `conn` rewrite's stream API).
+    #[cfg(not(fuzzing))]
+    pub(crate) fn new(state: &'a mut StreamsState, conn_state: &'a super::State) -> Self {
         Self { state, conn_state }
     }
 
@@ -100,12 +106,25 @@ impl<'a> Streams<'a> {
 
 /// Access to streams
 pub struct RecvStream<'a> {
-    pub(super) id: StreamId,
-    pub(super) state: &'a mut StreamsState,
-    pub(super) pending: &'a mut Retransmits,
+    pub(crate) id: StreamId,
+    pub(crate) state: &'a mut StreamsState,
+    pub(crate) pending: &'a mut Retransmits,
 }
 
-impl RecvStream<'_> {
+impl<'a> RecvStream<'a> {
+    /// Construct a recv-stream accessor over shared state (used by the `conn` rewrite's stream API).
+    pub(crate) fn new(
+        id: StreamId,
+        state: &'a mut StreamsState,
+        pending: &'a mut Retransmits,
+    ) -> Self {
+        Self {
+            id,
+            state,
+            pending,
+        }
+    }
+
     /// Read from the given recv stream
     ///
     /// `max_length` limits the maximum size of the returned `Bytes` value; passing `usize::MAX`
@@ -153,6 +172,16 @@ impl RecvStream<'_> {
             self.state.stream_recv_freed(self.id, recv);
         }
 
+        // Under credit-on-receipt the buffered span [bytes_read, end) was already credited at the
+        // connection level when it arrived, so discarding it on stop must not credit it again
+        // (that would inflate the window past receive_window). The residual past the high-water is
+        // zero for a still-open stream, so credit nothing here; a later RESET_STREAM accounts for
+        // any final-size residual.
+        let read_credits = if self.state.receipt_cap.is_some() {
+            0
+        } else {
+            read_credits
+        };
         if self.state.add_read_credits(read_credits).should_transmit() {
             self.pending.max_data = true;
         }
@@ -191,16 +220,32 @@ impl RecvStream<'_> {
 
 /// Access to streams
 pub struct SendStream<'a> {
-    pub(super) id: StreamId,
-    pub(super) state: &'a mut StreamsState,
-    pub(super) pending: &'a mut Retransmits,
-    pub(super) conn_state: &'a super::State,
+    pub(crate) id: StreamId,
+    pub(crate) state: &'a mut StreamsState,
+    pub(crate) pending: &'a mut Retransmits,
+    pub(crate) conn_state: &'a super::State,
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
 impl<'a> SendStream<'a> {
     #[cfg(fuzzing)]
     pub fn new(
+        id: StreamId,
+        state: &'a mut StreamsState,
+        pending: &'a mut Retransmits,
+        conn_state: &'a super::State,
+    ) -> Self {
+        Self {
+            id,
+            state,
+            pending,
+            conn_state,
+        }
+    }
+
+    /// Construct a send-stream accessor over shared state (used by the `conn` rewrite's stream API).
+    #[cfg(not(fuzzing))]
+    pub(crate) fn new(
         id: StreamId,
         state: &'a mut StreamsState,
         pending: &'a mut Retransmits,

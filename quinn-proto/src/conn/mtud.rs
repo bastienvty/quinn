@@ -79,7 +79,7 @@ impl MtuDiscovery {
         }
     }
 
-    pub(super) fn reset(&mut self, current_mtu: u16, min_mtu: u16) {
+    pub(crate) fn reset(&mut self, current_mtu: u16, min_mtu: u16) {
         self.current_mtu = current_mtu;
         if let Some(state) = self.state.take() {
             self.state = Some(EnabledMtuDiscovery::new(state.config));

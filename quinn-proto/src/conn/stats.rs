@@ -2,7 +2,7 @@
 
 use crate::{
     Duration,
-    connection::{PathDataState, PathState},
+    conn::{PathDataState, PathState},
     frame::FrameType,
 };
 
