@@ -1267,6 +1267,7 @@ impl Connection {
             .pending
             .path_abandons
             .insert(path_id, error_code);
+        // TODO(@bastienvty): insert only at drop_path_state and work with liveness state instead
         self.abandoned_paths.push(path_id);
 
         self.timers.set(
@@ -3417,7 +3418,7 @@ impl Connection {
                         };
                         let local = data.addresses.local;
                         data.path_responses.push(number, challenge.0, remote);
-                        let needs_probe = remote == data.addresses.remote && data.validated;
+                        let needs_probe = remote == data.addresses.remote && data.is_validated();
 
                         path.pns_mut(Epoch::Data)
                             .pending_acks
@@ -3460,7 +3461,7 @@ impl Connection {
                             self.timers
                                 .stop(Timer::PerPath(path_id, PathTimer::PathValidation));
                             data.challenge = None;
-                            data.validated = true;
+                            data.validate();
                             if let Some((_, ref mut prev_path)) = path.prev {
                                 prev_path.challenge = None;
                                 prev_path.challenge_pending = false;
@@ -3774,6 +3775,7 @@ impl Connection {
                     );
                     self.timers
                         .stop(Timer::PerPath(id, PathTimer::AbandonConfirm));
+                    self.path_mut(id).map(|path| path.abandon());
                 }
                 Frame::PathStatus(status) => {
                     let status_type = status.to_type();
@@ -4552,7 +4554,7 @@ impl Connection {
     fn on_initial_path_validated(&mut self) {
         let path_id = PathId::INITIAL;
         let path_data = self.path_data_mut(path_id);
-        path_data.validated = true;
+        path_data.validate();
         let remote = path_data.addresses.remote;
         let ConnectionSide::Server { server_config } = &self.side else {
             return;

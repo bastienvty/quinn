@@ -412,6 +412,32 @@ impl fmt::Debug for PathDataState {
     }
 }
 
+/// How usable a path is, from initial address validation through to abandonment
+///
+/// This layers two concerns. [`Self::Validating`] reflects QUIC address validation and the
+/// anti-amplification limit it imposes. The remaining states track path health for failover
+/// once the path is usable.
+pub(super) enum Liveness {
+    /// The peer's address is not yet validated
+    ///
+    /// Held under the 3x anti-amplification limit until a sent PATH_CHALLENGE is answered by a
+    /// matching PATH_RESPONSE, which advances it to [`Self::Usable`].
+    Validating,
+    /// Validated and carrying traffic normally
+    Usable,
+    /// Still forwarding traffic, but showing signs of trouble that make it a poor primary choice
+    ///
+    /// A degraded path remains eligible to send, but failover prefers a healthier path when one
+    /// is available.
+    Degraded,
+    /// No longer passing traffic
+    ///
+    /// Retained so it can recover, but failover routes away from it until it does.
+    Failed,
+    /// Closed and no longer part of the connection, pending removal
+    Abandoned,
+}
+
 /// Description of a particular network path
 pub(super) struct PathData {
     pub(super) addresses: FourTuple,
@@ -435,11 +461,8 @@ pub(super) struct PathData {
     pub(super) app_limited: bool,
     pub(super) challenge: Option<u64>,
     pub(super) challenge_pending: bool,
-    /// Whether we're certain the peer can both send and receive on this address
-    ///
-    /// Initially equal to `use_stateless_retry` for servers, and becomes false again on every
-    /// migration. Always true for clients.
-    pub(super) validated: bool,
+    /// Current usability of this path, from address validation through to abandonment
+    liveness: Liveness,
     /// Total size of all UDP datagrams sent on this path
     pub(super) total_sent: u64,
     /// Total size of all UDP datagrams received on this path
@@ -506,7 +529,7 @@ impl PathData {
             app_limited: false,
             challenge: None,
             challenge_pending: false,
-            validated: false,
+            liveness: Liveness::Validating,
             total_sent: 0,
             total_recvd: 0,
             mtud: config
@@ -563,7 +586,7 @@ impl PathData {
             app_limited: false,
             challenge: None,
             challenge_pending: false,
-            validated: false,
+            liveness: Liveness::Validating,
             total_sent: 0,
             total_recvd: 0,
             mtud: prev.mtud.clone(),
@@ -598,7 +621,8 @@ impl PathData {
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
     /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
     pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
-        !self.validated && self.total_recvd * 3 < self.total_sent + bytes_to_send
+        matches!(self.liveness, Liveness::Validating)
+            && self.total_recvd * 3 < self.total_sent + bytes_to_send
     }
 
     /// Returns the path's current MTU
@@ -652,6 +676,20 @@ impl PathData {
 
     pub(super) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(super) fn validate(&mut self) {
+        if matches!(self.liveness, Liveness::Validating) {
+            self.liveness = Liveness::Usable;
+        }
+    }
+
+    pub(super) fn is_validated(&self) -> bool {
+        !matches!(self.liveness, Liveness::Validating | Liveness::Abandoned)
+    }
+
+    pub(super) fn abandon(&mut self) {
+        self.liveness = Liveness::Abandoned;
     }
 }
 

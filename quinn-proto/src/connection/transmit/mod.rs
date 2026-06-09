@@ -161,7 +161,7 @@ impl<'a> Transmitter<'a> {
             .iter()
             .filter_map(|(id, p)| Some((id, p.data.active()?)))
         {
-            if !self.conn.abandoned_paths.contains(&path_id) && path.validated {
+            if !self.conn.abandoned_paths.contains(&path_id) && path.is_validated() {
                 let is_available = matches!(
                     path.path_status.effective_status(side),
                     PathStatusType::Available
