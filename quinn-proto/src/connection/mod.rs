@@ -1116,6 +1116,18 @@ impl Connection {
         }
     }
 
+    /// Sets the current priority of a path
+    pub fn set_path_priority(
+        &mut self,
+        path_id: PathId,
+        priority: u8,
+    ) -> Result<u8, ClosePathError> {
+        self.path_mut(path_id)
+            .map(|path| std::mem::replace(&mut path.priority, priority))
+            .ok_or(ClosePathError::AlreadyClosed)
+        // TODO(@bastienvty): update stream order paths with its new priority
+    }
+
     /// Returns the current remote [`PathStatusType`] of a path
     pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatusType> {
         self.path(path_id)

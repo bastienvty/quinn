@@ -105,6 +105,17 @@ impl Path {
             .remote_path_status(self.id)
     }
 
+    /// Set the priority of this path.
+    ///
+    /// Returns the previous priority on success.
+    pub fn set_priority(&self, priority: u8) -> Result<u8, ClosePathError> {
+        self.conn
+            .state
+            .lock("set_path_priority")
+            .inner
+            .set_path_priority(self.id, priority)
+    }
+
     /// Request that a PING frame be sent on this path
     pub fn ping(&self) {
         let mut state = self.conn.state.lock("ping_path");

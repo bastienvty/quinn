@@ -222,7 +222,7 @@ impl PathState {
 
     /// Sets the stateless reset token for this path, replacing any previously stored token.
     pub(super) fn new_token(&mut self, token: ResetToken) {
-        self.stateless_reset_token = Some(token);
+        self.stateless_reset_token.replace(token);
     }
 }
 
@@ -474,6 +474,7 @@ pub(super) struct PathData {
 
     /// Tag uniquely identifying a path in a connection
     generation: u64,
+    pub(super) priority: u8,
 
     /// Rate sampler for the path to help cca
     pub(crate) rate_sampler: delivery_rate::RateSampler,
@@ -532,6 +533,7 @@ impl PathData {
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
             generation,
+            priority: 0,
             rate_sampler: delivery_rate::RateSampler::new(now),
             #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: None,
@@ -574,6 +576,7 @@ impl PathData {
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
+            priority: prev.priority,
             rate_sampler: prev.rate_sampler.clone(),
             #[cfg(feature = "recv-ts")]
             ack_timestamp_builder: prev.ack_timestamp_builder.clone(),
