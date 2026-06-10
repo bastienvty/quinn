@@ -1623,9 +1623,8 @@ mod tests {
         assert_eq!(high.write(&[0; 200]).unwrap(), 200);
         assert_eq!(server.pending_streams_count(), 2);
 
-        // Requeue the high priority stream to lowest priority. The initial send
-        // still uses high priority since it's queued that way. After that it will
-        // switch to low priority
+        // Lower the stream's priority below mid's. `set_priority` reorders it in place, so the
+        // change takes effect on the very next send rather than waiting for a pop-and-reinsert.
         let mut high = SendStream {
             id: id_high,
             state: &mut server,
@@ -1634,18 +1633,20 @@ mod tests {
         };
         high.set_priority(-1).unwrap();
 
+        // mid (priority 0) now outranks the demoted high (priority -1) and drains first; high
+        // follows with a partial frame in the remaining space.
         let meta = server.write_frames_for_test(PATH_ID, 40, true);
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].id, id_high);
-
-        // After requeuing we should end up with 2 priorities - not 3
-        assert_eq!(server.pending_streams_count(), 2);
-
-        // Send the remaining data. The initial mid priority one should go first now
-        let meta = server.write_frames_for_test(PATH_ID, 1000 - 40, true);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
+
+        // The reorder didn't duplicate the stream: only high is still queued.
+        assert_eq!(server.pending_streams_count(), 1);
+
+        // Send the remaining data; high drains.
+        let meta = server.write_frames_for_test(PATH_ID, 1000 - 40, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id_high);
 
         assert!(!server.can_send_stream_data(PATH_ID));
         assert_eq!(server.pending_streams_count(), 0);
@@ -2293,6 +2294,8 @@ mod tests {
         });
         server.promote_send(PathId(1));
         server.new_path(PathId(1));
+        // Both paths share priority 0; mark path 1 usable so it joins the initial path's tier.
+        server.on_path_usable_changed(PathId(1), true);
 
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
@@ -2302,7 +2305,7 @@ mod tests {
         .open(Dir::Bi)
         .unwrap();
 
-        // No pin so all paths are used
+        // No pin, so the stream tiers onto every usable path in its best tier
         let mut stream = SendStream {
             id,
             state: &mut server,
@@ -2311,7 +2314,7 @@ mod tests {
         };
         stream.write(&[0u8; 200]).unwrap();
 
-        // Stream should be queued on all paths
+        // Queued on both paths of the tied tier
         assert!(server.pending.get(PathId(0)).unwrap().contains(id));
         assert!(server.pending.get(PathId(1)).unwrap().contains(id));
 
@@ -2325,14 +2328,13 @@ mod tests {
             pending: &mut pending,
             conn_state: &state,
         };
-        // Pin to path 0
+        // Pin to path 0: the stream re-tiers immediately and leaves every other queue.
         stream.update_paths(&[PathId(0)]).unwrap();
 
-        // stream still in pending queues but will only be sent on path 0
         assert!(server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
 
-        // no duplicate
+        // No duplicate on path 0
         assert_eq!(
             server
                 .pending
@@ -2344,7 +2346,7 @@ mod tests {
             1
         );
 
-        // trying to write on path 1 for stream will fail/drop it from the queue
+        // Path 1 has nothing to send for the stream; path 0 carries it
         let meta = server.write_frames_for_test(PathId(1), 100, true);
         assert!(meta.is_empty());
         let meta = server.write_frames_for_test(PathId(0), 100, true);
@@ -2353,5 +2355,90 @@ mod tests {
 
         assert!(server.pending.get(PathId(0)).unwrap().contains(id));
         assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+    }
+
+    #[test]
+    fn pinned_stream_fails_over_across_tiers() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 3u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+
+        // Three usable paths. Path 0 (initial) and path 1 share the best priority (0); path 2 is a
+        // worse tier (priority 1)
+        server.promote_send(PathId(2));
+        server.new_path(PathId(1));
+        server.new_path(PathId(2));
+        server.on_path_usable_changed(PathId(1), true);
+        server.on_path_usable_changed(PathId(2), true);
+        server.on_path_priority_changed(PathId(2), 1);
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.write(&[0u8; 200]).unwrap();
+        // Pin to paths 1 and 2, which span two tiers
+        stream.update_paths(&[PathId(1), PathId(2)]).unwrap();
+
+        // The candidate tier is the min-priority usable subset of the pin set: path 1 only. Path 0
+        // is outside the pin set and path 2 is a worse tier, so neither carries the stream.
+        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.pending.get(PathId(2)).unwrap().contains(id));
+
+        // Only path 1 emits; the other paths have nothing queued. A small capacity keeps the
+        // stream pending so it survives the failover below.
+        assert!(server.write_frames_for_test(PathId(0), 60, true).is_empty());
+        assert!(server.write_frames_for_test(PathId(2), 60, true).is_empty());
+        let meta = server.write_frames_for_test(PathId(1), 60, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+
+        // Path 1 fails: the stream fails over to its next pinned tier, path 2.
+        server.on_path_usable_changed(PathId(1), false);
+        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(server.pending.get(PathId(2)).unwrap().contains(id));
+
+        // Now path 2 carries the remaining bytes and the failed path 1 emits nothing.
+        assert!(server.write_frames_for_test(PathId(1), 60, true).is_empty());
+        let meta = server.write_frames_for_test(PathId(2), 60, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+
+        // Path 1 recovers: the better tier reclaims the stream and drains it.
+        server.on_path_usable_changed(PathId(1), true);
+        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.pending.get(PathId(2)).unwrap().contains(id));
+
+        assert!(
+            server
+                .write_frames_for_test(PathId(2), 200, true)
+                .is_empty()
+        );
+        let meta = server.write_frames_for_test(PathId(1), 200, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+
+        // Fully drained: the stream is gone from every queue.
+        assert!(!server.can_send_stream_data(PathId(0)));
+        assert!(!server.can_send_stream_data(PathId(1)));
+        assert!(!server.can_send_stream_data(PathId(2)));
+        assert_eq!(server.pending_streams_count(), 0);
     }
 }
