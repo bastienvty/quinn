@@ -4560,13 +4560,8 @@ impl Connection {
     fn on_initial_path_validated(&mut self) {
         let path_id = PathId::INITIAL;
         let path_data = self.path_data_mut(path_id);
-        let newly_usable = path_data.validate();
+        path_data.validate();
         let remote = path_data.addresses.remote;
-        // The initial queue is born usable for the 0-RTT/handshake window, so this is normally a
-        // no-op; notify anyway to keep the usability source of truth in one place.
-        if newly_usable {
-            self.streams.on_path_usable_changed(path_id, true);
-        }
         let ConnectionSide::Server { server_config } = &self.side else {
             return;
         };

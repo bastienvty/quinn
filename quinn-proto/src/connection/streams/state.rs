@@ -2283,8 +2283,7 @@ mod tests {
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
     }
 
-    #[test]
-    fn path_stream_pinning() {
+    fn two_tied_paths() -> StreamsState {
         let mut server = make(Side::Server);
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
@@ -2294,8 +2293,13 @@ mod tests {
         });
         server.promote_send(PathId(1));
         server.new_path(PathId(1));
-        // Both paths share priority 0; mark path 1 usable so it joins the initial path's tier.
         server.on_path_usable_changed(PathId(1), true);
+        server
+    }
+
+    #[test]
+    fn path_stream_pinning() {
+        let mut server = two_tied_paths();
 
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
@@ -2440,5 +2444,184 @@ mod tests {
         assert!(!server.can_send_stream_data(PathId(1)));
         assert!(!server.can_send_stream_data(PathId(2)));
         assert_eq!(server.pending_streams_count(), 0);
+    }
+
+    #[test]
+    fn drain_removes_stream_from_tied_sibling() {
+        let mut server = two_tied_paths();
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        // Unpinned: the stream joins both tied queues.
+        SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .write(b"hi")
+        .unwrap();
+        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+
+        // Draining it on path 0 must evict it from path 1 too, so the tied sibling can't re-send it.
+        let meta = server.write_frames_for_test(PathId(0), 100, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.can_send_stream_data(PathId(0)));
+        assert!(!server.can_send_stream_data(PathId(1)));
+    }
+
+    #[test]
+    fn tied_paths_spread_without_double_send() {
+        let mut server = two_tied_paths();
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .write(&[0u8; 200])
+        .unwrap();
+
+        // Alternate small writes across the two tied paths and collect every emitted byte range.
+        let mut ranges = Vec::new();
+        for _ in 0..100 {
+            let a = server.write_frames_for_test(PathId(0), 40, true);
+            let b = server.write_frames_for_test(PathId(1), 40, true);
+            ranges.extend(a.iter().chain(b.iter()).map(|f| f.offsets.clone()));
+            if a.is_empty() && b.is_empty() {
+                break;
+            }
+        }
+
+        // The ranges must tile [0, 200) exactly: each starts where the previous ended, so there is
+        // no gap (a byte never sent) and no overlap (a byte sent twice across the two paths).
+        ranges.sort_by_key(|r| r.start);
+        let mut next = 0;
+        for r in &ranges {
+            assert_eq!(r.start, next, "gap or overlap before offset {next}");
+            next = r.end;
+        }
+        assert_eq!(next, 200);
+        assert_eq!(server.pending_streams_count(), 0);
+    }
+
+    #[test]
+    fn orphaned_stream_recovers_when_path_returns() {
+        let mut server = two_tied_paths();
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.write(&[0u8; 100]).unwrap();
+        // Pin to path 1 only, so its whole tier is a single path.
+        stream.update_paths(&[PathId(1)]).unwrap();
+        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+
+        // Path 1 fails: the tier is now empty, so the stream is orphaned in no queue at all.
+        server.on_path_usable_changed(PathId(1), false);
+        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.can_send_stream_data(PathId(0)));
+        assert!(!server.can_send_stream_data(PathId(1)));
+
+        // Path 1 returns: the orphan is recovered onto it and drains
+        server.on_path_usable_changed(PathId(1), true);
+        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        let meta = server.write_frames_for_test(PathId(1), 200, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+        assert_eq!(server.pending_streams_count(), 0);
+    }
+
+    #[test]
+    fn priority_change_rehomes_unpinned_stream() {
+        let mut server = two_tied_paths();
+        // Split the tie: path 0 is the better tier (1), path 1 the worse (2).
+        server.on_path_priority_changed(PathId(0), 1);
+        server.on_path_priority_changed(PathId(1), 2);
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        // Unpinned: the stream sits only in the best tier, path 0
+        SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .write(&[0u8; 100])
+        .unwrap();
+        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+
+        // Promote path 1 below path 0's value: it becomes the best tier and reclaims the stream.
+        server.on_path_priority_changed(PathId(1), 0);
+        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
+        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+    }
+
+    #[test]
+    fn unpinned_stream_bootstraps_on_initial_path() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 3u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        // The initial queue is born usable, so an unpinned write enqueues on it before any path
+        // validation has happened.
+        SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .write(b"hi")
+        .unwrap();
+        assert!(server.pending.get(PathId::INITIAL).unwrap().contains(id));
+        assert!(server.can_send_stream_data(PathId::INITIAL));
     }
 }
