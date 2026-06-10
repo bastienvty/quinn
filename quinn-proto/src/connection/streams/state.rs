@@ -4,7 +4,7 @@ use std::{
     mem,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, trace};
 
 use super::{
@@ -163,7 +163,7 @@ impl StreamsState {
             opened: [false, false],
             next_reported_remote: [0, 0],
             send_streams: 0,
-            pending: PathMap::Single(PendingStreamsQueue::new()),
+            pending: PathMap::Single(PendingStreamsQueue::new(true)),
             events: VecDeque::new(),
             connection_blocked: Vec::new(),
             max_data: 0,
@@ -391,15 +391,9 @@ impl StreamsState {
 
     /// Whether any stream data is queued for a specific path, regardless of control frames
     pub(crate) fn can_send_stream_data(&self, path_id: PathId) -> bool {
-        // Reset streams may linger in the pending stream list, but will never produce stream frames
-        self.pending.get(path_id).is_some_and(|q| {
-            q.iter().any(|stream| {
-                self.send
-                    .get(&stream.id)
-                    .and_then(|s| s.as_ref())
-                    .is_some_and(|s| !s.is_reset())
-            })
-        })
+        // Reset streams are removed from every queue at reset time, so a non-empty queue
+        // always holds a stream that can still produce STREAM frames.
+        self.pending.get(path_id).is_some_and(|q| !q.is_empty())
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
@@ -416,9 +410,9 @@ impl StreamsState {
             .get(path_id)
             .map(|q| {
                 q.iter()
-                    .filter_map(|stream| {
+                    .filter_map(|id| {
                         self.send
-                            .get(&stream.id)
+                            .get(&id)
                             .and_then(|s| s.as_ref())
                             .filter(|s| !s.is_reset())
                             .map(|s| s.pending.len())
@@ -540,28 +534,25 @@ impl StreamsState {
         fair: bool,
         stats: &mut FrameStats,
     ) {
-        let pending = match self.pending.get_mut(path_id) {
-            Some(p) => p,
-            None => return,
-        };
+        if !self.pending.contains_key(path_id) {
+            return;
+        }
         while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
-            // Pop the stream of the highest priority that currently has pending data
-            // If the stream still has some pending data left after writing, it will be reinserted, otherwise not
-            let Some(stream) = pending.pop() else {
+            // Pop the highest-priority stream with pending data from this path's queue. If it
+            // still has data after writing it is reinserted here; once fully drained it leaves
+            // every other queue of its tier.
+            let Some(id) = self.pending.get_mut(path_id).and_then(|p| p.pop()) else {
                 break;
             };
 
-            let id = stream.id;
-
             let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                Some(s) if s.allowed_paths.is_empty() || s.allowed_paths.contains(&path_id) => s,
-                // Stream was reset, re-pinned to different paths, or has no pending data
-                _ => continue,
+                Some(s) => s,
+                // Stream was closed
+                None => continue,
             };
 
-            // Reset streams aren't removed from the pending list and still exist while the peer
-            // hasn't acknowledged the reset, but should not generate STREAM frames, so we need to
-            // check for them explicitly.
+            // Reset streams are removed from every queue at reset time, but one may still be
+            // popped in the same packet it was reset. They must not generate STREAM frames.
             if stream.is_reset() {
                 continue;
             }
@@ -575,18 +566,8 @@ impl StreamsState {
             if fin {
                 stream.fin_pending = false;
             }
-
-            if stream.is_pending() {
-                // If the stream still has pending data, reinsert it, possibly with an updated priority value
-                // Fairness with other streams is achieved by implementing round-robin scheduling,
-                // so that the other streams will have a chance to write data
-                // before we touch this stream again.
-                if fair {
-                    pending.push_pending(id, stream.priority);
-                } else {
-                    pending.reinsert_pending(id, stream.priority);
-                }
-            }
+            let priority = stream.priority;
+            let still_pending = stream.is_pending();
 
             let meta = frame::StreamMeta { id, offsets, fin };
             let mut offsets = meta.offsets.clone();
@@ -599,6 +580,22 @@ impl StreamsState {
                 let data = stream.pending.get(offsets.clone());
                 offsets.start += data.len() as u64;
                 builder.put_slice(data);
+            }
+
+            // `stream` is no longer borrowed past this point.
+            if still_pending {
+                // Reinsert into this path's queue only. Round-robin (push_pending) lets other
+                // streams write first; reinsert_pending keeps writing this one when fairness is off.
+                if let Some(pending) = self.pending.get_mut(path_id) {
+                    if fair {
+                        pending.push_pending(id, priority);
+                    } else {
+                        pending.reinsert_pending(id, priority);
+                    }
+                }
+            } else {
+                // Fully drained: leave every other queue it was a member of.
+                self.dequeue_drained(id, path_id);
             }
         }
     }
@@ -676,25 +673,12 @@ impl StreamsState {
             None => return,
             Some(x) => x,
         };
-        if !stream.is_pending() {
-            if stream.allowed_paths.is_empty() {
-                self.pending.values_mut().for_each(|p| {
-                    if !p.contains(frame.id) {
-                        p.push_pending(frame.id, stream.priority);
-                    }
-                });
-            } else {
-                stream.allowed_paths.iter().for_each(|&path_id| {
-                    self.pending.get_mut(path_id).map(|p| {
-                        if !p.contains(frame.id) {
-                            p.push_pending(frame.id, stream.priority);
-                        }
-                    });
-                });
-            }
-        }
+        let was_pending = stream.is_pending();
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);
+        if !was_pending {
+            self.enqueue_pending(frame.id);
+        }
     }
 
     pub(crate) fn retransmit_all_for_0rtt(&mut self) {
@@ -977,12 +961,143 @@ impl StreamsState {
         }
     }
 
+    /// Minimum priority among eligible paths, or None if none are eligible.
+    fn tier_best(&self, allowed: &FxHashSet<PathId>) -> Option<u8> {
+        self.pending
+            .iter()
+            .filter(|(id, q)| Self::eligible(allowed, *id, q))
+            .map(|(_, q)| q.priority)
+            .min()
+    }
+
+    #[inline]
+    fn eligible(allowed: &FxHashSet<PathId>, path_id: PathId, q: &PendingStreamsQueue) -> bool {
+        q.usable && (allowed.is_empty() || allowed.contains(&path_id))
+    }
+
+    /// Insert a not-yet-queued stream into every queue of its candidate tier
+    pub(super) fn enqueue_pending(&mut self, id: StreamId) {
+        let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
+            return;
+        };
+        let priority = send.priority;
+        let allowed = &send.allowed_paths;
+
+        let Some(best) = self.tier_best(allowed) else {
+            return;
+        };
+
+        for (path_id, queue) in self.pending.iter_mut() {
+            if Self::eligible(allowed, path_id, queue) && queue.priority == best {
+                queue.push_pending(id, priority);
+            }
+        }
+    }
+
+    /// Re-derive a queued stream's candidate tier and move it to match
+    ///
+    /// Joins the in-tier queues it is missing from and leaves all the others. A stream that can no
+    /// longer send (not pending, reset, or stopped) is dropped from every queue.
+    pub(super) fn requeue_stream(&mut self, id: StreamId) {
+        let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
+            return;
+        };
+
+        // A stopped stream is awaiting an application reset and must not be (re)scheduled, even
+        // though it may still hold unsent data. `remove_path` empties the pin set of streams it
+        // abandons, and an empty pin set otherwise means "all paths", so without this a just
+        // abandoned stream would be revived onto every live path.
+        if !send.is_pending() || send.is_reset() || send.stop_reason.is_some() {
+            return self.dequeue_all(id);
+        }
+        let priority = send.priority;
+        let allowed = &send.allowed_paths;
+
+        let best = self.tier_best(allowed);
+
+        for (path_id, queue) in self.pending.iter_mut() {
+            let in_tier = best.is_some_and(|best| {
+                Self::eligible(allowed, path_id, queue) && queue.priority == best
+            });
+            if in_tier {
+                if !queue.contains(id) {
+                    queue.push_pending(id, priority);
+                }
+            } else {
+                queue.remove(id);
+            }
+        }
+    }
+
+    /// Re-derive every pending send stream's tier
+    ///
+    /// Scans all send streams, not just queue members. A stream whose whole tier died sits in no
+    /// queue (orphan) and must be recovered when a path comes back. Only invoked on path events.
+    fn requeue_pending(&mut self) {
+        let ids: Vec<StreamId> = self
+            .send
+            .iter()
+            .filter(|(_, s)| s.as_ref().is_some_and(|s| s.is_pending()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.requeue_stream(id);
+        }
+    }
+
+    /// React to a path's scheduling priority changing
+    ///
+    /// Lower value is more preferred. Re-tiers every pending stream so newly-preferred paths take
+    /// over and newly-demoted ones are abandoned.
+    pub(crate) fn on_path_priority_changed(&mut self, path_id: PathId, priority: u8) {
+        let Some(q) = self.pending.get_mut(path_id) else {
+            return;
+        };
+        if q.priority == priority {
+            return;
+        }
+        q.priority = priority;
+        self.requeue_pending();
+    }
+
+    /// React to a path gaining or losing the ability to carry stream data
+    ///
+    /// Driven by validation, failure, and recovery. Re-tiers every pending stream so a recovered
+    /// path picks up orphans and a failed one sheds its streams onto their next tier.
+    pub(crate) fn on_path_usable_changed(&mut self, path_id: PathId, usable: bool) {
+        let Some(q) = self.pending.get_mut(path_id) else {
+            return;
+        };
+        if q.usable == usable {
+            return;
+        }
+        q.usable = usable;
+        self.requeue_pending();
+    }
+
+    /// Remove a stream from every queue except `keep`, which already popped it
+    fn dequeue_drained(&mut self, id: StreamId, keep: PathId) {
+        for (path, queue) in self.pending.iter_mut() {
+            if path != keep {
+                queue.remove(id);
+            }
+        }
+    }
+
+    /// Remove a stream from every queue
+    pub(super) fn dequeue_all(&mut self, id: StreamId) {
+        for queue in self.pending.values_mut() {
+            queue.remove(id);
+        }
+    }
+
     pub(crate) fn promote_send(&mut self, max_path_id: PathId) {
         self.pending.promote(max_path_id);
     }
 
     pub(crate) fn new_path(&mut self, path_id: PathId) {
-        self.pending.insert(path_id, PendingStreamsQueue::new());
+        self.pending
+            .insert(path_id, PendingStreamsQueue::new(false));
     }
 
     pub(crate) fn remove_path(&mut self, path_id: PathId) {
@@ -1009,6 +1124,10 @@ impl StreamsState {
                 .push_back(StreamEvent::Stopped { id, error_code });
             self.on_stream_frame(false, id);
         }
+
+        // Streams that survived the removal may have lost their best tier with this path.
+        // Re-derive every pending stream so they fall to their next tier or are recovered.
+        self.requeue_pending();
     }
 
     #[cfg(test)]
@@ -2220,7 +2339,7 @@ mod tests {
                 .get(PathId(0))
                 .unwrap()
                 .iter()
-                .filter(|s| s.id == id)
+                .filter(|sid| *sid == id)
                 .count(),
             1
         );

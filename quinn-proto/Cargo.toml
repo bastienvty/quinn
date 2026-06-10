@@ -65,6 +65,7 @@ fastbloom = { workspace = true, optional = true }
 hotpath = { workspace = true }
 identity-hash = { workspace = true }
 lru-slab = { workspace = true }
+priority-queue = { workspace = true }
 qlog = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
 rand = { workspace = true }

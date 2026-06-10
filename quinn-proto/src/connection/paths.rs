@@ -678,10 +678,12 @@ impl PathData {
         self.generation
     }
 
-    pub(super) fn validate(&mut self) {
+    pub(super) fn validate(&mut self) -> bool {
         if matches!(self.liveness, Liveness::Validating) {
             self.liveness = Liveness::Usable;
+            return true;
         }
+        false
     }
 
     pub(super) fn is_validated(&self) -> bool {

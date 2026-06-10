@@ -1122,10 +1122,12 @@ impl Connection {
         path_id: PathId,
         priority: u8,
     ) -> Result<u8, ClosePathError> {
-        self.path_mut(path_id)
+        let prev = self
+            .path_mut(path_id)
             .map(|path| std::mem::replace(&mut path.priority, priority))
-            .ok_or(ClosePathError::AlreadyClosed)
-        // TODO(@bastienvty): update stream order paths with its new priority
+            .ok_or(ClosePathError::AlreadyClosed)?;
+        self.streams.on_path_priority_changed(path_id, priority);
+        Ok(prev)
     }
 
     /// Returns the current remote [`PathStatusType`] of a path
@@ -3448,6 +3450,7 @@ impl Connection {
                 }
                 Frame::PathResponse(response) => {
                     // Should always be `Some` as we ensured the path exists at `handle_packet`
+                    let mut newly_usable = false;
                     if let Some(path) = self.paths.get_mut(path_id) {
                         let data = match path.data.active_mut() {
                             Some(data) => data,
@@ -3461,7 +3464,7 @@ impl Connection {
                             self.timers
                                 .stop(Timer::PerPath(path_id, PathTimer::PathValidation));
                             data.challenge = None;
-                            data.validate();
+                            newly_usable = data.validate();
                             if let Some((_, ref mut prev_path)) = path.prev {
                                 prev_path.challenge = None;
                                 prev_path.challenge_pending = false;
@@ -3478,6 +3481,9 @@ impl Connection {
                                 "ignoring invalid PATH_RESPONSE for path {}", path_id
                             );
                         }
+                    }
+                    if newly_usable {
+                        self.streams.on_path_usable_changed(path_id, true);
                     }
                 }
                 Frame::MaxData(frame::MaxData(bytes)) => {
@@ -4554,8 +4560,13 @@ impl Connection {
     fn on_initial_path_validated(&mut self) {
         let path_id = PathId::INITIAL;
         let path_data = self.path_data_mut(path_id);
-        path_data.validate();
+        let newly_usable = path_data.validate();
         let remote = path_data.addresses.remote;
+        // The initial queue is born usable for the 0-RTT/handshake window, so this is normally a
+        // no-op; notify anyway to keep the usability source of truth in one place.
+        if newly_usable {
+            self.streams.on_path_usable_changed(path_id, true);
+        }
         let ConnectionSide::Server { server_config } = &self.side else {
             return;
         };

@@ -17,6 +17,7 @@ pub(crate) enum ConnectionEventInner {
     Datagram(DatagramConnectionEvent),
     /// New connection identifiers have been issued for the Connection
     NewIdentifiers(Vec<IssuedCid>, Instant),
+    // Interface() // TODO(@bastienvty): event of an interface happens (up/down)
 }
 
 /// Variant of [`ConnectionEventInner`].

@@ -34,7 +34,7 @@ pub struct SchedulerPathInfo<'a> {
     /// Whether the path has available capacity and is not congested
     pub is_ready: bool,
     /// Additional path-specific data (stream and datagram)
-    pub data: u64,
+    pub data: u64, // TODO(@bastienvty): &StreamsState and &DatagramState instead
 }
 
 /// Common interface for packet schedulers
