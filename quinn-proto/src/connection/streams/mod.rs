@@ -111,6 +111,21 @@ impl<'a> Streams<'a> {
         self.state
             .create_group(paths.iter().map(|(p, prio)| (PathId(p.as_raw()), *prio)))
     }
+
+    /// Change the priority of a candidate path within a steering group
+    ///
+    /// Lower values are more preferred. The group's carrying set is re-derived from the new
+    /// ranking at the next transmission, no streams are requeued. Applies equally to
+    /// [`GroupId::DEFAULT`], which re-ranks the connection's paths for unrestricted streams.
+    pub fn set_group_priority(
+        &mut self,
+        group: GroupId,
+        path: impl IntoPathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        self.state
+            .set_group_priority(group, PathId(path.as_raw()), priority)
+    }
 }
 
 /// Access to streams
@@ -388,13 +403,13 @@ impl<'a> SendStream<'a> {
     /// The stream's data is from then on sent only on the group's candidate paths, failing
     /// over among them by their priority within the group. Every stream starts out in
     /// [`GroupId::DEFAULT`], whose candidates are all paths, and may be moved back to it.
-    pub fn set_group(&mut self, group: GroupId) -> Result<(), SetGroupError> {
+    pub fn set_group(&mut self, group: GroupId) -> Result<(), GroupError> {
         let max_send_data = self.state.max_send_data(self.id);
         self.state
             .send
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data))
-            .ok_or(SetGroupError::ClosedStream)?;
+            .ok_or(GroupError::ClosedStream)?;
 
         self.state.set_stream_group(self.id, group)
     }
@@ -430,15 +445,18 @@ impl GroupId {
     pub const DEFAULT: Self = Self(0);
 }
 
-/// Errors when moving a stream to a steering group
+/// Errors when operating on a steering group
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum SetGroupError {
+pub enum GroupError {
     /// The stream has not been opened or has already been finished or reset
     #[error("closed stream")]
     ClosedStream,
     /// The group was never created on this connection
     #[error("unknown group")]
     UnknownGroup,
+    /// The path is not a candidate of the group
+    #[error("path is not a candidate of the group")]
+    UnknownPath,
 }
 
 /// Sort key of a queue's head stream, comparable across groups

@@ -190,8 +190,9 @@ impl Path {
 
     /// Gracefully close this path
     ///
-    /// Any send stream pinned (via [`SendStream::set_paths`]) exclusively to this path is
-    /// stopped once the path is dropped, because the stream no longer has any valid path to
+    /// This path is dropped from the candidate set of every steering group (see
+    /// [`Connection::create_group`]). Send streams in a group left with no candidates are
+    /// stopped once the path is dropped, because they no longer have any valid path to
     /// schedule on. Each such stream surfaces a [`StreamEvent::Stopped`] carrying the
     /// [`APPLICATION_ABANDON_PATH`] error code and subsequent writes fail with
     /// [`WriteError::Stopped`].
@@ -202,7 +203,7 @@ impl Path {
     /// was closed concurrently (for example by the peer) or if the connection was lost before
     /// the closure completed.
     ///
-    /// [`SendStream::set_paths`]: crate::SendStream::set_paths
+    /// [`Connection::create_group`]: crate::Connection::create_group
     /// [`StreamEvent::Stopped`]: proto::StreamEvent::Stopped
     /// [`APPLICATION_ABANDON_PATH`]: proto::TransportErrorCode::APPLICATION_ABANDON_PATH
     /// [`WriteError::Stopped`]: crate::WriteError::Stopped

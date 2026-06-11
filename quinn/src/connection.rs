@@ -30,8 +30,8 @@ use crate::{
 };
 use proto::{
     ClosePathError, ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent,
-    IntoPathId, MaybeFrame, PathError, PathEvent, PathId, PathStats, Side, StreamEvent, StreamId,
-    TransportErrorCode, congestion::Controller,
+    GroupError, GroupId, IntoPathId, MaybeFrame, PathError, PathEvent, PathId, PathStats, Side,
+    StreamEvent, StreamId, TransportErrorCode, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -313,11 +313,12 @@ impl Connection {
     /// consequence, the peer won't be notified that a stream has been opened until the stream is
     /// actually used.
     ///
-    /// When multipath is enabled, new streams are not pinned to any particular path: writes are
-    /// scheduled across every available path. Call [`SendStream::set_paths`] after opening to
-    /// restrict the stream to a specific subset of paths.
+    /// When multipath is enabled, new streams start out in the default steering group: writes
+    /// are scheduled across every available path. Call [`SendStream::set_group`] after opening
+    /// to restrict the stream to a group's candidate paths (see [`Connection::create_group`]).
     ///
-    /// [`SendStream::set_paths`]: crate::SendStream::set_paths
+    /// [`SendStream::set_group`]: crate::SendStream::set_group
+    /// [`Connection::create_group`]: Connection::create_group
     pub fn open_uni(&self) -> OpenUni<'_> {
         OpenUni {
             conn: &self.0,
@@ -332,19 +333,59 @@ impl Connection {
     /// actually used. Calling [`open_bi()`] then waiting on the [`RecvStream`] without writing
     /// anything to [`SendStream`] will never succeed.
     ///
-    /// When multipath is enabled, new streams are not pinned to any particular path: writes are
-    /// scheduled across every available path. Call [`SendStream::set_paths`] after opening to
-    /// restrict the stream to a specific subset of paths.
+    /// When multipath is enabled, new streams start out in the default steering group: writes
+    /// are scheduled across every available path. Call [`SendStream::set_group`] after opening
+    /// to restrict the stream to a group's candidate paths (see [`Connection::create_group`]).
     ///
     /// [`open_bi()`]: crate::Connection::open_bi
     /// [`SendStream`]: crate::SendStream
     /// [`RecvStream`]: crate::RecvStream
-    /// [`SendStream::set_paths`]: crate::SendStream::set_paths
+    /// [`SendStream::set_group`]: crate::SendStream::set_group
+    /// [`Connection::create_group`]: Connection::create_group
     pub fn open_bi(&self) -> OpenBi<'_> {
         OpenBi {
             conn: &self.0,
             notify: self.0.shared.stream_budget_available[Dir::Bi as usize].notified(),
         }
+    }
+
+    /// Create a steering group pinned to the given candidate paths
+    ///
+    /// Each entry pairs a path with its priority within the group. Lower values are more
+    /// preferred. Only the live candidates at the group's most preferred priority carry its
+    /// data, the remaining entries are failover targets in priority order. A path may be
+    /// named before it exists: that candidate starts out unusable and activates once the
+    /// path is created and validated.
+    ///
+    /// Streams join the group with [`SendStream::set_group`]. The returned id stays valid
+    /// for the lifetime of the connection. Passing no paths returns [`GroupId::DEFAULT`],
+    /// whose candidate set is every path of the connection.
+    ///
+    /// [`SendStream::set_group`]: crate::SendStream::set_group
+    pub fn create_group<P: IntoPathId>(&self, paths: &[(P, u8)]) -> GroupId {
+        let mut state = self.0.state.lock("create_group");
+        state.inner.streams().create_group(paths)
+    }
+
+    /// Change the priority of a candidate path within a steering group
+    ///
+    /// Lower values are more preferred. The group's carrying set is re-derived from the new
+    /// ranking at the next transmission. Applies equally to [`GroupId::DEFAULT`], which
+    /// re-ranks the connection's paths for streams in the default group.
+    pub fn set_group_priority(
+        &self,
+        group: GroupId,
+        path: impl IntoPathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        let mut state = self.0.state.lock("set_group_priority");
+        state
+            .inner
+            .streams()
+            .set_group_priority(group, path, priority)?;
+        // The new ranking may move queued data onto a path that was idle until now
+        state.wake();
+        Ok(())
     }
 
     /// Accept the next incoming uni-directional stream

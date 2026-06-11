@@ -41,10 +41,10 @@ pub use bloom_token_log::BloomTokenLog;
 mod connection;
 pub use crate::connection::{
     Chunk, Chunks, ClosePathError, ClosedStream, Connection, ConnectionError, ConnectionStats,
-    Datagrams, Event, FinishError, FrameStats, GroupId, IntoPathId, MaxPathIdError, PathError,
-    PathEvent, PathId, PathStats, PathStatusType, RateSampler, ReadError, ReadableError,
-    RecvStream, RttEstimator, SendDatagramError, SendStream, SetGroupError, ShouldTransmit,
-    StreamEvent, Streams, Transmitter, UdpStats, WriteError, Written,
+    Datagrams, Event, FinishError, FrameStats, GroupError, GroupId, IntoPathId, MaxPathIdError,
+    PathError, PathEvent, PathId, PathStats, PathStatusType, RateSampler, ReadError, ReadableError,
+    RecvStream, RttEstimator, SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams,
+    Transmitter, UdpStats, WriteError, Written,
 };
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;

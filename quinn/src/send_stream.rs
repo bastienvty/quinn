@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use proto::{ClosedStream, ConnectionError, FinishError, IntoPathId, StreamId, Written};
+use proto::{ClosedStream, ConnectionError, FinishError, GroupError, GroupId, StreamId, Written};
 use thiserror::Error;
 
 use crate::{
@@ -288,23 +288,24 @@ impl SendStream {
         pin!(self.get_mut().write(buf)).as_mut().poll(cx)
     }
 
-    /// Pin this stream to a specific set of network paths
+    /// Move this stream to a steering group
     ///
-    /// Restricts transmission of this stream's data to the given [`PathId`]s. Future writes will
-    /// only be sent over these paths. Passing an empty slice removes all path restrictions,
-    /// allowing data to be sent over any available path (the default behavior).
+    /// Restricts transmission of this stream's data to the group's candidate paths, failing
+    /// over among them by their priority within the group. Groups are created with
+    /// [`Connection::create_group`](crate::Connection::create_group). Every stream starts out
+    /// in [`GroupId::DEFAULT`], whose candidates are all paths, and may be moved back to it.
     ///
-    /// This replaces the stream's current path set entirely. To add paths incrementally, call
-    /// this method with the full desired set each time.
+    /// If every candidate path of the stream's group is later closed, the stream is stopped
+    /// with the [`APPLICATION_ABANDON_PATH`](proto::TransportErrorCode::APPLICATION_ABANDON_PATH)
+    /// error code and subsequent writes will fail with [`WriteError::Stopped`].
     ///
-    /// If every path the stream is pinned to is later closed, the stream is stopped with the
-    /// [`APPLICATION_ABANDON_PATH`](proto::TransportErrorCode::APPLICATION_ABANDON_PATH) error
-    /// code and subsequent writes will fail with [`WriteError::Stopped`].
-    ///
-    /// Returns `Err` if the stream has already been closed.
-    pub fn set_paths(&mut self, paths: &[impl IntoPathId]) -> Result<(), ClosedStream> {
-        let mut conn = self.conn.state.lock("SendStream::set_paths");
-        conn.inner.send_stream(self.stream).update_paths(paths)
+    /// Returns `Err` if the stream has already been closed or the group was never created.
+    pub fn set_group(&mut self, group: GroupId) -> Result<(), GroupError> {
+        let mut conn = self.conn.state.lock("SendStream::set_group");
+        conn.inner.send_stream(self.stream).set_group(group)?;
+        // The stream's pending data may now be eligible on a path that was idle until now
+        conn.wake();
+        Ok(())
     }
 }
 

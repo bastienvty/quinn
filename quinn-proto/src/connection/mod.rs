@@ -84,8 +84,8 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 pub(super) use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, GroupId, ReadError, ReadableError, RecvStream, SendStream,
-    SetGroupError, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, GroupError, GroupId, ReadError, ReadableError, RecvStream,
+    SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 #[cfg(feature = "bench")]

@@ -64,10 +64,10 @@ pub use proto::{
     AckFrequencyConfig, ApplicationClose, Chunk, ClientConfig, ClosePathError, ClosedStream,
     ConfigError, ConnectError, ConnectionClose, ConnectionError, ConnectionId,
     ConnectionIdGenerator, ConnectionStats, Dir, EcnCodepoint, EndpointConfig, FrameStats,
-    FrameType, IdleTimeout, MaxPathIdError, MtuDiscoveryConfig, NoneTokenLog, NoneTokenStore,
-    PathConfig, PathError, PathId, PathStats, PathStatusType, ServerConfig, Side, StdSystemTime,
-    StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit,
-    TransportConfig, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
+    FrameType, GroupError, GroupId, IdleTimeout, MaxPathIdError, MtuDiscoveryConfig, NoneTokenLog,
+    NoneTokenStore, PathConfig, PathError, PathId, PathStats, PathStatusType, ServerConfig, Side,
+    StdSystemTime, StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore,
+    Transmit, TransportConfig, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
     VarIntBoundsExceeded, Written, congestion, crypto, scheduler,
 };
 #[cfg(feature = "qlog")]

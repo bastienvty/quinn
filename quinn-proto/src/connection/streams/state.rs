@@ -8,8 +8,8 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
 use super::{
-    GroupId, PendingStreamsQueue, Recv, Retransmits, Send, SendState, SetGroupError,
-    ShouldTransmit, StreamEvent, StreamHalf,
+    GroupError, GroupId, PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit,
+    StreamEvent, StreamHalf,
 };
 use crate::{
     Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, TransportErrorCode, VarInt,
@@ -72,18 +72,32 @@ struct Path {
     usable: bool,
 }
 
-/// A steering group: streams that move between paths together
+/// A steering group: a set of streams that move between paths together
 ///
-/// Holds the single pending-stream queue its members are scheduled from and the candidate
-/// paths the group is pinned to. Only the live candidates at the most preferred priority,
-/// the carrying set, may transmit the group's data. Group 0 is the default group: its
-/// candidate set is every path of the connection, which yields connection-level failover
-/// for unpinned streams.
+/// A group is pinned to a set of candidate paths and schedules its member streams from one
+/// shared queue. Eligibility is strict: only the carrying set ([`Self::carrying`]) may
+/// transmit the group's data, every other path is ignored even when idle. Streams are
+/// members of exactly one group at a time, addressed publicly through [`crate::GroupId`].
+///
+/// Candidate priorities belong to the group and are set by the application. Liveness is
+/// path state, mirrored into every group containing the path by the connection's path
+/// events. Such events only update candidate state and never touch the queue: a group
+/// whose carrying set dies simply stops transmitting, and resumes unchanged once a
+/// candidate recovers.
+///
+/// The group at index 0 is the default group ([`crate::GroupId::DEFAULT`]). Its candidate
+/// set tracks every path of the connection, which yields connection-level failover for
+/// streams that were never restricted.
 struct Group {
+    /// Member streams with outgoing data, shared by all candidate paths
     pending: PendingStreamsQueue,
-    /// Every candidate path with its current state, mirrored from the connection
+    /// Every candidate path with its current rank and liveness
     candidates: FxHashMap<PathId, Path>,
-    /// Usable candidates keyed by priority. The first entry is the carrying set
+    /// The usable subset of `candidates`, grouped by priority
+    ///
+    /// The mutators keep this in sync with `candidates` so that the first entry is always
+    /// the carrying set. A priority with no usable path holds no entry at all, so tiers are
+    /// never empty.
     tiers: BTreeMap<u8, Vec<PathId>>,
 }
 
@@ -97,6 +111,8 @@ impl Group {
     }
 
     /// The carrying set: usable candidates at the most preferred priority
+    ///
+    /// Empty when no candidate is usable, in which case the group must not transmit.
     fn carrying(&self) -> &[PathId] {
         self.tiers
             .first_key_value()
@@ -104,12 +120,16 @@ impl Group {
             .unwrap_or(&[])
     }
 
+    /// Whether `path_id` may currently transmit the group's data
     fn carries_on(&self, path_id: PathId) -> bool {
         self.carrying().contains(&path_id)
     }
 
+    /// Add or replace a candidate path
+    ///
+    /// Idempotent: any previous entry for the path is dropped first, so the tiers never
+    /// hold a duplicate.
     fn insert_path(&mut self, path_id: PathId, path: Path) {
-        // Idempotent: drop any previous entry so the tiers never hold a duplicate
         self.remove_path(path_id);
         if path.usable {
             self.tiers.entry(path.priority).or_default().push(path_id);
@@ -117,6 +137,9 @@ impl Group {
         self.candidates.insert(path_id, path);
     }
 
+    /// Update a candidate's liveness, moving it in or out of its priority tier
+    ///
+    /// Does nothing for paths that are not candidates of this group.
     fn set_usable(&mut self, path_id: PathId, usable: bool) {
         let Some(path) = self.candidates.get_mut(&path_id) else {
             return;
@@ -137,6 +160,11 @@ impl Group {
         }
     }
 
+    /// Move a candidate to a new priority tier
+    ///
+    /// Lower values are more preferred. Does nothing for paths that are not candidates of
+    /// this group. For an unusable candidate only the recorded priority changes, taking
+    /// effect when the path becomes usable.
     fn set_priority(&mut self, path_id: PathId, priority: u8) {
         let Some(path) = self.candidates.get_mut(&path_id) else {
             return;
@@ -155,6 +183,10 @@ impl Group {
         self.tiers.entry(priority).or_default().push(path_id);
     }
 
+    /// Drop a candidate path, returning its last recorded state
+    ///
+    /// Member streams are untouched. A group left without candidates stops transmitting
+    /// but keeps its queue, the caller decides whether its streams are stopped.
     fn remove_path(&mut self, path_id: PathId) -> Option<Path> {
         let path = self.candidates.remove(&path_id)?;
         if path.usable {
@@ -1143,13 +1175,13 @@ impl StreamsState {
         &mut self,
         id: StreamId,
         group: GroupId,
-    ) -> Result<(), SetGroupError> {
+    ) -> Result<(), GroupError> {
         let target = group.0 as usize;
         if target >= self.groups.len() {
-            return Err(SetGroupError::UnknownGroup);
+            return Err(GroupError::UnknownGroup);
         }
         let Some(send) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
-            return Err(SetGroupError::ClosedStream);
+            return Err(GroupError::ClosedStream);
         };
         let prev = mem::replace(&mut send.group, target);
         if prev == target {
@@ -1168,6 +1200,24 @@ impl StreamsState {
                 .pending
                 .push_pending(id, priority, recency);
         }
+        Ok(())
+    }
+
+    /// Change the priority of a candidate path within a steering group
+    pub(super) fn set_group_priority(
+        &mut self,
+        group: GroupId,
+        path_id: PathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        let group = self
+            .groups
+            .get_mut(group.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+        if !group.candidates.contains_key(&path_id) {
+            return Err(GroupError::UnknownPath);
+        }
+        group.set_priority(path_id, priority);
         Ok(())
     }
 
@@ -2458,7 +2508,7 @@ mod tests {
         };
         assert_eq!(
             stream.set_group(GroupId(u32::MAX)),
-            Err(SetGroupError::UnknownGroup)
+            Err(GroupError::UnknownGroup)
         );
         stream.set_group(group).unwrap();
         assert_eq!(stream.group(), Ok(group));
@@ -2728,6 +2778,49 @@ mod tests {
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(server.is_queued_on(PathId(1), id));
         assert_eq!(server.times_queued(id), 1);
+    }
+
+    #[test]
+    fn group_priority_change_moves_carrying_set() {
+        let mut server = two_tied_paths();
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        let group = server.create_group([(PathId(0), 0), (PathId(1), 1)]);
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.set_group(group).unwrap();
+        stream.write(&[0u8; 100]).unwrap();
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(1), id));
+
+        // Demote path 0 below path 1: the carrying set flips with no requeue
+        server.set_group_priority(group, PathId(0), 2).unwrap();
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
+
+        // Re-rank to a tie: both candidates carry the group again
+        server.set_group_priority(group, PathId(0), 1).unwrap();
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
+
+        assert_eq!(
+            server.set_group_priority(group, PathId(7), 0),
+            Err(GroupError::UnknownPath)
+        );
+        assert_eq!(
+            server.set_group_priority(GroupId(u32::MAX), PathId(0), 0),
+            Err(GroupError::UnknownGroup)
+        );
     }
 
     #[test]
