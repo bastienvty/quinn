@@ -4241,7 +4241,6 @@ impl Connection {
 
             self.paths.promote(self.local_max_path_id);
             self.datagrams.outgoing.promote(self.local_max_path_id);
-            self.streams.promote_send(self.local_max_path_id);
         }
 
         if let Some(token) = params.stateless_reset_token {

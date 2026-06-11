@@ -1,5 +1,5 @@
 use std::{
-    collections::{VecDeque, hash_map},
+    collections::{BTreeMap, VecDeque, btree_map, hash_map},
     convert::TryFrom,
     mem,
 };
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, TransportErrorCode, VarInt,
-    connection::{PacketBuilder, PathId, PathMap, stats::FrameStats},
+    connection::{PacketBuilder, PathId, stats::FrameStats},
     frame::{self, FrameStruct},
     transport_parameters::TransportParameters,
 };
@@ -63,6 +63,112 @@ impl StreamRecv {
     }
 }
 
+/// A candidate path's scheduling state within a [`Group`]
+///
+/// Lower priority values are more preferred.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Path {
+    priority: u8,
+    usable: bool,
+}
+
+/// A steering group: streams that move between paths together
+///
+/// Holds the single pending-stream queue its members are scheduled from and the candidate
+/// paths the group is pinned to. Only the live candidates at the most preferred priority,
+/// the carrying set, may transmit the group's data. Group 0 is the default group: its
+/// candidate set is every path of the connection, which yields connection-level failover
+/// for unpinned streams.
+struct Group {
+    pending: PendingStreamsQueue,
+    /// Every candidate path with its current state, mirrored from the connection
+    candidates: FxHashMap<PathId, Path>,
+    /// Usable candidates keyed by priority. The first entry is the carrying set
+    tiers: BTreeMap<u8, Vec<PathId>>,
+}
+
+impl Group {
+    fn new() -> Self {
+        Self {
+            pending: PendingStreamsQueue::new(),
+            candidates: FxHashMap::default(),
+            tiers: BTreeMap::new(),
+        }
+    }
+
+    /// The carrying set: usable candidates at the most preferred priority
+    fn carrying(&self) -> &[PathId] {
+        self.tiers
+            .first_key_value()
+            .map(|(_, paths)| paths.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn carries_on(&self, path_id: PathId) -> bool {
+        self.carrying().contains(&path_id)
+    }
+
+    fn insert_path(&mut self, path_id: PathId, path: Path) {
+        // Idempotent: drop any previous entry so the tiers never hold a duplicate
+        self.remove_path(path_id);
+        if path.usable {
+            self.tiers.entry(path.priority).or_default().push(path_id);
+        }
+        self.candidates.insert(path_id, path);
+    }
+
+    fn set_usable(&mut self, path_id: PathId, usable: bool) {
+        let Some(path) = self.candidates.get_mut(&path_id) else {
+            return;
+        };
+        if mem::replace(&mut path.usable, usable) == usable {
+            return;
+        }
+
+        let tier = self.tiers.entry(path.priority).or_default();
+        match usable {
+            true => tier.push(path_id),
+            false => {
+                tier.retain(|p| *p != path_id);
+                if tier.is_empty() {
+                    self.tiers.remove(&path.priority);
+                }
+            }
+        }
+    }
+
+    fn set_priority(&mut self, path_id: PathId, priority: u8) {
+        let Some(path) = self.candidates.get_mut(&path_id) else {
+            return;
+        };
+        let prev = mem::replace(&mut path.priority, priority);
+        if prev == priority || !path.usable {
+            return;
+        }
+
+        if let btree_map::Entry::Occupied(mut e) = self.tiers.entry(prev) {
+            e.get_mut().retain(|p| *p != path_id);
+            if e.get().is_empty() {
+                e.remove();
+            }
+        }
+        self.tiers.entry(priority).or_default().push(path_id);
+    }
+
+    fn remove_path(&mut self, path_id: PathId) -> Option<Path> {
+        let path = self.candidates.remove(&path_id)?;
+        if path.usable {
+            if let btree_map::Entry::Occupied(mut e) = self.tiers.entry(path.priority) {
+                e.get_mut().retain(|p| *p != path_id);
+                if e.get().is_empty() {
+                    e.remove();
+                }
+            }
+        }
+        Some(path)
+    }
+}
+
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
     pub(super) side: Side,
@@ -98,8 +204,16 @@ pub struct StreamsState {
     /// This differs from `self.send.len()` in that it does not include streams that the peer is
     /// permitted to open but which have not yet been opened.
     pub(super) send_streams: usize,
-    /// Streams with outgoing data queued, sorted by priority
-    pub(super) pending: PathMap<PendingStreamsQueue>,
+    /// Steering groups, each scheduling its member streams onto its candidate paths
+    ///
+    /// Index 0 is the default group. Indices are stable: slots are reused but never removed,
+    /// so a stream's group index stays valid for the connection's lifetime.
+    groups: Vec<Group>,
+    /// A monotonically decreasing counter used to implement round-robin scheduling for streams
+    /// of the same priority. Connection-wide so that entries of different group queues compare
+    /// meaningfully. Underflow is not a practical concern, as it is initialized to `u64::MAX`
+    /// and decremented by 1 per queue push.
+    recency: u64,
 
     events: VecDeque<StreamEvent>,
     /// Streams blocked on connection-level flow control or stream window space
@@ -147,6 +261,16 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
     ) -> Self {
+        // The initial path is born usable so streams can be queued before any validation
+        let mut default_group = Group::new();
+        default_group.insert_path(
+            PathId::INITIAL,
+            Path {
+                priority: 0,
+                usable: true,
+            },
+        );
+
         let mut this = Self {
             side,
             send: FxHashMap::default(),
@@ -163,7 +287,8 @@ impl StreamsState {
             opened: [false, false],
             next_reported_remote: [0, 0],
             send_streams: 0,
-            pending: PathMap::Single(PendingStreamsQueue::new(true)),
+            groups: vec![default_group],
+            recency: u64::MAX,
             events: VecDeque::new(),
             connection_blocked: Vec::new(),
             max_data: 0,
@@ -239,7 +364,9 @@ impl StreamsState {
             }
         }
 
-        self.pending.get_mut(PathId::INITIAL).map(|p| p.clear());
+        for group in &mut self.groups {
+            group.pending.clear();
+        }
         self.send_streams = 0;
         self.data_sent = 0;
         self.connection_blocked.clear();
@@ -391,9 +518,12 @@ impl StreamsState {
 
     /// Whether any stream data is queued for a specific path, regardless of control frames
     pub(crate) fn can_send_stream_data(&self, path_id: PathId) -> bool {
-        // Reset streams are removed from every queue at reset time, so a non-empty queue
-        // always holds a stream that can still produce STREAM frames.
-        self.pending.get(path_id).is_some_and(|q| !q.is_empty())
+        // Reset streams are removed from their queue at reset time, so a non-empty queue
+        // always holds a stream that can still produce STREAM frames. Eligibility is strict:
+        // only a group's carrying set may transmit, mere candidacy is not enough.
+        self.groups
+            .iter()
+            .any(|g| g.carries_on(path_id) && !g.pending.is_empty())
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
@@ -406,20 +536,18 @@ impl StreamsState {
     }
 
     pub(crate) fn pending_data(&self, path_id: PathId) -> usize {
-        self.pending
-            .get(path_id)
-            .map(|q| {
-                q.iter()
-                    .filter_map(|id| {
-                        self.send
-                            .get(&id)
-                            .and_then(|s| s.as_ref())
-                            .filter(|s| !s.is_reset())
-                            .map(|s| s.pending.len())
-                    })
-                    .sum()
+        self.groups
+            .iter()
+            .filter(|g| g.carries_on(path_id))
+            .flat_map(|g| g.pending.iter())
+            .filter_map(|id| {
+                self.send
+                    .get(&id)
+                    .and_then(|s| s.as_ref())
+                    .filter(|s| !s.is_reset())
+                    .map(|s| s.pending.len())
             })
-            .unwrap_or(0)
+            .sum()
     }
 
     pub(in crate::connection) fn write_control_frames(
@@ -534,15 +662,20 @@ impl StreamsState {
         fair: bool,
         stats: &mut FrameStats,
     ) {
-        if !self.pending.contains_key(path_id) {
-            return;
-        }
         while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
-            // Pop the highest-priority stream with pending data from this path's queue. If it
-            // still has data after writing it is reinserted here; once fully drained it leaves
-            // every other queue of its tier.
-            let Some(id) = self.pending.get_mut(path_id).and_then(|p| p.pop()) else {
+            let Some(gi) = self
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.carries_on(path_id))
+                .filter_map(|(i, g)| g.pending.peek_key().map(|k| (i, k)))
+                .max_by_key(|(_, k)| *k)
+                .map(|(i, _)| i)
+            else {
                 break;
+            };
+            let Some(id) = self.groups[gi].pending.pop() else {
+                continue;
             };
 
             let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
@@ -566,8 +699,18 @@ impl StreamsState {
             if fin {
                 stream.fin_pending = false;
             }
-            let priority = stream.priority;
-            let still_pending = stream.is_pending();
+
+            if stream.is_pending() {
+                let priority = stream.priority;
+                if fair {
+                    self.recency -= 1;
+                    self.groups[gi]
+                        .pending
+                        .push_pending(id, priority, self.recency);
+                } else {
+                    self.groups[gi].pending.reinsert_pending(id, priority);
+                }
+            }
 
             let meta = frame::StreamMeta { id, offsets, fin };
             let mut offsets = meta.offsets.clone();
@@ -580,22 +723,6 @@ impl StreamsState {
                 let data = stream.pending.get(offsets.clone());
                 offsets.start += data.len() as u64;
                 builder.put_slice(data);
-            }
-
-            // `stream` is no longer borrowed past this point.
-            if still_pending {
-                // Reinsert into this path's queue only. Round-robin (push_pending) lets other
-                // streams write first; reinsert_pending keeps writing this one when fairness is off.
-                if let Some(pending) = self.pending.get_mut(path_id) {
-                    if fair {
-                        pending.push_pending(id, priority);
-                    } else {
-                        pending.reinsert_pending(id, priority);
-                    }
-                }
-            } else {
-                // Fully drained: leave every other queue it was a member of.
-                self.dequeue_drained(id, path_id);
             }
         }
     }
@@ -694,12 +821,11 @@ impl StreamsState {
                     // this stream
                     continue;
                 }
-                if !stream.is_pending() {
-                    self.pending
-                        .get_mut(PathId::INITIAL)
-                        .map(|p| p.push_pending(id, stream.priority));
-                }
+                let was_pending = stream.is_pending();
                 stream.pending.retransmit_all_for_0rtt();
+                if !was_pending {
+                    self.enqueue_pending(id);
+                }
             }
         }
     }
@@ -961,178 +1087,206 @@ impl StreamsState {
         }
     }
 
-    /// Minimum priority among eligible paths, or None if none are eligible.
-    fn tier_best(&self, allowed: &FxHashSet<PathId>) -> Option<u8> {
-        self.pending
-            .iter()
-            .filter(|(id, q)| Self::eligible(allowed, *id, q))
-            .map(|(_, q)| q.priority)
-            .min()
-    }
-
-    #[inline]
-    fn eligible(allowed: &FxHashSet<PathId>, path_id: PathId, q: &PendingStreamsQueue) -> bool {
-        q.usable && (allowed.is_empty() || allowed.contains(&path_id))
-    }
-
-    /// Insert a not-yet-queued stream into every queue of its candidate tier
+    /// Queue a stream that newly has pending data on its group
+    ///
+    /// The stream is queued even while its group's carrying set is empty: a group whose
+    /// candidates are all dead must not send, but its streams stay queued so transmission
+    /// resumes without any recovery work once a candidate comes back.
     pub(super) fn enqueue_pending(&mut self, id: StreamId) {
         let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
             return;
         };
         let priority = send.priority;
-        let allowed = &send.allowed_paths;
-
-        let Some(best) = self.tier_best(allowed) else {
-            return;
-        };
-
-        for (path_id, queue) in self.pending.iter_mut() {
-            if Self::eligible(allowed, path_id, queue) && queue.priority == best {
-                queue.push_pending(id, priority);
-            }
-        }
+        let group = send.group;
+        self.recency -= 1;
+        self.groups[group]
+            .pending
+            .push_pending(id, priority, self.recency);
     }
 
-    /// Re-derive a queued stream's candidate tier and move it to match
-    ///
-    /// Joins the in-tier queues it is missing from and leaves all the others. A stream that can no
-    /// longer send (not pending, reset, or stopped) is dropped from every queue.
-    pub(super) fn requeue_stream(&mut self, id: StreamId) {
+    /// Remove a stream from every group's queue
+    pub(super) fn dequeue(&mut self, id: StreamId) {
         let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
             return;
         };
+        self.groups[send.group].pending.remove(id);
+    }
 
-        // A stopped stream is awaiting an application reset and must not be (re)scheduled, even
-        // though it may still hold unsent data. `remove_path` empties the pin set of streams it
-        // abandons, and an empty pin set otherwise means "all paths", so without this a just
-        // abandoned stream would be revived onto every live path.
-        if !send.is_pending() || send.is_reset() || send.stop_reason.is_some() {
-            return self.dequeue_all(id);
+    /// Move a stream to the steering group pinned to exactly `paths`
+    ///
+    /// An empty set means the default group, whose candidates are all paths. Streams pinned
+    /// to the same set share a group, so they fail over together and a group need not exist
+    /// per stream.
+    pub(super) fn pin_stream(&mut self, id: StreamId, paths: FxHashSet<PathId>) {
+        let target = match paths.is_empty() {
+            true => 0,
+            false => self.find_or_create_group(&paths),
+        };
+        let Some(send) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+            return;
+        };
+        let prev = mem::replace(&mut send.group, target);
+        if prev == target {
+            return;
         }
+
+        // A stopped stream is awaiting an application reset and must not be (re)scheduled,
+        // even though it may still hold unsent data.
+        let schedulable = send.is_pending() && !send.is_reset() && send.stop_reason.is_none();
         let priority = send.priority;
-        let allowed = &send.allowed_paths;
-
-        let best = self.tier_best(allowed);
-
-        for (path_id, queue) in self.pending.iter_mut() {
-            let in_tier = best.is_some_and(|best| {
-                Self::eligible(allowed, path_id, queue) && queue.priority == best
-            });
-            if in_tier {
-                if !queue.contains(id) {
-                    queue.push_pending(id, priority);
-                }
-            } else {
-                queue.remove(id);
-            }
+        self.groups[prev].pending.remove(id);
+        if schedulable {
+            self.recency -= 1;
+            let recency = self.recency;
+            self.groups[target]
+                .pending
+                .push_pending(id, priority, recency);
         }
     }
 
-    /// Re-derive every pending send stream's tier
-    ///
-    /// Scans all send streams, not just queue members. A stream whose whole tier died sits in no
-    /// queue (orphan) and must be recovered when a path comes back. Only invoked on path events.
-    fn requeue_pending(&mut self) {
-        let ids: Vec<StreamId> = self
-            .send
-            .iter()
-            .filter(|(_, s)| s.as_ref().is_some_and(|s| s.is_pending()))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            self.requeue_stream(id);
+    /// Index of the group whose candidate set is exactly `paths`, created if missing
+    fn find_or_create_group(&mut self, paths: &FxHashSet<PathId>) -> usize {
+        // The default group is excluded: its candidate set tracks every path, so future paths
+        // would join a stream pinned through it, while a pin set is fixed.
+        if let Some(gi) = self.groups.iter().skip(1).position(|g| {
+            g.candidates.len() == paths.len() && paths.iter().all(|p| g.candidates.contains_key(p))
+        }) {
+            return gi + 1;
         }
+
+        // Reuse a slot no stream references anymore, since group indices must stay stable
+        let referenced: FxHashSet<usize> = self
+            .send
+            .values()
+            .filter_map(|s| s.as_ref().map(|s| s.group))
+            .collect();
+        let gi = match (1..self.groups.len()).find(|gi| !referenced.contains(gi)) {
+            Some(gi) => {
+                let group = &mut self.groups[gi];
+                group.candidates.clear();
+                group.tiers.clear();
+                group.pending.clear();
+                gi
+            }
+            None => {
+                self.groups.push(Group::new());
+                self.groups.len() - 1
+            }
+        };
+
+        // Candidate state mirrors the default group, which tracks every known path. A pin may
+        // name a path that does not exist yet: it starts out unusable and is activated by the
+        // usual path events once the path appears.
+        for &path_id in paths {
+            let path = self.groups[0]
+                .candidates
+                .get(&path_id)
+                .copied()
+                .unwrap_or(Path {
+                    priority: 0,
+                    usable: false,
+                });
+            self.groups[gi].insert_path(path_id, path);
+        }
+        gi
+    }
+
+    /// Reorder a stream within its group's queue after a priority change
+    pub(super) fn change_stream_priority(&mut self, id: StreamId, priority: i32) {
+        let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
+            return;
+        };
+        self.groups[send.group]
+            .pending
+            .change_priority(id, priority);
     }
 
     /// React to a path's scheduling priority changing
     ///
-    /// Lower value is more preferred. Re-tiers every pending stream so newly-preferred paths take
-    /// over and newly-demoted ones are abandoned.
+    /// Lower value is more preferred. Updates the path's tier in every group it is a candidate
+    /// of. Queued streams are untouched: eligibility is re-derived from the carrying sets at
+    /// transmission time.
     pub(crate) fn on_path_priority_changed(&mut self, path_id: PathId, priority: u8) {
-        let Some(q) = self.pending.get_mut(path_id) else {
-            return;
-        };
-        if q.priority == priority {
-            return;
+        for group in &mut self.groups {
+            group.set_priority(path_id, priority);
         }
-        q.priority = priority;
-        self.requeue_pending();
     }
 
     /// React to a path gaining or losing the ability to carry stream data
     ///
-    /// Driven by validation, failure, and recovery. Re-tiers every pending stream so a recovered
-    /// path picks up orphans and a failed one sheds its streams onto their next tier.
+    /// Driven by validation, failure, and recovery. Updates the path's liveness in every group
+    /// it is a candidate of. A group whose carrying set empties simply stops transmitting, and
+    /// one whose better tier recovers resumes there, with no stream requeueing in either case.
     pub(crate) fn on_path_usable_changed(&mut self, path_id: PathId, usable: bool) {
-        let Some(q) = self.pending.get_mut(path_id) else {
-            return;
-        };
-        if q.usable == usable {
-            return;
+        for group in &mut self.groups {
+            group.set_usable(path_id, usable);
         }
-        q.usable = usable;
-        self.requeue_pending();
-    }
-
-    /// Remove a stream from every queue except `keep`, which already popped it
-    fn dequeue_drained(&mut self, id: StreamId, keep: PathId) {
-        for (path, queue) in self.pending.iter_mut() {
-            if path != keep {
-                queue.remove(id);
-            }
-        }
-    }
-
-    /// Remove a stream from every queue
-    pub(super) fn dequeue_all(&mut self, id: StreamId) {
-        for queue in self.pending.values_mut() {
-            queue.remove(id);
-        }
-    }
-
-    pub(crate) fn promote_send(&mut self, max_path_id: PathId) {
-        self.pending.promote(max_path_id);
     }
 
     pub(crate) fn new_path(&mut self, path_id: PathId) {
-        self.pending
-            .insert(path_id, PendingStreamsQueue::new(false));
+        // Pinned groups are not joined: their candidate sets are fixed at pin time
+        self.groups[0].insert_path(
+            path_id,
+            Path {
+                priority: 0,
+                usable: false,
+            },
+        );
     }
 
     pub(crate) fn remove_path(&mut self, path_id: PathId) {
-        self.pending.remove(path_id);
+        // Drop the path from every group's candidate set. Pinned groups left with no
+        // candidates at all hold streams that can never make progress again; stop them with
+        // APPLICATION_ABANDON_PATH so the application observes the failure instead of
+        // silently stalling. The default group is exempt: it regains candidates as paths
+        // are created.
+        let mut emptied = Vec::new();
+        for (gi, group) in self.groups.iter_mut().enumerate() {
+            if group.remove_path(path_id).is_some() && gi != 0 && group.candidates.is_empty() {
+                emptied.push(gi);
+            }
+        }
+        if emptied.is_empty() {
+            return;
+        }
 
-        // Drop path_id from every send stream's pinning set. Streams whose
-        // allowed_paths becomes empty after removal were pinned exclusively to
-        // dead paths, so they can no longer make progress; stop them with
-        // APPLICATION_ABANDON_PATH so the application observes the failure
-        // instead of silently stalling.
         let error_code = VarInt::from(TransportErrorCode::APPLICATION_ABANDON_PATH);
         let mut stopped = Vec::new();
         for (id, entry) in self.send.iter_mut() {
             let Some(send) = entry.as_mut() else { continue };
-            if !send.allowed_paths.remove(&path_id) {
-                continue;
-            }
-            if send.allowed_paths.is_empty() && send.try_stop(error_code) {
+            if emptied.contains(&send.group) && send.try_stop(error_code) {
                 stopped.push(*id);
             }
         }
         for id in stopped {
+            self.dequeue(id);
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
             self.on_stream_frame(false, id);
         }
-
-        // Streams that survived the removal may have lost their best tier with this path.
-        // Re-derive every pending stream so they fall to their next tier or are recovered.
-        self.requeue_pending();
     }
 
     #[cfg(test)]
     pub(crate) fn pending_streams_count(&self) -> usize {
-        self.pending.values().map(|q| q.len()).sum()
+        self.groups.iter().map(|g| g.pending.len()).sum()
+    }
+
+    /// Whether `id` is queued and the carrying set of its group includes `path_id`
+    #[cfg(test)]
+    fn is_queued_on(&self, path_id: PathId, id: StreamId) -> bool {
+        self.groups
+            .iter()
+            .any(|g| g.carries_on(path_id) && g.pending.contains(id))
+    }
+
+    /// Number of queue entries for `id` across all groups
+    #[cfg(test)]
+    fn times_queued(&self, id: StreamId) -> usize {
+        self.groups
+            .iter()
+            .flat_map(|g| g.pending.iter())
+            .filter(|sid| *sid == id)
+            .count()
     }
 
     pub(crate) fn queued_streams_stats(&self) -> (usize, usize) {
@@ -2291,7 +2445,6 @@ mod tests {
             initial_max_stream_data_bidi_remote: 1000u32.into(),
             ..TransportParameters::default()
         });
-        server.promote_send(PathId(1));
         server.new_path(PathId(1));
         server.on_path_usable_changed(PathId(1), true);
         server
@@ -2318,9 +2471,9 @@ mod tests {
         };
         stream.write(&[0u8; 200]).unwrap();
 
-        // Queued on both paths of the tied tier
-        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        // Schedulable on both paths of the tied tier
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
 
         let meta = server.write_frames_for_test(PathId(1), 100, true);
         assert_eq!(meta.len(), 1);
@@ -2332,23 +2485,14 @@ mod tests {
             pending: &mut pending,
             conn_state: &state,
         };
-        // Pin to path 0: the stream re-tiers immediately and leaves every other queue.
+        // Pin to path 0: the stream moves to a group carried by path 0 only.
         stream.update_paths(&[PathId(0)]).unwrap();
 
-        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(1), id));
 
-        // No duplicate on path 0
-        assert_eq!(
-            server
-                .pending
-                .get(PathId(0))
-                .unwrap()
-                .iter()
-                .filter(|sid| *sid == id)
-                .count(),
-            1
-        );
+        // The move didn't duplicate the stream across queues
+        assert_eq!(server.times_queued(id), 1);
 
         // Path 1 has nothing to send for the stream; path 0 carries it
         let meta = server.write_frames_for_test(PathId(1), 100, true);
@@ -2357,8 +2501,8 @@ mod tests {
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
-        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(1), id));
     }
 
     #[test]
@@ -2373,7 +2517,6 @@ mod tests {
 
         // Three usable paths. Path 0 (initial) and path 1 share the best priority (0); path 2 is a
         // worse tier (priority 1)
-        server.promote_send(PathId(2));
         server.new_path(PathId(1));
         server.new_path(PathId(2));
         server.on_path_usable_changed(PathId(1), true);
@@ -2398,11 +2541,11 @@ mod tests {
         // Pin to paths 1 and 2, which span two tiers
         stream.update_paths(&[PathId(1), PathId(2)]).unwrap();
 
-        // The candidate tier is the min-priority usable subset of the pin set: path 1 only. Path 0
+        // The carrying set is the min-priority usable subset of the pin set: path 1 only. Path 0
         // is outside the pin set and path 2 is a worse tier, so neither carries the stream.
-        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
-        assert!(!server.pending.get(PathId(2)).unwrap().contains(id));
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
+        assert!(!server.is_queued_on(PathId(2), id));
 
         // Only path 1 emits; the other paths have nothing queued. A small capacity keeps the
         // stream pending so it survives the failover below.
@@ -2412,11 +2555,11 @@ mod tests {
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
-        // Path 1 fails: the stream fails over to its next pinned tier, path 2.
+        // Path 1 fails: the group's carrying set falls over to its next pinned tier, path 2.
         server.on_path_usable_changed(PathId(1), false);
-        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
-        assert!(server.pending.get(PathId(2)).unwrap().contains(id));
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(PathId(2), id));
 
         // Now path 2 carries the remaining bytes and the failed path 1 emits nothing.
         assert!(server.write_frames_for_test(PathId(1), 60, true).is_empty());
@@ -2424,11 +2567,11 @@ mod tests {
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
-        // Path 1 recovers: the better tier reclaims the stream and drains it.
+        // Path 1 recovers: the better tier reclaims the carrying set and drains the stream.
         server.on_path_usable_changed(PathId(1), true);
-        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
-        assert!(!server.pending.get(PathId(2)).unwrap().contains(id));
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
+        assert!(!server.is_queued_on(PathId(2), id));
 
         assert!(
             server
@@ -2457,7 +2600,7 @@ mod tests {
         .open(Dir::Bi)
         .unwrap();
 
-        // Unpinned: the stream joins both tied queues.
+        // Unpinned: both tied paths may carry the stream
         SendStream {
             id,
             state: &mut server,
@@ -2466,14 +2609,14 @@ mod tests {
         }
         .write(b"hi")
         .unwrap();
-        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
 
-        // Draining it on path 0 must evict it from path 1 too, so the tied sibling can't re-send it.
+        // Draining it on path 0 must leave nothing for path 1, so the tied sibling can't re-send it.
         let meta = server.write_frames_for_test(PathId(0), 100, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
-        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.is_queued_on(PathId(1), id));
         assert!(!server.can_send_stream_data(PathId(0)));
         assert!(!server.can_send_stream_data(PathId(1)));
     }
@@ -2539,21 +2682,21 @@ mod tests {
             conn_state: &state,
         };
         stream.write(&[0u8; 100]).unwrap();
-        // Pin to path 1 only, so its whole tier is a single path.
+        // Pin to path 1 only, so the group has a single candidate.
         stream.update_paths(&[PathId(1)]).unwrap();
-        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
 
-        // Path 1 fails: the tier is now empty, so the stream is orphaned in no queue at all.
+        // Path 1 fails: the carrying set is empty, so no path may transmit the stream.
         server.on_path_usable_changed(PathId(1), false);
-        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(1), id));
         assert!(!server.can_send_stream_data(PathId(0)));
         assert!(!server.can_send_stream_data(PathId(1)));
 
-        // Path 1 returns: the orphan is recovered onto it and drains
+        // Path 1 returns: the stream is still queued and drains without any recovery work
         server.on_path_usable_changed(PathId(1), true);
-        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(server.is_queued_on(PathId(1), id));
         let meta = server.write_frames_for_test(PathId(1), 200, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
@@ -2575,7 +2718,7 @@ mod tests {
         .open(Dir::Bi)
         .unwrap();
 
-        // Unpinned: the stream sits only in the best tier, path 0
+        // Unpinned: only the best tier, path 0, may carry the stream
         SendStream {
             id,
             state: &mut server,
@@ -2584,13 +2727,13 @@ mod tests {
         }
         .write(&[0u8; 100])
         .unwrap();
-        assert!(server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(!server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(1), id));
 
-        // Promote path 1 below path 0's value: it becomes the best tier and reclaims the stream.
+        // Promote path 1 below path 0's value: it becomes the carrying set.
         server.on_path_priority_changed(PathId(1), 0);
-        assert!(!server.pending.get(PathId(0)).unwrap().contains(id));
-        assert!(server.pending.get(PathId(1)).unwrap().contains(id));
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
     }
 
     #[test]
@@ -2611,8 +2754,8 @@ mod tests {
         .open(Dir::Bi)
         .unwrap();
 
-        // The initial queue is born usable, so an unpinned write enqueues on it before any path
-        // validation has happened.
+        // The initial path is born usable, so an unpinned write is schedulable on it before any
+        // path validation has happened.
         SendStream {
             id,
             state: &mut server,
@@ -2621,7 +2764,7 @@ mod tests {
         }
         .write(b"hi")
         .unwrap();
-        assert!(server.pending.get(PathId::INITIAL).unwrap().contains(id));
+        assert!(server.is_queued_on(PathId::INITIAL, id));
         assert!(server.can_send_stream_data(PathId::INITIAL));
     }
 }

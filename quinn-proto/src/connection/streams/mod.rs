@@ -2,7 +2,7 @@ use std::{collections::hash_map, io};
 
 use bytes::Bytes;
 use priority_queue::PriorityQueue;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use thiserror::Error;
 use tracing::trace;
 
@@ -326,8 +326,8 @@ impl<'a> SendStream<'a> {
         self.state.unacked_data -= stream.pending.unacked();
         stream.reset();
         self.pending.reset_stream.push((self.id, error_code));
-        // A reset stream produces no STREAM frames, so it must leave every queue.
-        self.state.dequeue_all(self.id);
+        // A reset stream produces no STREAM frames, so it must leave its queue
+        self.state.dequeue(self.id);
 
         // Don't reopen an already-closed stream we haven't forgotten yet
         Ok(())
@@ -347,11 +347,9 @@ impl<'a> SendStream<'a> {
             .ok_or(ClosedStream { _private: () })?;
 
         stream.priority = priority;
-        // Reorder this stream within every queue it sits in. `change_priority` no-ops where the
-        // stream is absent, so there is no need to derive its tier here.
-        for queue in self.state.pending.values_mut() {
-            queue.change_priority(self.id, priority);
-        }
+        // Reorder this stream within its group's queue. `change_priority` no-ops where the
+        // stream is absent, so there is no need to know its group here.
+        self.state.change_stream_priority(self.id, priority);
         Ok(())
     }
 
@@ -369,29 +367,35 @@ impl<'a> SendStream<'a> {
         Ok(stream.as_ref().map(|s| s.priority).unwrap_or_default())
     }
 
-    /// Apply the stream's allowed-path set to the underlying send state
+    /// Pin the stream to a set of candidate paths
     ///
     /// Replaces the stream's pinned paths with `paths`. An empty set means all paths are
-    /// permitted, a non-empty set restricts transmission to only those paths.
+    /// permitted, a non-empty set restricts transmission to only those paths. Streams pinned
+    /// to the same set share a steering group and fail over between its paths together.
     ///
     /// Returns `Err` if the stream has already been closed.
     pub fn update_paths(&mut self, paths: &[impl IntoPathId]) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
-        let stream = self
-            .state
+        self.state
             .send
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
 
-        stream.allowed_paths.clear();
-        stream
-            .allowed_paths
-            .extend(paths.iter().map(|id| PathId(id.as_raw())));
-
-        self.state.requeue_stream(self.id);
+        let paths: FxHashSet<PathId> = paths.iter().map(|id| PathId(id.as_raw())).collect();
+        self.state.pin_stream(self.id, paths);
         Ok(())
     }
+}
+
+/// Sort key of a queue's head stream, comparable across groups
+///
+/// A reinserted `next` stream outranks any queued entry so that an interrupted stream is
+/// finished before others get to write, mirroring the order `pop` yields within one queue.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HeadKey {
+    Queued(PendingStream),
+    Next,
 }
 
 /// A queue of streams with pending outgoing data, sorted by priority
@@ -400,24 +404,21 @@ struct PendingStreamsQueue {
     /// The next stream to write out. This is `Some` when `TransportConfig::send_fairness(false)` and writing a stream is
     /// interrupted while the stream still has some pending data. See `reinsert_pending()`.
     next: Option<(StreamId, PendingStream)>,
-    /// A monotonically decreasing counter, used to implement round-robin scheduling for streams of the same priority.
-    /// Underflowing is not a practical concern, as it is initialized to u64::MAX and only decremented by 1 in `push_pending`
-    recency: u64,
-    /// This path's scheduling priority, pushed by the connection (mirrors `Path::priority`).
-    priority: u8,
-    /// Whether this path may currently carry stream data, pushed by the connection.
-    usable: bool,
 }
 
 impl PendingStreamsQueue {
-    fn new(usable: bool) -> Self {
+    fn new() -> Self {
         Self {
             streams: PriorityQueue::with_default_hasher(),
             next: None,
-            recency: u64::MAX,
-            priority: 0,
-            usable,
         }
+    }
+
+    fn peek_key(&self) -> Option<HeadKey> {
+        if self.next.is_some() {
+            return Some(HeadKey::Next);
+        }
+        self.streams.peek().map(|(_, s)| HeadKey::Queued(*s))
     }
 
     /// Reinsert a stream that was pending and still contains unsent data.
@@ -428,13 +429,16 @@ impl PendingStreamsQueue {
             id,
             PendingStream {
                 priority,
-                recency: self.recency, // the value here doesn't really matter
+                recency: 0, // the value here doesn't really matter
             },
         ));
     }
 
     /// Push a pending stream ID with the given priority, queued after any already-queued streams for the priority
-    fn push_pending(&mut self, id: StreamId, priority: i32) {
+    ///
+    /// `recency` comes from the connection-wide counter so that queue heads of different groups
+    /// compare meaningfully against each other.
+    fn push_pending(&mut self, id: StreamId, priority: i32, recency: u64) {
         // Note that in the case where fairness is disabled, if we have a reinserted stream we don't
         // bump it even if priority > next.priority. In order to minimize fragmentation we
         // always try to complete a stream once part of it has been written.
@@ -443,14 +447,7 @@ impl PendingStreamsQueue {
         // after all other queued streams of the same priority.
         // This is enough to implement round-robin scheduling for streams that are still pending even after being handled,
         // as in that case they are removed from the `BinaryHeap`, handled, and then immediately reinserted.
-        self.recency -= 1;
-        self.streams.push(
-            id,
-            PendingStream {
-                priority,
-                recency: self.recency,
-            },
-        );
+        self.streams.push(id, PendingStream { priority, recency });
     }
 
     fn remove(&mut self, id: StreamId) {
@@ -504,6 +501,7 @@ impl PendingStreamsQueue {
     }
 
     /// Whether the queue contains an entry for the given stream
+    #[cfg(test)]
     fn contains(&self, id: StreamId) -> bool {
         self.next.as_ref().map(|(i, _)| *i) == Some(id) || self.streams.get(&id).is_some()
     }
@@ -519,7 +517,7 @@ impl PendingStreamsQueue {
 }
 
 /// The [`StreamId`] of a stream with pending data queued, ordered by its priority and recency
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct PendingStream {
     /// The priority of the stream
     // Note that this field should be kept above the `recency` field, in order for the `Ord` derive to be correct
