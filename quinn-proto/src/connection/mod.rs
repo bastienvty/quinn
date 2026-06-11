@@ -1116,24 +1116,6 @@ impl Connection {
         }
     }
 
-    /// Sets the current priority of a path
-    ///
-    /// For stream scheduling this priority applies to the default steering group only.
-    /// Explicit groups rank their candidate paths themselves (see
-    /// [`Streams::create_group`](crate::Streams::create_group)).
-    pub fn set_path_priority(
-        &mut self,
-        path_id: PathId,
-        priority: u8,
-    ) -> Result<u8, ClosePathError> {
-        let prev = self
-            .path_mut(path_id)
-            .map(|path| std::mem::replace(&mut path.priority, priority))
-            .ok_or(ClosePathError::AlreadyClosed)?;
-        self.streams.on_path_priority_changed(path_id, priority);
-        Ok(prev)
-    }
-
     /// Returns the current remote [`PathStatusType`] of a path
     pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatusType> {
         self.path(path_id)

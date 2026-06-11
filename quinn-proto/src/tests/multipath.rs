@@ -812,9 +812,10 @@ fn close_path_stops_pinned_stream() {
     while pair.server_conn_mut(server_ch).poll().is_some() {}
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let group = pair.client_streams(client_ch).create_group(&[(path_one, 0)]);
     {
         let mut send = pair.client_send(client_ch, s);
-        send.update_paths(&[path_one]).unwrap();
+        send.set_group(group).unwrap();
         send.write(b"payload").unwrap();
     }
 

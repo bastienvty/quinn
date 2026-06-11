@@ -1181,15 +1181,6 @@ impl StreamsState {
             .change_priority(id, priority);
     }
 
-    /// React to the connection-level scheduling priority of a path changing
-    ///
-    /// Lower value is more preferred. Applies to the default group only: explicit steering
-    /// groups rank their candidates themselves, set at creation time. Queued streams are
-    /// untouched: eligibility is re-derived from the carrying sets at transmission time.
-    pub(crate) fn on_path_priority_changed(&mut self, path_id: PathId, priority: u8) {
-        self.groups[0].set_priority(path_id, priority);
-    }
-
     /// React to a path gaining or losing the ability to carry stream data
     ///
     /// Driven by validation, failure, and recovery. Updates the path's liveness in every group
@@ -2699,11 +2690,8 @@ mod tests {
     }
 
     #[test]
-    fn priority_change_rehomes_unpinned_stream() {
+    fn regrouping_rehomes_stream() {
         let mut server = two_tied_paths();
-        // Split the tie: path 0 is the better tier (1), path 1 the worse (2).
-        server.on_path_priority_changed(PathId(0), 1);
-        server.on_path_priority_changed(PathId(1), 2);
 
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
@@ -2713,22 +2701,33 @@ mod tests {
         .open(Dir::Bi)
         .unwrap();
 
-        // Unpinned: only the best tier, path 0, may carry the stream
-        SendStream {
+        let mut stream = SendStream {
             id,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
-        }
-        .write(&[0u8; 100])
-        .unwrap();
+        };
+        stream.write(&[0u8; 100]).unwrap();
+
+        // Group ranking path 0 over path 1: only the better tier may carry the stream
+        let group = stream.state.create_group([(PathId(0), 1), (PathId(1), 2)]);
+        stream.set_group(group).unwrap();
+
         assert!(server.is_queued_on(PathId(0), id));
         assert!(!server.is_queued_on(PathId(1), id));
 
-        // Promote path 1 below path 0's value: it becomes the carrying set.
-        server.on_path_priority_changed(PathId(1), 0);
+        // Moving to a group with the inverted ranking rehomes the stream onto path 1.
+        let inverted = server.create_group([(PathId(0), 2), (PathId(1), 1)]);
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.set_group(inverted).unwrap();
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(server.is_queued_on(PathId(1), id));
+        assert_eq!(server.times_queued(id), 1);
     }
 
     #[test]
