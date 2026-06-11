@@ -2,7 +2,7 @@ use std::{collections::hash_map, io};
 
 use bytes::Bytes;
 use priority_queue::PriorityQueue;
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use rustc_hash::FxBuildHasher;
 use thiserror::Error;
 use tracing::trace;
 
@@ -94,6 +94,22 @@ impl<'a> Streams<'a> {
         self.state.next_remote[dir as usize]
             - (self.state.max_remote[dir as usize]
                 - self.state.allocated_remote_count[dir as usize])
+    }
+
+    /// Create a steering group pinned to the given candidate paths
+    ///
+    /// Each entry pairs a path with its priority within the group. Lower values are more
+    /// preferred. Only the live candidates at the group's most preferred priority carry its
+    /// data, the remaining entries are failover targets in priority order. A path may be
+    /// named before it exists: that candidate starts out unusable and activates once the
+    /// path is created and validated.
+    ///
+    /// Streams join the group with [`SendStream::set_group`]. The returned id stays valid
+    /// for the lifetime of the connection. Passing no paths returns [`GroupId::DEFAULT`],
+    /// whose candidate set is every path of the connection.
+    pub fn create_group<P: IntoPathId>(&mut self, paths: &[(P, u8)]) -> GroupId {
+        self.state
+            .create_group(paths.iter().map(|(p, prio)| (PathId(p.as_raw()), *prio)))
     }
 }
 
@@ -367,25 +383,62 @@ impl<'a> SendStream<'a> {
         Ok(stream.as_ref().map(|s| s.priority).unwrap_or_default())
     }
 
-    /// Pin the stream to a set of candidate paths
+    /// Move the stream to a steering group
     ///
-    /// Replaces the stream's pinned paths with `paths`. An empty set means all paths are
-    /// permitted, a non-empty set restricts transmission to only those paths. Streams pinned
-    /// to the same set share a steering group and fail over between its paths together.
-    ///
-    /// Returns `Err` if the stream has already been closed.
-    pub fn update_paths(&mut self, paths: &[impl IntoPathId]) -> Result<(), ClosedStream> {
+    /// The stream's data is from then on sent only on the group's candidate paths, failing
+    /// over among them by their priority within the group. Every stream starts out in
+    /// [`GroupId::DEFAULT`], whose candidates are all paths, and may be moved back to it.
+    pub fn set_group(&mut self, group: GroupId) -> Result<(), SetGroupError> {
         let max_send_data = self.state.max_send_data(self.id);
         self.state
             .send
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data))
+            .ok_or(SetGroupError::ClosedStream)?;
+
+        self.state.set_stream_group(self.id, group)
+    }
+
+    /// Get the steering group of the stream
+    pub fn group(&self) -> Result<GroupId, ClosedStream> {
+        let stream = self
+            .state
+            .send
+            .get(&self.id)
             .ok_or(ClosedStream { _private: () })?;
 
-        let paths: FxHashSet<PathId> = paths.iter().map(|id| PathId(id.as_raw())).collect();
-        self.state.pin_stream(self.id, paths);
-        Ok(())
+        Ok(stream
+            .as_ref()
+            .map(|s| GroupId(s.group as u32))
+            .unwrap_or(GroupId::DEFAULT))
     }
+}
+
+/// Identifier of a steering group within a connection
+///
+/// A steering group restricts its member streams to a set of candidate paths, ranked by a
+/// per-group priority. Obtained from [`Streams::create_group`] and applied to streams with
+/// [`SendStream::set_group`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GroupId(u32);
+
+impl GroupId {
+    /// The connection's default group
+    ///
+    /// Its candidate set is every path of the connection, so member streams are not
+    /// restricted. Every stream starts out in this group.
+    pub const DEFAULT: Self = Self(0);
+}
+
+/// Errors when moving a stream to a steering group
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SetGroupError {
+    /// The stream has not been opened or has already been finished or reset
+    #[error("closed stream")]
+    ClosedStream,
+    /// The group was never created on this connection
+    #[error("unknown group")]
+    UnknownGroup,
 }
 
 /// Sort key of a queue's head stream, comparable across groups

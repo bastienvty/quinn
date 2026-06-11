@@ -4,12 +4,12 @@ use std::{
     mem,
 };
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
 use super::{
-    PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
-    StreamHalf,
+    GroupId, PendingStreamsQueue, Recv, Retransmits, Send, SendState, SetGroupError,
+    ShouldTransmit, StreamEvent, StreamHalf,
 };
 use crate::{
     Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, TransportErrorCode, VarInt,
@@ -1104,7 +1104,7 @@ impl StreamsState {
             .push_pending(id, priority, self.recency);
     }
 
-    /// Remove a stream from every group's queue
+    /// Remove a stream from its group's queue
     pub(super) fn dequeue(&mut self, id: StreamId) {
         let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
             return;
@@ -1112,22 +1112,48 @@ impl StreamsState {
         self.groups[send.group].pending.remove(id);
     }
 
-    /// Move a stream to the steering group pinned to exactly `paths`
+    /// Create a steering group pinned to `paths`, ranked by the given per-group priorities
     ///
-    /// An empty set means the default group, whose candidates are all paths. Streams pinned
-    /// to the same set share a group, so they fail over together and a group need not exist
-    /// per stream.
-    pub(super) fn pin_stream(&mut self, id: StreamId, paths: FxHashSet<PathId>) {
-        let target = match paths.is_empty() {
-            true => 0,
-            false => self.find_or_create_group(&paths),
-        };
+    /// Returns [`GroupId::DEFAULT`] when `paths` is empty. Group slots are never reclaimed,
+    /// so the returned id stays valid for the connection's lifetime.
+    pub(super) fn create_group(
+        &mut self,
+        paths: impl IntoIterator<Item = (PathId, u8)>,
+    ) -> GroupId {
+        let mut group = Group::new();
+        for (path_id, priority) in paths {
+            // Liveness is path state, mirrored from the default group, which tracks every
+            // known path. An unknown path may be pinned ahead of its creation: it starts out
+            // unusable and is activated by the usual path events once the path appears.
+            let usable = self.groups[0]
+                .candidates
+                .get(&path_id)
+                .is_some_and(|p| p.usable);
+            group.insert_path(path_id, Path { priority, usable });
+        }
+        if group.candidates.is_empty() {
+            return GroupId::DEFAULT;
+        }
+        self.groups.push(group);
+        GroupId((self.groups.len() - 1) as u32)
+    }
+
+    /// Move a stream to a steering group
+    pub(super) fn set_stream_group(
+        &mut self,
+        id: StreamId,
+        group: GroupId,
+    ) -> Result<(), SetGroupError> {
+        let target = group.0 as usize;
+        if target >= self.groups.len() {
+            return Err(SetGroupError::UnknownGroup);
+        }
         let Some(send) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
-            return;
+            return Err(SetGroupError::ClosedStream);
         };
         let prev = mem::replace(&mut send.group, target);
         if prev == target {
-            return;
+            return Ok(());
         }
 
         // A stopped stream is awaiting an application reset and must not be (re)scheduled,
@@ -1142,53 +1168,7 @@ impl StreamsState {
                 .pending
                 .push_pending(id, priority, recency);
         }
-    }
-
-    /// Index of the group whose candidate set is exactly `paths`, created if missing
-    fn find_or_create_group(&mut self, paths: &FxHashSet<PathId>) -> usize {
-        // The default group is excluded: its candidate set tracks every path, so future paths
-        // would join a stream pinned through it, while a pin set is fixed.
-        if let Some(gi) = self.groups.iter().skip(1).position(|g| {
-            g.candidates.len() == paths.len() && paths.iter().all(|p| g.candidates.contains_key(p))
-        }) {
-            return gi + 1;
-        }
-
-        // Reuse a slot no stream references anymore, since group indices must stay stable
-        let referenced: FxHashSet<usize> = self
-            .send
-            .values()
-            .filter_map(|s| s.as_ref().map(|s| s.group))
-            .collect();
-        let gi = match (1..self.groups.len()).find(|gi| !referenced.contains(gi)) {
-            Some(gi) => {
-                let group = &mut self.groups[gi];
-                group.candidates.clear();
-                group.tiers.clear();
-                group.pending.clear();
-                gi
-            }
-            None => {
-                self.groups.push(Group::new());
-                self.groups.len() - 1
-            }
-        };
-
-        // Candidate state mirrors the default group, which tracks every known path. A pin may
-        // name a path that does not exist yet: it starts out unusable and is activated by the
-        // usual path events once the path appears.
-        for &path_id in paths {
-            let path = self.groups[0]
-                .candidates
-                .get(&path_id)
-                .copied()
-                .unwrap_or(Path {
-                    priority: 0,
-                    usable: false,
-                });
-            self.groups[gi].insert_path(path_id, path);
-        }
-        gi
+        Ok(())
     }
 
     /// Reorder a stream within its group's queue after a priority change
@@ -1201,15 +1181,13 @@ impl StreamsState {
             .change_priority(id, priority);
     }
 
-    /// React to a path's scheduling priority changing
+    /// React to the connection-level scheduling priority of a path changing
     ///
-    /// Lower value is more preferred. Updates the path's tier in every group it is a candidate
-    /// of. Queued streams are untouched: eligibility is re-derived from the carrying sets at
-    /// transmission time.
+    /// Lower value is more preferred. Applies to the default group only: explicit steering
+    /// groups rank their candidates themselves, set at creation time. Queued streams are
+    /// untouched: eligibility is re-derived from the carrying sets at transmission time.
     pub(crate) fn on_path_priority_changed(&mut self, path_id: PathId, priority: u8) {
-        for group in &mut self.groups {
-            group.set_priority(path_id, priority);
-        }
+        self.groups[0].set_priority(path_id, priority);
     }
 
     /// React to a path gaining or losing the ability to carry stream data
@@ -2479,14 +2457,20 @@ mod tests {
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
+        // Move to a group carried by path 0 only.
+        let group = server.create_group([(PathId(0), 0)]);
         let mut stream = SendStream {
             id,
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
         };
-        // Pin to path 0: the stream moves to a group carried by path 0 only.
-        stream.update_paths(&[PathId(0)]).unwrap();
+        assert_eq!(
+            stream.set_group(GroupId(u32::MAX)),
+            Err(SetGroupError::UnknownGroup)
+        );
+        stream.set_group(group).unwrap();
+        assert_eq!(stream.group(), Ok(group));
 
         assert!(server.is_queued_on(PathId(0), id));
         assert!(!server.is_queued_on(PathId(1), id));
@@ -2503,6 +2487,17 @@ mod tests {
 
         assert!(server.is_queued_on(PathId(0), id));
         assert!(!server.is_queued_on(PathId(1), id));
+
+        // Back to the default group: both tied paths may carry it again
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.set_group(GroupId::DEFAULT).unwrap();
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
     }
 
     #[test]
@@ -2515,13 +2510,11 @@ mod tests {
             ..TransportParameters::default()
         });
 
-        // Three usable paths. Path 0 (initial) and path 1 share the best priority (0); path 2 is a
-        // worse tier (priority 1)
+        // Three usable paths
         server.new_path(PathId(1));
         server.new_path(PathId(2));
         server.on_path_usable_changed(PathId(1), true);
         server.on_path_usable_changed(PathId(2), true);
-        server.on_path_priority_changed(PathId(2), 1);
 
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
@@ -2538,11 +2531,12 @@ mod tests {
             conn_state: &state,
         };
         stream.write(&[0u8; 200]).unwrap();
-        // Pin to paths 1 and 2, which span two tiers
-        stream.update_paths(&[PathId(1), PathId(2)]).unwrap();
+        // Group spanning two tiers: path 1 is the preferred candidate, path 2 the fallback
+        let group = stream.state.create_group([(PathId(1), 0), (PathId(2), 1)]);
+        stream.set_group(group).unwrap();
 
-        // The carrying set is the min-priority usable subset of the pin set: path 1 only. Path 0
-        // is outside the pin set and path 2 is a worse tier, so neither carries the stream.
+        // The carrying set is the min-priority usable subset of the candidates: path 1 only.
+        // Path 0 is not a candidate and path 2 is a worse tier, so neither carries the stream.
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(server.is_queued_on(PathId(1), id));
         assert!(!server.is_queued_on(PathId(2), id));
@@ -2682,8 +2676,9 @@ mod tests {
             conn_state: &state,
         };
         stream.write(&[0u8; 100]).unwrap();
-        // Pin to path 1 only, so the group has a single candidate.
-        stream.update_paths(&[PathId(1)]).unwrap();
+        // A group with path 1 as its single candidate.
+        let group = stream.state.create_group([(PathId(1), 0)]);
+        stream.set_group(group).unwrap();
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(server.is_queued_on(PathId(1), id));
 

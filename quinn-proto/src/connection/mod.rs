@@ -84,8 +84,8 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 pub(super) use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
-    ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, GroupId, ReadError, ReadableError, RecvStream, SendStream,
+    SetGroupError, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 #[cfg(feature = "bench")]
@@ -1117,6 +1117,10 @@ impl Connection {
     }
 
     /// Sets the current priority of a path
+    ///
+    /// For stream scheduling this priority applies to the default steering group only.
+    /// Explicit groups rank their candidate paths themselves (see
+    /// [`Streams::create_group`](crate::Streams::create_group)).
     pub fn set_path_priority(
         &mut self,
         path_id: PathId,
@@ -1232,14 +1236,14 @@ impl Connection {
     ///
     /// Should never be called if multipath is not enabled or it will simply return `Ok(())`.
     ///
-    /// Any send stream that was pinned (via [`SendStream::update_paths`]) exclusively to the
-    /// closing path will be stopped once the path is dropped. A [`StreamEvent::Stopped`] event
-    /// carrying the [`APPLICATION_ABANDON_PATH`] error code is emitted in that case, and
-    /// subsequent writes fail with [`WriteError::Stopped`]. Streams pinned to multiple paths
-    /// have the closed path removed from their pinning set and keep sending on the remaining
-    /// ones.
+    /// The closing path is dropped from the candidate set of every steering group (see
+    /// [`Streams::create_group`]). Send streams in a group left with no candidates at all
+    /// will be stopped once the path is dropped. A [`StreamEvent::Stopped`] event carrying
+    /// the [`APPLICATION_ABANDON_PATH`] error code is emitted in that case, and subsequent
+    /// writes fail with [`WriteError::Stopped`]. Groups with remaining candidates keep
+    /// sending on those.
     ///
-    /// [`SendStream::update_paths`]: crate::SendStream::update_paths
+    /// [`Streams::create_group`]: crate::Streams::create_group
     /// [`StreamEvent::Stopped`]: crate::StreamEvent::Stopped
     /// [`APPLICATION_ABANDON_PATH`]: crate::TransportErrorCode::APPLICATION_ABANDON_PATH
     pub fn close_path(&mut self, now: Instant, path_id: PathId) -> Result<(), ClosePathError> {
