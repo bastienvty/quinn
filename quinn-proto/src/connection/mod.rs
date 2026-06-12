@@ -46,6 +46,9 @@ mod datagrams;
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
 
+mod steering;
+pub use steering::{GroupError, GroupEvent, GroupId};
+
 mod mtud;
 mod pacing;
 
@@ -84,8 +87,8 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 pub(super) use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, GroupError, GroupEvent, GroupId, ReadError, ReadableError,
-    RecvStream, SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
+    ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 #[cfg(feature = "bench")]

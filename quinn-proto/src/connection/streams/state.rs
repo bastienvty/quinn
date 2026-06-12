@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque, btree_map, hash_map},
+    collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
 };
@@ -13,7 +13,11 @@ use super::{
 };
 use crate::{
     Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, TransportErrorCode, VarInt,
-    connection::{PacketBuilder, PathId, stats::FrameStats},
+    connection::{
+        PacketBuilder, PathId,
+        stats::FrameStats,
+        steering::{Candidate, SteeringState, note_transition},
+    },
     frame::{self, FrameStruct},
     transport_parameters::TransportParameters,
 };
@@ -63,19 +67,10 @@ impl StreamRecv {
     }
 }
 
-/// A candidate path's scheduling state within a [`Group`]
-///
-/// Lower priority values are more preferred.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Path {
-    priority: u8,
-    usable: bool,
-}
-
 /// A steering group: a set of streams that move between paths together
 ///
 /// A group is pinned to a set of candidate paths and schedules its member streams from one
-/// shared queue. Eligibility is strict: only the carrying set ([`Self::carrying`]) may
+/// shared queue. Eligibility is strict: only the carrying set of the group's topology may
 /// transmit the group's data, every other path is ignored even when idle. Streams are
 /// members of exactly one group at a time, addressed publicly through [`crate::GroupId`].
 ///
@@ -91,135 +86,17 @@ struct Path {
 struct Group {
     /// Member streams with outgoing data, shared by all candidate paths
     pending: PendingStreamsQueue,
-    /// Every candidate path with its current rank and liveness
-    candidates: FxHashMap<PathId, Path>,
-    /// The usable subset of `candidates`, grouped by priority
-    ///
-    /// The mutators keep this in sync with `candidates` so that the first entry is always
-    /// the carrying set. A priority with no usable path holds no entry at all, so tiers are
-    /// never empty.
-    tiers: BTreeMap<u8, Vec<PathId>>,
+    /// The candidate paths and their ranking, shared steering state
+    steering: SteeringState,
 }
 
 impl Group {
     fn new() -> Self {
         Self {
             pending: PendingStreamsQueue::new(),
-            candidates: FxHashMap::default(),
-            tiers: BTreeMap::new(),
+            steering: SteeringState::new(),
         }
     }
-
-    /// The carrying set: usable candidates at the most preferred priority
-    ///
-    /// Empty when no candidate is usable, in which case the group must not transmit.
-    fn carrying(&self) -> &[PathId] {
-        self.tiers
-            .first_key_value()
-            .map(|(_, paths)| paths.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Whether `path_id` may currently transmit the group's data
-    fn carries_on(&self, path_id: PathId) -> bool {
-        self.carrying().contains(&path_id)
-    }
-
-    /// Whether the group has no usable candidate and therefore must not transmit
-    fn is_suspended(&self) -> bool {
-        self.tiers.is_empty()
-    }
-
-    /// Add or replace a candidate path
-    ///
-    /// Idempotent: any previous entry for the path is dropped first, so the tiers never
-    /// hold a duplicate.
-    fn insert_path(&mut self, path_id: PathId, path: Path) {
-        self.remove_path(path_id);
-        if path.usable {
-            self.tiers.entry(path.priority).or_default().push(path_id);
-        }
-        self.candidates.insert(path_id, path);
-    }
-
-    /// Update a candidate's liveness, moving it in or out of its priority tier
-    ///
-    /// Does nothing for paths that are not candidates of this group.
-    fn set_usable(&mut self, path_id: PathId, usable: bool) {
-        let Some(path) = self.candidates.get_mut(&path_id) else {
-            return;
-        };
-        if mem::replace(&mut path.usable, usable) == usable {
-            return;
-        }
-
-        let tier = self.tiers.entry(path.priority).or_default();
-        match usable {
-            true => tier.push(path_id),
-            false => {
-                tier.retain(|p| *p != path_id);
-                if tier.is_empty() {
-                    self.tiers.remove(&path.priority);
-                }
-            }
-        }
-    }
-
-    /// Move a candidate to a new priority tier
-    ///
-    /// Lower values are more preferred. Does nothing for paths that are not candidates of
-    /// this group. For an unusable candidate only the recorded priority changes, taking
-    /// effect when the path becomes usable.
-    fn set_priority(&mut self, path_id: PathId, priority: u8) {
-        let Some(path) = self.candidates.get_mut(&path_id) else {
-            return;
-        };
-        let prev = mem::replace(&mut path.priority, priority);
-        if prev == priority || !path.usable {
-            return;
-        }
-
-        if let btree_map::Entry::Occupied(mut e) = self.tiers.entry(prev) {
-            e.get_mut().retain(|p| *p != path_id);
-            if e.get().is_empty() {
-                e.remove();
-            }
-        }
-        self.tiers.entry(priority).or_default().push(path_id);
-    }
-
-    /// Drop a candidate path, returning its last recorded state
-    ///
-    /// Member streams are untouched. A group left without candidates stops transmitting
-    /// but keeps its queue, the caller decides whether its streams are stopped.
-    fn remove_path(&mut self, path_id: PathId) -> Option<Path> {
-        let path = self.candidates.remove(&path_id)?;
-        if path.usable {
-            if let btree_map::Entry::Occupied(mut e) = self.tiers.entry(path.priority) {
-                e.get_mut().retain(|p| *p != path_id);
-                if e.get().is_empty() {
-                    e.remove();
-                }
-            }
-        }
-        Some(path)
-    }
-}
-
-/// Queue a group event if a group's suspension state flipped across a mutation
-fn note_group_transition(
-    events: &mut VecDeque<GroupEvent>,
-    group: GroupId,
-    was_suspended: bool,
-    is_suspended: bool,
-) {
-    if was_suspended == is_suspended {
-        return;
-    }
-    events.push_back(match is_suspended {
-        true => GroupEvent::Suspended { group },
-        false => GroupEvent::Resumed { group },
-    });
 }
 
 #[allow(unreachable_pub)] // fuzzing only
@@ -322,9 +199,9 @@ impl StreamsState {
     ) -> Self {
         // The initial path is born usable so streams can be queued before any validation
         let mut default_group = Group::new();
-        default_group.insert_path(
+        default_group.steering.insert_path(
             PathId::INITIAL,
-            Path {
+            Candidate {
                 priority: 0,
                 usable: true,
             },
@@ -583,7 +460,7 @@ impl StreamsState {
         // only a group's carrying set may transmit, mere candidacy is not enough.
         self.groups
             .iter()
-            .any(|g| g.carries_on(path_id) && !g.pending.is_empty())
+            .any(|g| g.steering.carries_on(path_id) && !g.pending.is_empty())
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
@@ -598,7 +475,7 @@ impl StreamsState {
     pub(crate) fn pending_data(&self, path_id: PathId) -> usize {
         self.groups
             .iter()
-            .filter(|g| g.carries_on(path_id))
+            .filter(|g| g.steering.carries_on(path_id))
             .flat_map(|g| g.pending.iter())
             .filter_map(|id| {
                 self.send
@@ -727,7 +604,7 @@ impl StreamsState {
                 .groups
                 .iter()
                 .enumerate()
-                .filter(|(_, g)| g.carries_on(path_id))
+                .filter(|(_, g)| g.steering.carries_on(path_id))
                 .filter_map(|(i, g)| g.pending.peek_key().map(|k| (i, k)))
                 .max_by_key(|(_, k)| *k)
                 .map(|(i, _)| i)
@@ -1190,19 +1067,23 @@ impl StreamsState {
             // Liveness is path state, mirrored from the default group, which tracks every
             // known path. An unknown path may be pinned ahead of its creation: it starts out
             // unusable and is activated by the usual path events once the path appears.
-            let usable = self.groups[0]
-                .candidates
-                .get(&path_id)
-                .is_some_and(|p| p.usable);
-            group.insert_path(path_id, Path { priority, usable });
+            let usable = self.groups[0].steering.is_usable(path_id);
+            group
+                .steering
+                .insert_path(path_id, Candidate { priority, usable });
         }
-        if group.candidates.is_empty() {
+        if group.steering.candidate_count() == 0 {
             return GroupId::DEFAULT;
         }
         let id = GroupId(self.groups.len() as u32);
         // A group created without any usable candidate announces itself as suspended, so
         // suspension and resumption always alternate over a group's lifetime
-        note_group_transition(&mut self.group_events, id, false, group.is_suspended());
+        note_transition(
+            &mut self.group_events,
+            id,
+            false,
+            group.steering.is_suspended(),
+        );
         self.groups.push(group);
         id
     }
@@ -1251,10 +1132,10 @@ impl StreamsState {
             .groups
             .get_mut(group.0 as usize)
             .ok_or(GroupError::UnknownGroup)?;
-        if !group.candidates.contains_key(&path_id) {
+        if !group.steering.is_candidate(path_id) {
             return Err(GroupError::UnknownPath);
         }
-        group.set_priority(path_id, priority);
+        group.steering.set_priority(path_id, priority);
         Ok(())
     }
 
@@ -1272,22 +1153,21 @@ impl StreamsState {
         if group == GroupId::DEFAULT {
             return Err(GroupError::DefaultGroup);
         }
-        let usable = self.groups[0]
-            .candidates
-            .get(&path_id)
-            .is_some_and(|p| p.usable);
+        let usable = self.groups[0].steering.is_usable(path_id);
         let id = group;
         let group = self
             .groups
             .get_mut(group.0 as usize)
             .ok_or(GroupError::UnknownGroup)?;
-        let was_suspended = group.is_suspended();
-        group.insert_path(path_id, Path { priority, usable });
-        note_group_transition(
+        let was_suspended = group.steering.is_suspended();
+        group
+            .steering
+            .insert_path(path_id, Candidate { priority, usable });
+        note_transition(
             &mut self.group_events,
             id,
             was_suspended,
-            group.is_suspended(),
+            group.steering.is_suspended(),
         );
         Ok(())
     }
@@ -1310,19 +1190,19 @@ impl StreamsState {
             .groups
             .get_mut(group.0 as usize)
             .ok_or(GroupError::UnknownGroup)?;
-        if !group.candidates.contains_key(&path_id) {
+        if !group.steering.is_candidate(path_id) {
             return Err(GroupError::UnknownPath);
         }
-        if group.candidates.len() == 1 {
+        if group.steering.candidate_count() == 1 {
             return Err(GroupError::LastCandidate);
         }
-        let was_suspended = group.is_suspended();
-        group.remove_path(path_id);
-        note_group_transition(
+        let was_suspended = group.steering.is_suspended();
+        group.steering.remove_path(path_id);
+        note_transition(
             &mut self.group_events,
             id,
             was_suspended,
-            group.is_suspended(),
+            group.steering.is_suspended(),
         );
         Ok(())
     }
@@ -1345,22 +1225,22 @@ impl StreamsState {
     /// A group losing its last usable candidate or regaining its first queues a path event.
     pub(crate) fn on_path_usable_changed(&mut self, path_id: PathId, usable: bool) {
         for (index, group) in self.groups.iter_mut().enumerate() {
-            let was_suspended = group.is_suspended();
-            group.set_usable(path_id, usable);
-            note_group_transition(
+            let was_suspended = group.steering.is_suspended();
+            group.steering.set_usable(path_id, usable);
+            note_transition(
                 &mut self.group_events,
                 GroupId(index as u32),
                 was_suspended,
-                group.is_suspended(),
+                group.steering.is_suspended(),
             );
         }
     }
 
     pub(crate) fn new_path(&mut self, path_id: PathId) {
         // Pinned groups are not joined: their candidate sets only change by explicit edits
-        self.groups[0].insert_path(
+        self.groups[0].steering.insert_path(
             path_id,
-            Path {
+            Candidate {
                 priority: 0,
                 usable: false,
             },
@@ -1375,17 +1255,17 @@ impl StreamsState {
         // are created.
         let mut emptied = Vec::new();
         for (gi, group) in self.groups.iter_mut().enumerate() {
-            let was_suspended = group.is_suspended();
-            if group.remove_path(path_id).is_none() {
+            let was_suspended = group.steering.is_suspended();
+            if group.steering.remove_path(path_id).is_none() {
                 continue;
             }
-            note_group_transition(
+            note_transition(
                 &mut self.group_events,
                 GroupId(gi as u32),
                 was_suspended,
-                group.is_suspended(),
+                group.steering.is_suspended(),
             );
-            if gi != 0 && group.candidates.is_empty() {
+            if gi != 0 && group.steering.candidate_count() == 0 {
                 emptied.push(gi);
             }
         }
@@ -1419,7 +1299,7 @@ impl StreamsState {
     fn is_queued_on(&self, path_id: PathId, id: StreamId) -> bool {
         self.groups
             .iter()
-            .any(|g| g.carries_on(path_id) && g.pending.contains(id))
+            .any(|g| g.steering.carries_on(path_id) && g.pending.contains(id))
     }
 
     /// Number of queue entries for `id` across all groups

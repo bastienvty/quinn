@@ -7,6 +7,7 @@ use thiserror::Error;
 use tracing::trace;
 
 use super::spaces::Retransmits;
+use super::steering::{GroupError, GroupEvent, GroupId};
 use crate::{Dir, IntoPathId, PathId, StreamId, VarInt, frame};
 
 mod recv;
@@ -465,48 +466,6 @@ impl<'a> SendStream<'a> {
     }
 }
 
-/// Identifier of a steering group within a connection
-///
-/// A steering group restricts its member streams to a set of candidate paths, ranked by a
-/// per-group priority. Obtained from [`Streams::create_group`] and applied to streams with
-/// [`SendStream::set_group`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct GroupId(u32);
-
-impl GroupId {
-    /// The connection's default group
-    ///
-    /// Its candidate set is every path of the connection, so member streams are not
-    /// restricted. Every stream starts out in this group.
-    pub const DEFAULT: Self = Self(0);
-}
-
-impl Default for GroupId {
-    fn default() -> Self {
-        Self(Default::default())
-    }
-}
-
-/// Errors when operating on a steering group
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum GroupError {
-    /// The stream has not been opened or has already been finished or reset
-    #[error("closed stream")]
-    ClosedStream,
-    /// The group was never created on this connection
-    #[error("unknown group")]
-    UnknownGroup,
-    /// The path is not a candidate of the group
-    #[error("path is not a candidate of the group")]
-    UnknownPath,
-    /// The path is the group's last candidate, removing it would empty the group
-    #[error("removing the group's last candidate")]
-    LastCandidate,
-    /// The default group's candidate set tracks the connection's paths and cannot be edited
-    #[error("the default group's candidate set cannot be edited")]
-    DefaultGroup,
-}
-
 /// Sort key of a queue's head stream, comparable across groups
 ///
 /// A reinserted `next` stream outranks any queued entry so that an interrupted stream is
@@ -686,30 +645,6 @@ pub enum StreamEvent {
     Available {
         /// Directionality for which streams are newly available
         dir: Dir,
-    },
-}
-
-/// Application events about steering groups
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupEvent {
-    /// A steering group was left without any usable candidate path
-    ///
-    /// Member streams stay queued but none of their data is transmitted until a candidate
-    /// recovers or a usable one is added. A group created without any usable candidate
-    /// announces itself with this event, so for any group suspension and resumption always
-    /// alternate. The application decides how to react, for example by opening a
-    /// replacement path and adding it to the group.
-    Suspended {
-        /// The group that can no longer transmit
-        group: GroupId,
-    },
-    /// A suspended steering group regained a usable candidate path
-    ///
-    /// Transmission of the member streams' queued data resumes on its own, no recovery
-    /// work is needed.
-    Resumed {
-        /// The group that can transmit again
-        group: GroupId,
     },
 }
 
