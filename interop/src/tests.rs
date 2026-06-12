@@ -11,6 +11,18 @@ use tracing::{debug, info, warn};
 
 use crate::servers::ServerConfig;
 
+/// Sum a frame counter over the stats of every live path, as `(tx, rx)`
+///
+/// Frame statistics are tracked per path. These tests assert on connection-wide
+/// totals, which is the sum over the connection's current paths.
+fn frame_stat_sum(conn: &Connection, field: impl Fn(&quinn::FrameStats) -> u64) -> (u64, u64) {
+    conn.paths_stats()
+        .into_iter()
+        .fold((0, 0), |(tx, rx), (_, stats)| {
+            (tx + field(&stats.frame_tx), rx + field(&stats.frame_rx))
+        })
+}
+
 /// Feature codes for multipath QUIC tests
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeatureTest {
@@ -511,7 +523,7 @@ impl TestSuite {
     }
 
     /// Test C: Path Close with PATH_ABANDON
-    async fn test_path_close(&self, conn: &Connection, path: &Path) -> Result<String> {
+    async fn test_path_close(&self, conn: &Connection, _path: &Path) -> Result<String> {
         if conn.paths().len() <= 1 {
             return Err(anyhow!("No additional paths available"));
         }
@@ -539,11 +551,11 @@ impl TestSuite {
             return Err(anyhow!("No additional paths available"));
         }
 
-        let stats = conn.stats();
-        if stats.frame_rx.path_new_connection_id <= 1 {
+        let (pcid_tx, pcid_rx) = frame_stat_sum(conn, |f| f.path_new_connection_id);
+        if pcid_rx <= 1 {
             return Err(anyhow!("Server did not provide additional CIDs"));
         }
-        if stats.frame_tx.path_new_connection_id <= 1 {
+        if pcid_tx <= 1 {
             return Err(anyhow!("Client did not provide additional CIDs"));
         }
 
@@ -580,12 +592,13 @@ impl TestSuite {
         if path.status()? != PathStatusType::Backup {
             return Err(anyhow!("Path status not backup after setting"));
         }
-        let stats = conn.stats();
-        debug!("Path stats 1: {:?}", stats.frame_tx);
-        if stats.frame_tx.path_status_backup != 1 {
+        let (backup_tx, _) = frame_stat_sum(conn, |f| f.path_status_backup);
+        let (available_tx, _) = frame_stat_sum(conn, |f| f.path_status_available);
+        debug!("PATH_STATUS frames sent: backup={backup_tx} available={available_tx}");
+        if backup_tx != 1 {
             return Err(anyhow!("PATH_STATUS_BACKUP frame not sent"));
         }
-        if stats.frame_tx.path_status_available != 0 {
+        if available_tx != 0 {
             return Err(anyhow!(
                 "PATH_STATUS_AVAILABLE frame sent when it should not be"
             ));
@@ -598,12 +611,13 @@ impl TestSuite {
         if path.status()? != PathStatusType::Available {
             return Err(anyhow!("Path status not available after setting"));
         }
-        let stats = conn.stats();
-        debug!("Path stats 1: {:?}", stats.frame_tx);
-        if stats.frame_tx.path_status_backup > 1 {
+        let (backup_tx, _) = frame_stat_sum(conn, |f| f.path_status_backup);
+        let (available_tx, _) = frame_stat_sum(conn, |f| f.path_status_available);
+        debug!("PATH_STATUS frames sent: backup={backup_tx} available={available_tx}");
+        if backup_tx > 1 {
             return Err(anyhow!("PATH_STATUS_BACKUP frame sent more than one time"));
         }
-        if stats.frame_tx.path_status_available != 1 {
+        if available_tx != 1 {
             return Err(anyhow!("PATH_STATUS_AVAILABLE frame not sent"));
         }
 
@@ -693,21 +707,20 @@ impl TestSuite {
 
         conn.set_max_path_id(self.max_paths + 1);
 
-        let stats = conn.stats();
-        let pcid_tx = stats.frame_tx.path_new_connection_id;
-        let pcid_rx = stats.frame_rx.path_new_connection_id;
+        let (pcid_tx, pcid_rx) = frame_stat_sum(conn, |f| f.path_new_connection_id);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let stats = conn.stats();
-        if stats.frame_tx.max_path_id == 0 {
+        let (max_path_id_tx, _) = frame_stat_sum(conn, |f| f.max_path_id);
+        if max_path_id_tx == 0 {
             return Err(anyhow!("MAX_PATH_ID frame not sent"));
         }
-        if stats.frame_tx.path_new_connection_id <= pcid_tx {
+        let (pcid_tx_after, pcid_rx_after) = frame_stat_sum(conn, |f| f.path_new_connection_id);
+        if pcid_tx_after <= pcid_tx {
             return Err(anyhow!(
                 "No new PATH_NEW_CONNECTION_ID frames sent after increasing MAX_PATH_ID"
             ));
         }
-        if stats.frame_rx.path_new_connection_id <= pcid_rx {
+        if pcid_rx_after <= pcid_rx {
             return Err(anyhow!(
                 "No new PATH_NEW_CONNECTION_ID frames received after increasing MAX_PATH_ID"
             ));
@@ -739,15 +752,15 @@ impl TestSuite {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let stats = conn.stats();
-        if stats.frame_tx.paths_blocked == 0 {
+        let (paths_blocked_tx, _) = frame_stat_sum(conn, |f| f.paths_blocked);
+        if paths_blocked_tx == 0 {
             return Err(anyhow!("PATHS_BLOCKED frame not sent"));
         }
 
-        if stats.frame_rx.max_path_id > 0 {
+        let (_, max_path_id_rx) = frame_stat_sum(conn, |f| f.max_path_id);
+        if max_path_id_rx > 0 {
             Ok(format!(
-                "PATHS_BLOCKED sent and server increased MAX_PATH_ID to {}",
-                stats.frame_rx.max_path_id
+                "PATHS_BLOCKED sent and server increased MAX_PATH_ID ({max_path_id_rx} frames received)"
             ))
         } else {
             Ok("PATHS_BLOCKED sent but server did not increase MAX_PATH_ID".to_string())
