@@ -388,6 +388,46 @@ impl Connection {
         Ok(())
     }
 
+    /// Add a candidate path to a steering group
+    ///
+    /// The path joins the group's failover ranking at the given priority, lower values are
+    /// more preferred. A path may be added before it exists: it starts out unusable and
+    /// activates once the path is created and validated. The candidate set of
+    /// [`GroupId::DEFAULT`] is every path of the connection and cannot be edited.
+    pub fn add_group_path(
+        &self,
+        group: GroupId,
+        path: impl IntoPathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        let mut state = self.0.state.lock("add_group_path");
+        state
+            .inner
+            .streams()
+            .add_group_path(group, path, priority)?;
+        // The new candidate may make queued data sendable on a path that was idle until now
+        state.wake();
+        Ok(())
+    }
+
+    /// Remove a candidate path from a steering group
+    ///
+    /// Member streams are unaffected and fail over to the group's remaining candidates.
+    /// Removing the last candidate is rejected: a group can never be emptied by an edit.
+    /// The candidate set of [`GroupId::DEFAULT`] is every path of the connection and
+    /// cannot be edited.
+    pub fn remove_group_path(
+        &self,
+        group: GroupId,
+        path: impl IntoPathId,
+    ) -> Result<(), GroupError> {
+        let mut state = self.0.state.lock("remove_group_path");
+        state.inner.streams().remove_group_path(group, path)?;
+        // Removal can shift the carrying set onto paths that were idle until now
+        state.wake();
+        Ok(())
+    }
+
     /// Accept the next incoming uni-directional stream
     pub fn accept_uni(&self) -> AcceptUni<'_> {
         AcceptUni {

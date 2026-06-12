@@ -126,6 +126,42 @@ impl<'a> Streams<'a> {
         self.state
             .set_group_priority(group, PathId(path.as_raw()), priority)
     }
+
+    /// Add a candidate path to a steering group
+    ///
+    /// The path joins the group's failover ranking at the given priority. Lower values are
+    /// more preferred. Like at group creation, a path may be added before it exists: that
+    /// candidate starts out unusable and activates once the path is created and validated.
+    /// Adding a path that is already a candidate just moves it to the new priority.
+    ///
+    /// Member streams are unaffected. The group's carrying set is re-derived from the new
+    /// candidate set at the next transmission. Fails with [`GroupError::DefaultGroup`] for
+    /// [`GroupId::DEFAULT`], whose candidate set tracks the connection's paths and cannot
+    /// be edited.
+    pub fn add_group_path(
+        &mut self,
+        group: GroupId,
+        path: impl IntoPathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        self.state
+            .add_group_path(group, PathId(path.as_raw()), priority)
+    }
+
+    /// Remove a candidate path from a steering group
+    ///
+    /// Member streams are unaffected and fail over to the remaining candidates at the next
+    /// transmission. Removing the last candidate fails with [`GroupError::LastCandidate`]:
+    /// a group can never be emptied by an edit, move its streams out instead. Fails with
+    /// [`GroupError::DefaultGroup`] for [`GroupId::DEFAULT`], whose candidate set tracks
+    /// the connection's paths and cannot be edited.
+    pub fn remove_group_path(
+        &mut self,
+        group: GroupId,
+        path: impl IntoPathId,
+    ) -> Result<(), GroupError> {
+        self.state.remove_group_path(group, PathId(path.as_raw()))
+    }
 }
 
 /// Access to streams
@@ -457,6 +493,12 @@ pub enum GroupError {
     /// The path is not a candidate of the group
     #[error("path is not a candidate of the group")]
     UnknownPath,
+    /// The path is the group's last candidate, removing it would empty the group
+    #[error("removing the group's last candidate")]
+    LastCandidate,
+    /// The default group's candidate set tracks the connection's paths and cannot be edited
+    #[error("the default group's candidate set cannot be edited")]
+    DefaultGroup,
 }
 
 /// Sort key of a queue's head stream, comparable across groups

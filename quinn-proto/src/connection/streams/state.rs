@@ -1221,6 +1221,59 @@ impl StreamsState {
         Ok(())
     }
 
+    /// Add a candidate path to a steering group, or re-rank an existing one
+    ///
+    /// Liveness is mirrored from the default group, like at group creation, so a path may
+    /// be added ahead of its existence: it starts out unusable and is activated by the
+    /// usual path events once the path appears.
+    pub(super) fn add_group_path(
+        &mut self,
+        group: GroupId,
+        path_id: PathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        if group == GroupId::DEFAULT {
+            return Err(GroupError::DefaultGroup);
+        }
+        let usable = self.groups[0]
+            .candidates
+            .get(&path_id)
+            .is_some_and(|p| p.usable);
+        let group = self
+            .groups
+            .get_mut(group.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+        group.insert_path(path_id, Path { priority, usable });
+        Ok(())
+    }
+
+    /// Remove a candidate path from a steering group
+    ///
+    /// Member streams are untouched, the carrying set is re-derived from the remaining
+    /// candidates at the next transmission. Removing the last candidate is rejected so a
+    /// group can never be emptied by an edit, only by path abandonment.
+    pub(super) fn remove_group_path(
+        &mut self,
+        group: GroupId,
+        path_id: PathId,
+    ) -> Result<(), GroupError> {
+        if group == GroupId::DEFAULT {
+            return Err(GroupError::DefaultGroup);
+        }
+        let group = self
+            .groups
+            .get_mut(group.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+        if !group.candidates.contains_key(&path_id) {
+            return Err(GroupError::UnknownPath);
+        }
+        if group.candidates.len() == 1 {
+            return Err(GroupError::LastCandidate);
+        }
+        group.remove_path(path_id);
+        Ok(())
+    }
+
     /// Reorder a stream within its group's queue after a priority change
     pub(super) fn change_stream_priority(&mut self, id: StreamId, priority: i32) {
         let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
@@ -1243,7 +1296,7 @@ impl StreamsState {
     }
 
     pub(crate) fn new_path(&mut self, path_id: PathId) {
-        // Pinned groups are not joined: their candidate sets are fixed at pin time
+        // Pinned groups are not joined: their candidate sets only change by explicit edits
         self.groups[0].insert_path(
             path_id,
             Path {
@@ -2820,6 +2873,188 @@ mod tests {
         assert_eq!(
             server.set_group_priority(GroupId(u32::MAX), PathId(0), 0),
             Err(GroupError::UnknownGroup)
+        );
+    }
+
+    #[test]
+    fn added_path_preprovisions_failover() {
+        let mut server = two_tied_paths();
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        let group = server.create_group([(PathId(0), 1)]);
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.set_group(group).unwrap();
+        stream.write(&[0u8; 100]).unwrap();
+        assert!(server.is_queued_on(PathId(0), id));
+
+        // Add a path that does not exist yet: it starts unusable, so the carrying set is
+        // unchanged even though the new candidate outranks the current one
+        server.add_group_path(group, PathId(2), 0).unwrap();
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(2), id));
+
+        // The only usable candidate fails: the group goes dark
+        server.on_path_usable_changed(PathId(0), false);
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(2), id));
+
+        // The pre-provisioned path appears and validates: the group resumes there
+        server.new_path(PathId(2));
+        server.on_path_usable_changed(PathId(2), true);
+        assert!(server.is_queued_on(PathId(2), id));
+        let meta = server.write_frames_for_test(PathId(2), 200, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+        assert_eq!(server.pending_streams_count(), 0);
+    }
+
+    #[test]
+    fn added_usable_path_resumes_dark_group() {
+        let mut server = two_tied_paths();
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        let group = server.create_group([(PathId(0), 0)]);
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.set_group(group).unwrap();
+        stream.write(&[0u8; 100]).unwrap();
+
+        // The group's only candidate fails: its streams stall, still queued
+        server.on_path_usable_changed(PathId(0), false);
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(!server.can_send_stream_data(PathId(0)));
+
+        // Adding a usable candidate resumes the group without any recovery work
+        server.add_group_path(group, PathId(1), 1).unwrap();
+        assert!(server.is_queued_on(PathId(1), id));
+        let meta = server.write_frames_for_test(PathId(1), 200, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+    }
+
+    #[test]
+    fn removed_path_fails_group_over_to_remaining() {
+        let mut server = two_tied_paths();
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        let group = server.create_group([(PathId(0), 0), (PathId(1), 1)]);
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.set_group(group).unwrap();
+        stream.write(&[0u8; 100]).unwrap();
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(1), id));
+
+        // Removing the carrying candidate shifts the carrying set to the next tier
+        server.remove_group_path(group, PathId(0)).unwrap();
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
+        assert_eq!(server.times_queued(id), 1);
+
+        assert!(
+            server
+                .write_frames_for_test(PathId(0), 200, true)
+                .is_empty()
+        );
+        let meta = server.write_frames_for_test(PathId(1), 200, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id);
+    }
+
+    #[test]
+    fn readding_candidate_reranks_it() {
+        let mut server = two_tied_paths();
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+
+        let group = server.create_group([(PathId(0), 0), (PathId(1), 1)]);
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.set_group(group).unwrap();
+        stream.write(&[0u8; 100]).unwrap();
+        assert!(server.is_queued_on(PathId(0), id));
+        assert!(!server.is_queued_on(PathId(1), id));
+
+        // Re-adding an existing candidate moves it to the new rank: demoting path 0 below
+        // path 1 flips the carrying set
+        server.add_group_path(group, PathId(0), 2).unwrap();
+        assert!(!server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(PathId(1), id));
+    }
+
+    #[test]
+    fn group_membership_edit_errors() {
+        let mut server = two_tied_paths();
+        let group = server.create_group([(PathId(0), 0), (PathId(1), 1)]);
+
+        // The default group's candidate set is not editable
+        assert_eq!(
+            server.add_group_path(GroupId::DEFAULT, PathId(1), 0),
+            Err(GroupError::DefaultGroup)
+        );
+        assert_eq!(
+            server.remove_group_path(GroupId::DEFAULT, PathId(1)),
+            Err(GroupError::DefaultGroup)
+        );
+
+        assert_eq!(
+            server.add_group_path(GroupId(u32::MAX), PathId(1), 0),
+            Err(GroupError::UnknownGroup)
+        );
+        assert_eq!(
+            server.remove_group_path(GroupId(u32::MAX), PathId(1)),
+            Err(GroupError::UnknownGroup)
+        );
+        assert_eq!(
+            server.remove_group_path(group, PathId(7)),
+            Err(GroupError::UnknownPath)
+        );
+
+        // A group can never be emptied by an edit
+        server.remove_group_path(group, PathId(1)).unwrap();
+        assert_eq!(
+            server.remove_group_path(group, PathId(0)),
+            Err(GroupError::LastCandidate)
         );
     }
 
