@@ -8,16 +8,12 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
 use super::{
-    GroupError, GroupEvent, GroupId, PendingStreamsQueue, Recv, Retransmits, Send, SendState,
-    ShouldTransmit, StreamEvent, StreamHalf,
+    GroupError, GroupId, PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit,
+    StreamEvent, StreamHalf,
 };
 use crate::{
     Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, TransportErrorCode, VarInt,
-    connection::{
-        PacketBuilder, PathId,
-        stats::FrameStats,
-        steering::{Candidate, SteeringState, note_transition},
-    },
+    connection::{PacketBuilder, PathId, stats::FrameStats, steering::Steering},
     frame::{self, FrameStruct},
     transport_parameters::TransportParameters,
 };
@@ -67,30 +63,6 @@ impl StreamRecv {
     }
 }
 
-/// A steering group: a set of streams that move between paths together
-///
-/// A group is pinned to a set of candidate paths and schedules its member streams from one
-/// shared queue. Eligibility is strict: only the carrying set of the group's topology may
-/// transmit the group's data, every other path is ignored even when idle. Streams are
-/// members of exactly one group at a time, addressed publicly through [`crate::GroupId`].
-///
-/// Candidate priorities belong to the group and are set by the application. Liveness is
-/// path state, mirrored into every group containing the path by the connection's path
-/// events. Such events only update candidate state and never touch the queue: a group
-/// whose carrying set dies simply stops transmitting, and resumes unchanged once a
-/// candidate recovers.
-///
-/// The group at index 0 is the default group ([`crate::GroupId::DEFAULT`]). Its candidate
-/// set tracks every path of the connection, which yields connection-level failover for
-/// streams that were never restricted.
-#[derive(Default)]
-struct Group {
-    /// Member streams with outgoing data, shared by all candidate paths
-    pending: PendingStreamsQueue,
-    /// The candidate paths and their ranking, shared steering state
-    steering: SteeringState,
-}
-
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
     pub(super) side: Side,
@@ -126,22 +98,19 @@ pub struct StreamsState {
     /// This differs from `self.send.len()` in that it does not include streams that the peer is
     /// permitted to open but which have not yet been opened.
     pub(super) send_streams: usize,
-    /// Steering groups, each scheduling its member streams onto its candidate paths
+    /// Per-group queues of member streams with outgoing data
     ///
-    /// Index 0 is the default group. Indices are stable: slots are reused but never removed,
-    /// so a stream's group index stays valid for the connection's lifetime.
-    groups: Vec<Group>,
+    /// The stream column of the connection's steering groups: entry `i` queues the
+    /// streams of the group at index `i`, whose candidate paths live in the connection's
+    /// [`Steering`]. Kept index-aligned with group creation by [`Self::register_group`],
+    /// and since group slots are never reclaimed, a stream's group index stays valid for
+    /// the connection's lifetime.
+    pending: Vec<PendingStreamsQueue>,
     /// A monotonically decreasing counter used to implement round-robin scheduling for streams
     /// of the same priority. Connection-wide so that entries of different group queues compare
     /// meaningfully. Underflow is not a practical concern, as it is initialized to `u64::MAX`
     /// and decremented by 1 per queue push.
     recency: u64,
-    /// Queued suspension and resumption transitions of steering groups
-    ///
-    /// A group is suspended while none of its candidates is usable. The events for any
-    /// group always alternate, beginning with a suspension for a group created without a
-    /// usable candidate. Drained by the connection's event poll.
-    group_events: VecDeque<GroupEvent>,
 
     events: VecDeque<StreamEvent>,
     /// Streams blocked on connection-level flow control or stream window space
@@ -189,16 +158,6 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
     ) -> Self {
-        // The initial path is born usable so streams can be queued before any validation
-        let mut default_group = Group::default();
-        default_group.steering.insert_path(
-            PathId::INITIAL,
-            Candidate {
-                priority: 0,
-                usable: true,
-            },
-        );
-
         let mut this = Self {
             side,
             send: FxHashMap::default(),
@@ -215,9 +174,8 @@ impl StreamsState {
             opened: [false, false],
             next_reported_remote: [0, 0],
             send_streams: 0,
-            groups: vec![default_group],
+            pending: vec![PendingStreamsQueue::new()],
             recency: u64::MAX,
-            group_events: VecDeque::new(),
             events: VecDeque::new(),
             connection_blocked: Vec::new(),
             max_data: 0,
@@ -293,9 +251,7 @@ impl StreamsState {
             }
         }
 
-        for group in &mut self.groups {
-            group.pending.clear();
-        }
+        self.pending.iter_mut().for_each(|queue| queue.clear());
         self.send_streams = 0;
         self.data_sent = 0;
         self.connection_blocked.clear();
@@ -446,13 +402,13 @@ impl StreamsState {
     }
 
     /// Whether any stream data is queued for a specific path, regardless of control frames
-    pub(crate) fn can_send_stream_data(&self, path_id: PathId) -> bool {
+    pub(crate) fn can_send_stream_data(&self, steering: &Steering, path_id: PathId) -> bool {
         // Reset streams are removed from their queue at reset time, so a non-empty queue
         // always holds a stream that can still produce STREAM frames. Eligibility is strict:
         // only a group's carrying set may transmit, mere candidacy is not enough.
-        self.groups
-            .iter()
-            .any(|g| g.steering.carries_on(path_id) && !g.pending.is_empty())
+        steering
+            .carrying_groups(path_id)
+            .any(|gi| self.pending.get(gi).is_some_and(|q| !q.is_empty()))
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
@@ -464,11 +420,11 @@ impl StreamsState {
             .is_some_and(|s| s.can_send_flow_control())
     }
 
-    pub(crate) fn pending_data(&self, path_id: PathId) -> usize {
-        self.groups
-            .iter()
-            .filter(|g| g.steering.carries_on(path_id))
-            .flat_map(|g| g.pending.iter())
+    pub(crate) fn pending_data(&self, steering: &Steering, path_id: PathId) -> usize {
+        steering
+            .carrying_groups(path_id)
+            .filter_map(|gi| self.pending.get(gi))
+            .flat_map(|q| q.iter())
             .filter_map(|id| {
                 self.send
                     .get(&id)
@@ -587,23 +543,26 @@ impl StreamsState {
     pub(in crate::connection) fn write_stream_frames(
         &mut self,
         builder: &mut PacketBuilder,
+        steering: &Steering,
         path_id: PathId,
         fair: bool,
         stats: &mut FrameStats,
     ) {
         while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
-            let Some(gi) = self
-                .groups
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| g.steering.carries_on(path_id))
-                .filter_map(|(i, g)| g.pending.peek_key().map(|k| (i, k)))
+            let Some(gi) = steering
+                .carrying_groups(path_id)
+                .filter_map(|gi| {
+                    self.pending
+                        .get(gi)
+                        .and_then(|q| q.peek_key())
+                        .map(|k| (gi, k))
+                })
                 .max_by_key(|(_, k)| *k)
-                .map(|(i, _)| i)
+                .map(|(gi, _)| gi)
             else {
                 break;
             };
-            let Some(id) = self.groups[gi].pending.pop() else {
+            let Some(id) = self.pending[gi].pop() else {
                 continue;
             };
 
@@ -633,11 +592,9 @@ impl StreamsState {
                 let priority = stream.priority;
                 if fair {
                     self.recency -= 1;
-                    self.groups[gi]
-                        .pending
-                        .push_pending(id, priority, self.recency);
+                    self.pending[gi].push_pending(id, priority, self.recency);
                 } else {
-                    self.groups[gi].pending.reinsert_pending(id, priority);
+                    self.pending[gi].reinsert_pending(id, priority);
                 }
             }
 
@@ -659,6 +616,7 @@ impl StreamsState {
     #[cfg(test)]
     fn write_frames_for_test(
         &mut self,
+        steering: &Steering,
         path_id: PathId,
         capacity: usize,
         fair: bool,
@@ -668,7 +626,7 @@ impl StreamsState {
         let mut transmit_buf = TransmitBuf::new(&mut buf, std::num::NonZeroUsize::MIN, 1_200);
         let builder = &mut PacketBuilder::simple_data_buf(&mut transmit_buf, capacity);
         let stats = &mut FrameStats::default();
-        self.write_stream_frames(builder, path_id, fair, stats);
+        self.write_stream_frames(builder, steering, path_id, fair, stats);
         builder.stream_frames().clone()
     }
 
@@ -860,11 +818,6 @@ impl StreamsState {
         self.events.pop_front()
     }
 
-    /// Yield queued steering-group suspension and resumption transitions
-    pub(crate) fn poll_group_event(&mut self) -> Option<GroupEvent> {
-        self.group_events.pop_front()
-    }
-
     /// Queues MAX_STREAM_ID frames in `pending` if needed
     ///
     /// Returns whether any frames were queued.
@@ -1033,9 +986,7 @@ impl StreamsState {
         let priority = send.priority;
         let group = send.group;
         self.recency -= 1;
-        self.groups[group]
-            .pending
-            .push_pending(id, priority, self.recency);
+        self.pending[group].push_pending(id, priority, self.recency);
     }
 
     /// Remove a stream from its group's queue
@@ -1043,41 +994,46 @@ impl StreamsState {
         let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
             return;
         };
-        self.groups[send.group].pending.remove(id);
+        self.pending[send.group].remove(id);
     }
 
-    /// Create a steering group pinned to `paths`, ranked by the given per-group priorities
+    /// Make room for the stream queue of a newly created steering group
     ///
-    /// Returns [`GroupId::DEFAULT`] when `paths` is empty. Group slots are never reclaimed,
-    /// so the returned id stays valid for the connection's lifetime.
-    pub(super) fn create_group(
-        &mut self,
-        paths: impl IntoIterator<Item = (PathId, u8)>,
-    ) -> GroupId {
-        let mut group = Group::default();
-        for (path_id, priority) in paths {
-            // Liveness is path state, mirrored from the default group, which tracks every
-            // known path. An unknown path may be pinned ahead of its creation: it starts out
-            // unusable and is activated by the usual path events once the path appears.
-            let usable = self.groups[0].steering.is_usable(path_id);
-            group
-                .steering
-                .insert_path(path_id, Candidate { priority, usable });
+    /// Grown eagerly at group creation so the queues stay index-aligned with the
+    /// connection's steering groups and direct indexing by a stream's group is valid.
+    pub(super) fn register_group(&mut self, group: GroupId) {
+        let index = group.0 as usize;
+        if index >= self.pending.len() {
+            // We are sure to be at the right index, even if lost track at some point
+            self.pending
+                .resize_with(index + 1, PendingStreamsQueue::new);
         }
-        if group.steering.candidate_count() == 0 {
-            return GroupId::DEFAULT;
+    }
+
+    /// Stop the member streams of groups whose candidate sets were emptied by abandonment
+    ///
+    /// Such streams can never make progress again. Stopping them with
+    /// APPLICATION_ABANDON_PATH lets the application observe the failure instead of
+    /// watching them stall silently.
+    pub(crate) fn stop_members_of(&mut self, emptied: &[GroupId]) {
+        if emptied.is_empty() {
+            return;
         }
-        let id = GroupId(self.groups.len() as u32);
-        // A group created without any usable candidate announces itself as suspended, so
-        // suspension and resumption always alternate over a group's lifetime
-        note_transition(
-            &mut self.group_events,
-            id,
-            false,
-            group.steering.is_suspended(),
-        );
-        self.groups.push(group);
-        id
+
+        let error_code = VarInt::from(TransportErrorCode::APPLICATION_ABANDON_PATH);
+        let mut stopped = Vec::new();
+        for (id, entry) in self.send.iter_mut() {
+            let Some(send) = entry.as_mut() else { continue };
+            if emptied.iter().any(|g| g.0 as usize == send.group) && send.try_stop(error_code) {
+                stopped.push(*id);
+            }
+        }
+        for id in stopped {
+            self.dequeue(id);
+            self.events
+                .push_back(StreamEvent::Stopped { id, error_code });
+            self.on_stream_frame(false, id);
+        }
     }
 
     /// Move a stream to a steering group
@@ -1087,9 +1043,10 @@ impl StreamsState {
         group: GroupId,
     ) -> Result<(), GroupError> {
         let target = group.0 as usize;
-        if target >= self.groups.len() {
+        if target >= self.pending.len() {
             return Err(GroupError::UnknownGroup);
         }
+
         let Some(send) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
             return Err(GroupError::ClosedStream);
         };
@@ -1102,100 +1059,12 @@ impl StreamsState {
         // even though it may still hold unsent data.
         let schedulable = send.is_pending() && !send.is_reset() && send.stop_reason.is_none();
         let priority = send.priority;
-        self.groups[prev].pending.remove(id);
+        self.pending[prev].remove(id);
         if schedulable {
             self.recency -= 1;
             let recency = self.recency;
-            self.groups[target]
-                .pending
-                .push_pending(id, priority, recency);
+            self.pending[target].push_pending(id, priority, recency);
         }
-        Ok(())
-    }
-
-    /// Change the priority of a candidate path within a steering group
-    pub(super) fn set_group_priority(
-        &mut self,
-        group: GroupId,
-        path_id: PathId,
-        priority: u8,
-    ) -> Result<(), GroupError> {
-        let group = self
-            .groups
-            .get_mut(group.0 as usize)
-            .ok_or(GroupError::UnknownGroup)?;
-        if !group.steering.is_candidate(path_id) {
-            return Err(GroupError::UnknownPath);
-        }
-        group.steering.set_priority(path_id, priority);
-        Ok(())
-    }
-
-    /// Add a candidate path to a steering group, or re-rank an existing one
-    ///
-    /// Liveness is mirrored from the default group, like at group creation, so a path may
-    /// be added ahead of its existence: it starts out unusable and is activated by the
-    /// usual path events once the path appears.
-    pub(super) fn add_group_path(
-        &mut self,
-        group: GroupId,
-        path_id: PathId,
-        priority: u8,
-    ) -> Result<(), GroupError> {
-        if group == GroupId::DEFAULT {
-            return Err(GroupError::DefaultGroup);
-        }
-        let usable = self.groups[0].steering.is_usable(path_id);
-        let id = group;
-        let group = self
-            .groups
-            .get_mut(group.0 as usize)
-            .ok_or(GroupError::UnknownGroup)?;
-        let was_suspended = group.steering.is_suspended();
-        group
-            .steering
-            .insert_path(path_id, Candidate { priority, usable });
-        note_transition(
-            &mut self.group_events,
-            id,
-            was_suspended,
-            group.steering.is_suspended(),
-        );
-        Ok(())
-    }
-
-    /// Remove a candidate path from a steering group
-    ///
-    /// Member streams are untouched, the carrying set is re-derived from the remaining
-    /// candidates at the next transmission. Removing the last candidate is rejected so a
-    /// group can never be emptied by an edit, only by path abandonment.
-    pub(super) fn remove_group_path(
-        &mut self,
-        group: GroupId,
-        path_id: PathId,
-    ) -> Result<(), GroupError> {
-        if group == GroupId::DEFAULT {
-            return Err(GroupError::DefaultGroup);
-        }
-        let id = group;
-        let group = self
-            .groups
-            .get_mut(group.0 as usize)
-            .ok_or(GroupError::UnknownGroup)?;
-        if !group.steering.is_candidate(path_id) {
-            return Err(GroupError::UnknownPath);
-        }
-        if group.steering.candidate_count() == 1 {
-            return Err(GroupError::LastCandidate);
-        }
-        let was_suspended = group.steering.is_suspended();
-        group.steering.remove_path(path_id);
-        note_transition(
-            &mut self.group_events,
-            id,
-            was_suspended,
-            group.steering.is_suspended(),
-        );
         Ok(())
     }
 
@@ -1204,102 +1073,28 @@ impl StreamsState {
         let Some(send) = self.send.get(&id).and_then(|s| s.as_ref()) else {
             return;
         };
-        self.groups[send.group]
-            .pending
-            .change_priority(id, priority);
-    }
-
-    /// React to a path gaining or losing the ability to carry stream data
-    ///
-    /// Driven by validation, failure, and recovery. Updates the path's liveness in every group
-    /// it is a candidate of. A group whose carrying set empties simply stops transmitting, and
-    /// one whose better tier recovers resumes there, with no stream requeueing in either case.
-    /// A group losing its last usable candidate or regaining its first queues a path event.
-    pub(crate) fn on_path_usable_changed(&mut self, path_id: PathId, usable: bool) {
-        for (index, group) in self.groups.iter_mut().enumerate() {
-            let was_suspended = group.steering.is_suspended();
-            group.steering.set_usable(path_id, usable);
-            note_transition(
-                &mut self.group_events,
-                GroupId(index as u32),
-                was_suspended,
-                group.steering.is_suspended(),
-            );
-        }
-    }
-
-    pub(crate) fn new_path(&mut self, path_id: PathId) {
-        // Pinned groups are not joined: their candidate sets only change by explicit edits
-        self.groups[0].steering.insert_path(
-            path_id,
-            Candidate {
-                priority: 0,
-                usable: false,
-            },
-        );
-    }
-
-    pub(crate) fn remove_path(&mut self, path_id: PathId) {
-        // Drop the path from every group's candidate set. Pinned groups left with no
-        // candidates at all hold streams that can never make progress again; stop them with
-        // APPLICATION_ABANDON_PATH so the application observes the failure instead of
-        // silently stalling. The default group is exempt: it regains candidates as paths
-        // are created.
-        let mut emptied = Vec::new();
-        for (gi, group) in self.groups.iter_mut().enumerate() {
-            let was_suspended = group.steering.is_suspended();
-            if group.steering.remove_path(path_id).is_none() {
-                continue;
-            }
-            note_transition(
-                &mut self.group_events,
-                GroupId(gi as u32),
-                was_suspended,
-                group.steering.is_suspended(),
-            );
-            if gi != 0 && group.steering.candidate_count() == 0 {
-                emptied.push(gi);
-            }
-        }
-        if emptied.is_empty() {
-            return;
-        }
-
-        let error_code = VarInt::from(TransportErrorCode::APPLICATION_ABANDON_PATH);
-        let mut stopped = Vec::new();
-        for (id, entry) in self.send.iter_mut() {
-            let Some(send) = entry.as_mut() else { continue };
-            if emptied.contains(&send.group) && send.try_stop(error_code) {
-                stopped.push(*id);
-            }
-        }
-        for id in stopped {
-            self.dequeue(id);
-            self.events
-                .push_back(StreamEvent::Stopped { id, error_code });
-            self.on_stream_frame(false, id);
-        }
+        self.pending[send.group].change_priority(id, priority);
     }
 
     #[cfg(test)]
     pub(crate) fn pending_streams_count(&self) -> usize {
-        self.groups.iter().map(|g| g.pending.len()).sum()
+        self.pending.iter().map(|g| g.len()).sum()
     }
 
     /// Whether `id` is queued and the carrying set of its group includes `path_id`
     #[cfg(test)]
-    fn is_queued_on(&self, path_id: PathId, id: StreamId) -> bool {
-        self.groups
-            .iter()
-            .any(|g| g.steering.carries_on(path_id) && g.pending.contains(id))
+    fn is_queued_on(&self, steering: &Steering, path_id: PathId, id: StreamId) -> bool {
+        steering
+            .carrying_groups(path_id)
+            .any(|gi| self.pending.get(gi).is_some_and(|q| q.contains(id)))
     }
 
     /// Number of queue entries for `id` across all groups
     #[cfg(test)]
     fn times_queued(&self, id: StreamId) -> usize {
-        self.groups
+        self.pending
             .iter()
-            .flat_map(|g| g.pending.iter())
+            .flat_map(|g| g.iter())
             .filter(|sid| *sid == id)
             .count()
     }
@@ -1343,7 +1138,7 @@ pub(super) fn get_or_insert_recv(
 mod tests {
     use super::*;
     use crate::{
-        PathId, ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
+        GroupEvent, PathId, ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
         connection::{State as ConnState, Streams},
     };
     use bytes::Bytes;
@@ -1641,6 +1436,7 @@ mod tests {
     #[test]
     fn send_stopped() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_uni: 1u32.into(),
             initial_max_data: 42u32.into(),
@@ -1652,6 +1448,7 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Uni)
         .unwrap();
@@ -1702,6 +1499,7 @@ mod tests {
     #[test]
     fn stream_priority() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 10u32.into(),
@@ -1713,6 +1511,7 @@ mod tests {
         let mut streams = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         };
 
         let id_high = streams.open(Dir::Bi).unwrap();
@@ -1745,18 +1544,19 @@ mod tests {
         high.set_priority(1).unwrap();
         high.write(b"high").unwrap();
 
-        let meta = server.write_frames_for_test(PATH_ID, 40, true);
+        let meta = server.write_frames_for_test(&steering, PATH_ID, 40, true);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
         assert_eq!(meta[2].id, id_low);
 
-        assert!(!server.can_send_stream_data(PATH_ID));
+        assert!(!server.can_send_stream_data(&steering, PATH_ID));
         assert_eq!(server.pending_streams_count(), 0);
     }
 
     #[test]
     fn requeue_stream_priority() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 1000u32.into(),
@@ -1768,6 +1568,7 @@ mod tests {
         let mut streams = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         };
 
         let id_high = streams.open(Dir::Bi).unwrap();
@@ -1804,7 +1605,7 @@ mod tests {
 
         // mid (priority 0) now outranks the demoted high (priority -1) and drains first; high
         // follows with a partial frame in the remaining space.
-        let meta = server.write_frames_for_test(PATH_ID, 40, true);
+        let meta = server.write_frames_for_test(&steering, PATH_ID, 40, true);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
@@ -1813,11 +1614,11 @@ mod tests {
         assert_eq!(server.pending_streams_count(), 1);
 
         // Send the remaining data; high drains.
-        let meta = server.write_frames_for_test(PATH_ID, 1000 - 40, true);
+        let meta = server.write_frames_for_test(&steering, PATH_ID, 1000 - 40, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_high);
 
-        assert!(!server.can_send_stream_data(PATH_ID));
+        assert!(!server.can_send_stream_data(&steering, PATH_ID));
         assert_eq!(server.pending_streams_count(), 0);
     }
 
@@ -1825,6 +1626,7 @@ mod tests {
     fn same_stream_priority() {
         for fair in [true, false] {
             let mut server = make(Side::Server);
+            let mut steering = Steering::new();
             server.set_params(&TransportParameters {
                 initial_max_streams_bidi: 3u32.into(),
                 initial_max_data: 300u32.into(),
@@ -1836,6 +1638,7 @@ mod tests {
             let mut streams = Streams {
                 state: &mut server,
                 conn_state: &state,
+                steering: &mut steering,
             };
 
             // a, b and c all have the same priority
@@ -1871,14 +1674,14 @@ mod tests {
 
             // loop until all the streams are written
             loop {
-                let meta = server.write_frames_for_test(PATH_ID, 40, fair);
+                let meta = server.write_frames_for_test(&steering, PATH_ID, 40, fair);
                 if meta.is_empty() {
                     break;
                 }
                 metas.extend(meta);
             }
 
-            assert!(!server.can_send_stream_data(PATH_ID));
+            assert!(!server.can_send_stream_data(&steering, PATH_ID));
             assert_eq!(server.pending_streams_count(), 0);
 
             let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
@@ -1903,6 +1706,7 @@ mod tests {
     #[test]
     fn unfair_priority_bump() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 300u32.into(),
@@ -1914,6 +1718,7 @@ mod tests {
         let mut streams = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         };
 
         // a, and b have the same priority, c has higher priority
@@ -1940,7 +1745,7 @@ mod tests {
         let mut metas = vec![];
 
         // Write the first chunk of stream_a
-        let meta = server.write_frames_for_test(PATH_ID, 40, false);
+        let meta = server.write_frames_for_test(&steering, PATH_ID, 40, false);
         assert!(!meta.is_empty());
         metas.extend(meta);
 
@@ -1956,14 +1761,14 @@ mod tests {
 
         // loop until all the streams are written
         loop {
-            let meta = server.write_frames_for_test(PATH_ID, 40, false);
+            let meta = server.write_frames_for_test(&steering, PATH_ID, 40, false);
             if meta.is_empty() {
                 break;
             }
             metas.extend(meta);
         }
 
-        assert!(!server.can_send_stream_data(PATH_ID));
+        assert!(!server.can_send_stream_data(&steering, PATH_ID));
         assert_eq!(server.pending_streams_count(), 0);
 
         let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
@@ -2005,6 +1810,7 @@ mod tests {
     #[test]
     fn reset_stream_cannot_send() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_uni: 1u32.into(),
             initial_max_data: 42u32.into(),
@@ -2015,6 +1821,7 @@ mod tests {
         let mut streams = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         };
 
         let id = streams.open(Dir::Uni).unwrap();
@@ -2028,7 +1835,7 @@ mod tests {
         stream.reset(0u32.into()).unwrap();
 
         assert_eq!(pending.reset_stream, &[(id, 0u32.into())]);
-        assert!(!server.can_send_stream_data(PATH_ID));
+        assert!(!server.can_send_stream_data(&steering, PATH_ID));
     }
 
     #[test]
@@ -2298,6 +2105,7 @@ mod tests {
     #[test]
     fn expand_send_window() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
 
         let initial_send_window = server.send_window;
         let larger_send_window = initial_send_window * 2;
@@ -2319,6 +2127,7 @@ mod tests {
         let stream_id = Streams {
             state: &mut server,
             conn_state: &conn_state,
+            steering: &mut steering,
         }
         .open(Dir::Uni)
         .expect("should be able to open a stream");
@@ -2373,6 +2182,7 @@ mod tests {
     #[test]
     fn shrink_send_window() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
 
         let initial_send_window = server.send_window;
         let smaller_send_window = server.send_window / 2;
@@ -2394,6 +2204,7 @@ mod tests {
         let stream_id = Streams {
             state: &mut server,
             conn_state: &conn_state,
+            steering: &mut steering,
         }
         .open(Dir::Uni)
         .expect("should be able to open a stream");
@@ -2452,7 +2263,7 @@ mod tests {
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
     }
 
-    fn two_tied_paths() -> StreamsState {
+    fn two_tied_paths() -> (Steering, StreamsState) {
         let mut server = make(Side::Server);
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
@@ -2460,19 +2271,32 @@ mod tests {
             initial_max_stream_data_bidi_remote: 1000u32.into(),
             ..TransportParameters::default()
         });
-        server.new_path(PathId(1));
-        server.on_path_usable_changed(PathId(1), true);
-        server
+        let mut steering = Steering::new();
+        steering.new_path(PathId(1));
+        steering.on_path_usable_changed(PathId(1), true);
+        (steering, server)
+    }
+
+    /// Create a group and register its stream queue, like `Streams::create_group`
+    fn create_group<const N: usize>(
+        steering: &mut Steering,
+        state: &mut StreamsState,
+        paths: [(PathId, u8); N],
+    ) -> GroupId {
+        let id = steering.create_group(paths);
+        state.register_group(id);
+        id
     }
 
     #[test]
     fn path_stream_pinning() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
 
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2487,15 +2311,15 @@ mod tests {
         stream.write(&[0u8; 200]).unwrap();
 
         // Schedulable on both paths of the tied tier
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
 
-        let meta = server.write_frames_for_test(PathId(1), 100, true);
+        let meta = server.write_frames_for_test(&steering, PathId(1), 100, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
         // Move to a group carried by path 0 only.
-        let group = server.create_group([(PathId(0), 0)]);
+        let group = create_group(&mut steering, &mut server, [(PathId(0), 0)]);
         let mut stream = SendStream {
             id,
             state: &mut server,
@@ -2509,21 +2333,21 @@ mod tests {
         stream.set_group(group).unwrap();
         assert_eq!(stream.group(), Ok(group));
 
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
 
         // The move didn't duplicate the stream across queues
         assert_eq!(server.times_queued(id), 1);
 
         // Path 1 has nothing to send for the stream; path 0 carries it
-        let meta = server.write_frames_for_test(PathId(1), 100, true);
+        let meta = server.write_frames_for_test(&steering, PathId(1), 100, true);
         assert!(meta.is_empty());
-        let meta = server.write_frames_for_test(PathId(0), 100, true);
+        let meta = server.write_frames_for_test(&steering, PathId(0), 100, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
 
         // Back to the default group: both tied paths may carry it again
         let mut stream = SendStream {
@@ -2533,13 +2357,14 @@ mod tests {
             conn_state: &state,
         };
         stream.set_group(GroupId::DEFAULT).unwrap();
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
     }
 
     #[test]
     fn pinned_stream_fails_over_across_tiers() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 1000u32.into(),
@@ -2548,15 +2373,16 @@ mod tests {
         });
 
         // Three usable paths
-        server.new_path(PathId(1));
-        server.new_path(PathId(2));
-        server.on_path_usable_changed(PathId(1), true);
-        server.on_path_usable_changed(PathId(2), true);
+        steering.new_path(PathId(1));
+        steering.new_path(PathId(2));
+        steering.on_path_usable_changed(PathId(1), true);
+        steering.on_path_usable_changed(PathId(2), true);
 
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2569,66 +2395,83 @@ mod tests {
         };
         stream.write(&[0u8; 200]).unwrap();
         // Group spanning two tiers: path 1 is the preferred candidate, path 2 the fallback
-        let group = stream.state.create_group([(PathId(1), 0), (PathId(2), 1)]);
+        let group = create_group(
+            &mut steering,
+            stream.state,
+            [(PathId(1), 0), (PathId(2), 1)],
+        );
         stream.set_group(group).unwrap();
 
         // The carrying set is the min-priority usable subset of the candidates: path 1 only.
         // Path 0 is not a candidate and path 2 is a worse tier, so neither carries the stream.
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
-        assert!(!server.is_queued_on(PathId(2), id));
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
+        assert!(!server.is_queued_on(&steering, PathId(2), id));
 
         // Only path 1 emits; the other paths have nothing queued. A small capacity keeps the
         // stream pending so it survives the failover below.
-        assert!(server.write_frames_for_test(PathId(0), 60, true).is_empty());
-        assert!(server.write_frames_for_test(PathId(2), 60, true).is_empty());
-        let meta = server.write_frames_for_test(PathId(1), 60, true);
+        assert!(
+            server
+                .write_frames_for_test(&steering, PathId(0), 60, true)
+                .is_empty()
+        );
+        assert!(
+            server
+                .write_frames_for_test(&steering, PathId(2), 60, true)
+                .is_empty()
+        );
+        let meta = server.write_frames_for_test(&steering, PathId(1), 60, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
         // Path 1 fails: the group's carrying set falls over to its next pinned tier, path 2.
         // The fallback tier keeps the group transmitting, so this is not a suspension.
-        server.on_path_usable_changed(PathId(1), false);
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(1), id));
-        assert!(server.is_queued_on(PathId(2), id));
-        assert_eq!(server.poll_group_event(), None);
+        steering.on_path_usable_changed(PathId(1), false);
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(2), id));
+        assert_eq!(steering.poll(), None);
 
         // Now path 2 carries the remaining bytes and the failed path 1 emits nothing.
-        assert!(server.write_frames_for_test(PathId(1), 60, true).is_empty());
-        let meta = server.write_frames_for_test(PathId(2), 60, true);
+        assert!(
+            server
+                .write_frames_for_test(&steering, PathId(1), 60, true)
+                .is_empty()
+        );
+        let meta = server.write_frames_for_test(&steering, PathId(2), 60, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
         // Path 1 recovers: the better tier reclaims the carrying set and drains the stream.
-        server.on_path_usable_changed(PathId(1), true);
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
-        assert!(!server.is_queued_on(PathId(2), id));
+        steering.on_path_usable_changed(PathId(1), true);
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
+        assert!(!server.is_queued_on(&steering, PathId(2), id));
 
         assert!(
             server
-                .write_frames_for_test(PathId(2), 200, true)
+                .write_frames_for_test(&steering, PathId(2), 200, true)
                 .is_empty()
         );
-        let meta = server.write_frames_for_test(PathId(1), 200, true);
+        let meta = server.write_frames_for_test(&steering, PathId(1), 200, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
 
         // Fully drained: the stream is gone from every queue.
-        assert!(!server.can_send_stream_data(PathId(0)));
-        assert!(!server.can_send_stream_data(PathId(1)));
-        assert!(!server.can_send_stream_data(PathId(2)));
+        assert!(!server.can_send_stream_data(&steering, PathId(0)));
+        assert!(!server.can_send_stream_data(&steering, PathId(1)));
+        assert!(!server.can_send_stream_data(&steering, PathId(2)));
         assert_eq!(server.pending_streams_count(), 0);
     }
 
     #[test]
     fn drain_removes_stream_from_tied_sibling() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2642,25 +2485,26 @@ mod tests {
         }
         .write(b"hi")
         .unwrap();
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
 
         // Draining it on path 0 must leave nothing for path 1, so the tied sibling can't re-send it.
-        let meta = server.write_frames_for_test(PathId(0), 100, true);
+        let meta = server.write_frames_for_test(&steering, PathId(0), 100, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
-        assert!(!server.is_queued_on(PathId(1), id));
-        assert!(!server.can_send_stream_data(PathId(0)));
-        assert!(!server.can_send_stream_data(PathId(1)));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
+        assert!(!server.can_send_stream_data(&steering, PathId(0)));
+        assert!(!server.can_send_stream_data(&steering, PathId(1)));
     }
 
     #[test]
     fn tied_paths_spread_without_double_send() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2677,8 +2521,8 @@ mod tests {
         // Alternate small writes across the two tied paths and collect every emitted byte range.
         let mut ranges = Vec::new();
         for _ in 0..100 {
-            let a = server.write_frames_for_test(PathId(0), 40, true);
-            let b = server.write_frames_for_test(PathId(1), 40, true);
+            let a = server.write_frames_for_test(&steering, PathId(0), 40, true);
+            let b = server.write_frames_for_test(&steering, PathId(1), 40, true);
             ranges.extend(a.iter().chain(b.iter()).map(|f| f.offsets.clone()));
             if a.is_empty() && b.is_empty() {
                 break;
@@ -2699,11 +2543,12 @@ mod tests {
 
     #[test]
     fn orphaned_stream_recovers_when_path_returns() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2716,31 +2561,25 @@ mod tests {
         };
         stream.write(&[0u8; 100]).unwrap();
         // A group with path 1 as its single candidate.
-        let group = stream.state.create_group([(PathId(1), 0)]);
+        let group = create_group(&mut steering, stream.state, [(PathId(1), 0)]);
         stream.set_group(group).unwrap();
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
-        assert_eq!(server.poll_group_event(), None);
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
+        assert_eq!(steering.poll(), None);
 
         // Path 1 fails: the carrying set is empty, so no path may transmit the stream.
-        server.on_path_usable_changed(PathId(1), false);
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(1), id));
-        assert!(!server.can_send_stream_data(PathId(0)));
-        assert!(!server.can_send_stream_data(PathId(1)));
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Suspended { group })
-        );
+        steering.on_path_usable_changed(PathId(1), false);
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
+        assert!(!server.can_send_stream_data(&steering, PathId(0)));
+        assert!(!server.can_send_stream_data(&steering, PathId(1)));
+        assert_eq!(steering.poll(), Some(GroupEvent::Suspended { group }));
 
         // Path 1 returns: the stream is still queued and drains without any recovery work
-        server.on_path_usable_changed(PathId(1), true);
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Resumed { group })
-        );
-        assert!(server.is_queued_on(PathId(1), id));
-        let meta = server.write_frames_for_test(PathId(1), 200, true);
+        steering.on_path_usable_changed(PathId(1), true);
+        assert_eq!(steering.poll(), Some(GroupEvent::Resumed { group }));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
+        let meta = server.write_frames_for_test(&steering, PathId(1), 200, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
         assert_eq!(server.pending_streams_count(), 0);
@@ -2748,12 +2587,13 @@ mod tests {
 
     #[test]
     fn regrouping_rehomes_stream() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
 
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2767,14 +2607,18 @@ mod tests {
         stream.write(&[0u8; 100]).unwrap();
 
         // Group ranking path 0 over path 1: only the better tier may carry the stream
-        let group = stream.state.create_group([(PathId(0), 1), (PathId(1), 2)]);
+        let group = create_group(
+            &mut steering,
+            stream.state,
+            [(PathId(0), 1), (PathId(1), 2)],
+        );
         stream.set_group(group).unwrap();
 
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
 
         // Moving to a group with the inverted ranking rehomes the stream onto path 1.
-        let inverted = server.create_group([(PathId(0), 2), (PathId(1), 1)]);
+        let inverted = create_group(&mut steering, &mut server, [(PathId(0), 2), (PathId(1), 1)]);
         let mut stream = SendStream {
             id,
             state: &mut server,
@@ -2782,23 +2626,24 @@ mod tests {
             conn_state: &state,
         };
         stream.set_group(inverted).unwrap();
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
         assert_eq!(server.times_queued(id), 1);
     }
 
     #[test]
     fn group_priority_change_moves_carrying_set() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
 
-        let group = server.create_group([(PathId(0), 0), (PathId(1), 1)]);
+        let group = create_group(&mut steering, &mut server, [(PathId(0), 0), (PathId(1), 1)]);
         let mut stream = SendStream {
             id,
             state: &mut server,
@@ -2807,41 +2652,42 @@ mod tests {
         };
         stream.set_group(group).unwrap();
         stream.write(&[0u8; 100]).unwrap();
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
 
         // Demote path 0 below path 1: the carrying set flips with no requeue
-        server.set_group_priority(group, PathId(0), 2).unwrap();
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
+        steering.set_group_priority(group, PathId(0), 2).unwrap();
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
 
         // Re-rank to a tie: both candidates carry the group again
-        server.set_group_priority(group, PathId(0), 1).unwrap();
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
+        steering.set_group_priority(group, PathId(0), 1).unwrap();
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
 
         assert_eq!(
-            server.set_group_priority(group, PathId(7), 0),
+            steering.set_group_priority(group, PathId(7), 0),
             Err(GroupError::UnknownPath)
         );
         assert_eq!(
-            server.set_group_priority(GroupId(u32::MAX), PathId(0), 0),
+            steering.set_group_priority(GroupId(u32::MAX), PathId(0), 0),
             Err(GroupError::UnknownGroup)
         );
     }
 
     #[test]
     fn added_path_preprovisions_failover() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
 
-        let group = server.create_group([(PathId(0), 1)]);
+        let group = create_group(&mut steering, &mut server, [(PathId(0), 1)]);
         let mut stream = SendStream {
             id,
             state: &mut server,
@@ -2850,34 +2696,28 @@ mod tests {
         };
         stream.set_group(group).unwrap();
         stream.write(&[0u8; 100]).unwrap();
-        assert!(server.is_queued_on(PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
 
         // Add a path that does not exist yet: it starts unusable, so the carrying set is
         // unchanged even though the new candidate outranks the current one
-        server.add_group_path(group, PathId(2), 0).unwrap();
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(2), id));
-        assert_eq!(server.poll_group_event(), None);
+        steering.add_group_path(group, PathId(2), 0).unwrap();
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(2), id));
+        assert_eq!(steering.poll(), None);
 
         // The only usable candidate fails: the group is suspended
-        server.on_path_usable_changed(PathId(0), false);
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(2), id));
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Suspended { group })
-        );
+        steering.on_path_usable_changed(PathId(0), false);
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(2), id));
+        assert_eq!(steering.poll(), Some(GroupEvent::Suspended { group }));
 
         // The pre-provisioned path appears and validates: the group resumes there
-        server.new_path(PathId(2));
-        assert_eq!(server.poll_group_event(), None);
-        server.on_path_usable_changed(PathId(2), true);
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Resumed { group })
-        );
-        assert!(server.is_queued_on(PathId(2), id));
-        let meta = server.write_frames_for_test(PathId(2), 200, true);
+        steering.new_path(PathId(2));
+        assert_eq!(steering.poll(), None);
+        steering.on_path_usable_changed(PathId(2), true);
+        assert_eq!(steering.poll(), Some(GroupEvent::Resumed { group }));
+        assert!(server.is_queued_on(&steering, PathId(2), id));
+        let meta = server.write_frames_for_test(&steering, PathId(2), 200, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
         assert_eq!(server.pending_streams_count(), 0);
@@ -2885,16 +2725,17 @@ mod tests {
 
     #[test]
     fn added_usable_path_resumes_dark_group() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
 
-        let group = server.create_group([(PathId(0), 0)]);
+        let group = create_group(&mut steering, &mut server, [(PathId(0), 0)]);
         let mut stream = SendStream {
             id,
             state: &mut server,
@@ -2905,38 +2746,33 @@ mod tests {
         stream.write(&[0u8; 100]).unwrap();
 
         // The group's only candidate fails: its streams stall, still queued
-        server.on_path_usable_changed(PathId(0), false);
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(!server.can_send_stream_data(PathId(0)));
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Suspended { group })
-        );
+        steering.on_path_usable_changed(PathId(0), false);
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.can_send_stream_data(&steering, PathId(0)));
+        assert_eq!(steering.poll(), Some(GroupEvent::Suspended { group }));
 
         // Adding a usable candidate resumes the group without any recovery work
-        server.add_group_path(group, PathId(1), 1).unwrap();
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Resumed { group })
-        );
-        assert!(server.is_queued_on(PathId(1), id));
-        let meta = server.write_frames_for_test(PathId(1), 200, true);
+        steering.add_group_path(group, PathId(1), 1).unwrap();
+        assert_eq!(steering.poll(), Some(GroupEvent::Resumed { group }));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
+        let meta = server.write_frames_for_test(&steering, PathId(1), 200, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
     }
 
     #[test]
     fn removed_path_fails_group_over_to_remaining() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
 
-        let group = server.create_group([(PathId(0), 0), (PathId(1), 1)]);
+        let group = create_group(&mut steering, &mut server, [(PathId(0), 0), (PathId(1), 1)]);
         let mut stream = SendStream {
             id,
             state: &mut server,
@@ -2945,39 +2781,40 @@ mod tests {
         };
         stream.set_group(group).unwrap();
         stream.write(&[0u8; 100]).unwrap();
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
 
         // Removing the carrying candidate shifts the carrying set to the next tier. The
         // group keeps transmitting, so this is not a suspension.
-        server.remove_group_path(group, PathId(0)).unwrap();
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
+        steering.remove_group_path(group, PathId(0)).unwrap();
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
         assert_eq!(server.times_queued(id), 1);
-        assert_eq!(server.poll_group_event(), None);
+        assert_eq!(steering.poll(), None);
 
         assert!(
             server
-                .write_frames_for_test(PathId(0), 200, true)
+                .write_frames_for_test(&steering, PathId(0), 200, true)
                 .is_empty()
         );
-        let meta = server.write_frames_for_test(PathId(1), 200, true);
+        let meta = server.write_frames_for_test(&steering, PathId(1), 200, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id);
     }
 
     #[test]
     fn readding_candidate_reranks_it() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
 
-        let group = server.create_group([(PathId(0), 0), (PathId(1), 1)]);
+        let group = create_group(&mut steering, &mut server, [(PathId(0), 0), (PathId(1), 1)]);
         let mut stream = SendStream {
             id,
             state: &mut server,
@@ -2986,141 +2823,124 @@ mod tests {
         };
         stream.set_group(group).unwrap();
         stream.write(&[0u8; 100]).unwrap();
-        assert!(server.is_queued_on(PathId(0), id));
-        assert!(!server.is_queued_on(PathId(1), id));
+        assert!(server.is_queued_on(&steering, PathId(0), id));
+        assert!(!server.is_queued_on(&steering, PathId(1), id));
 
         // Re-adding an existing candidate moves it to the new rank: demoting path 0 below
         // path 1 flips the carrying set
-        server.add_group_path(group, PathId(0), 2).unwrap();
-        assert!(!server.is_queued_on(PathId(0), id));
-        assert!(server.is_queued_on(PathId(1), id));
+        steering.add_group_path(group, PathId(0), 2).unwrap();
+        assert!(!server.is_queued_on(&steering, PathId(0), id));
+        assert!(server.is_queued_on(&steering, PathId(1), id));
     }
 
     #[test]
     fn group_membership_edit_errors() {
-        let mut server = two_tied_paths();
-        let group = server.create_group([(PathId(0), 0), (PathId(1), 1)]);
+        let (mut steering, mut server) = two_tied_paths();
+        let group = create_group(&mut steering, &mut server, [(PathId(0), 0), (PathId(1), 1)]);
 
         // The default group's candidate set is not editable
         assert_eq!(
-            server.add_group_path(GroupId::DEFAULT, PathId(1), 0),
+            steering.add_group_path(GroupId::DEFAULT, PathId(1), 0),
             Err(GroupError::DefaultGroup)
         );
         assert_eq!(
-            server.remove_group_path(GroupId::DEFAULT, PathId(1)),
+            steering.remove_group_path(GroupId::DEFAULT, PathId(1)),
             Err(GroupError::DefaultGroup)
         );
 
         assert_eq!(
-            server.add_group_path(GroupId(u32::MAX), PathId(1), 0),
+            steering.add_group_path(GroupId(u32::MAX), PathId(1), 0),
             Err(GroupError::UnknownGroup)
         );
         assert_eq!(
-            server.remove_group_path(GroupId(u32::MAX), PathId(1)),
+            steering.remove_group_path(GroupId(u32::MAX), PathId(1)),
             Err(GroupError::UnknownGroup)
         );
         assert_eq!(
-            server.remove_group_path(group, PathId(7)),
+            steering.remove_group_path(group, PathId(7)),
             Err(GroupError::UnknownPath)
         );
 
         // A group can never be emptied by an edit
-        server.remove_group_path(group, PathId(1)).unwrap();
+        steering.remove_group_path(group, PathId(1)).unwrap();
         assert_eq!(
-            server.remove_group_path(group, PathId(0)),
+            steering.remove_group_path(group, PathId(0)),
             Err(GroupError::LastCandidate)
         );
     }
 
     #[test]
     fn group_suspension_events_alternate() {
-        let mut server = two_tied_paths();
-        let group = server.create_group([(PathId(0), 0)]);
-        assert_eq!(server.poll_group_event(), None);
+        let (mut steering, mut server) = two_tied_paths();
+        let group = create_group(&mut steering, &mut server, [(PathId(0), 0)]);
+        assert_eq!(steering.poll(), None);
 
         // A repeated liveness change is not a transition and emits nothing
-        server.on_path_usable_changed(PathId(0), false);
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Suspended { group })
-        );
-        server.on_path_usable_changed(PathId(0), false);
-        assert_eq!(server.poll_group_event(), None);
-        server.on_path_usable_changed(PathId(0), true);
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Resumed { group })
-        );
+        steering.on_path_usable_changed(PathId(0), false);
+        assert_eq!(steering.poll(), Some(GroupEvent::Suspended { group }));
+        steering.on_path_usable_changed(PathId(0), false);
+        assert_eq!(steering.poll(), None);
+        steering.on_path_usable_changed(PathId(0), true);
+        assert_eq!(steering.poll(), Some(GroupEvent::Resumed { group }));
 
         // Losing one of two usable candidates is not a transition
-        server.add_group_path(group, PathId(1), 1).unwrap();
-        server.on_path_usable_changed(PathId(0), false);
-        assert_eq!(server.poll_group_event(), None);
+        steering.add_group_path(group, PathId(1), 1).unwrap();
+        steering.on_path_usable_changed(PathId(0), false);
+        assert_eq!(steering.poll(), None);
 
         // Editing out the last usable candidate suspends, even though an unusable one stays
-        server.remove_group_path(group, PathId(1)).unwrap();
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Suspended { group })
-        );
+        steering.remove_group_path(group, PathId(1)).unwrap();
+        assert_eq!(steering.poll(), Some(GroupEvent::Suspended { group }));
     }
 
     #[test]
     fn born_suspended_group_announces_itself() {
-        let mut server = two_tied_paths();
+        let (mut steering, mut server) = two_tied_paths();
 
         // Every candidate is pre-provisioned: the group starts out suspended
-        let group = server.create_group([(PathId(7), 0)]);
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Suspended { group })
-        );
+        let group = create_group(&mut steering, &mut server, [(PathId(7), 0)]);
+        assert_eq!(steering.poll(), Some(GroupEvent::Suspended { group }));
 
         // The path appears and validates: the group comes online
-        server.new_path(PathId(7));
-        assert_eq!(server.poll_group_event(), None);
-        server.on_path_usable_changed(PathId(7), true);
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Resumed { group })
-        );
-        assert_eq!(server.poll_group_event(), None);
+        steering.new_path(PathId(7));
+        assert_eq!(steering.poll(), None);
+        steering.on_path_usable_changed(PathId(7), true);
+        assert_eq!(steering.poll(), Some(GroupEvent::Resumed { group }));
+        assert_eq!(steering.poll(), None);
     }
 
     #[test]
     fn abandonment_emptying_group_suspends_it() {
-        let mut server = two_tied_paths();
-        let group = server.create_group([(PathId(1), 0)]);
-        assert_eq!(server.poll_group_event(), None);
+        let (mut steering, mut server) = two_tied_paths();
+        let group = create_group(&mut steering, &mut server, [(PathId(1), 0)]);
+        assert_eq!(steering.poll(), None);
 
         // The lone candidate is abandoned entirely. The default group keeps a usable path,
         // so only the pinned group reports a transition.
-        server.remove_path(PathId(1));
-        assert_eq!(
-            server.poll_group_event(),
-            Some(GroupEvent::Suspended { group })
-        );
-        assert_eq!(server.poll_group_event(), None);
+        let emptied = steering.remove_path(PathId(1));
+        server.stop_members_of(&emptied);
+        assert_eq!(steering.poll(), Some(GroupEvent::Suspended { group }));
+        assert_eq!(steering.poll(), None);
     }
 
     #[test]
     fn default_group_suspension_is_reported() {
-        let mut server = two_tied_paths();
+        let (mut steering, _server) = two_tied_paths();
 
-        server.on_path_usable_changed(PathId(0), false);
-        assert_eq!(server.poll_group_event(), None);
+        steering.on_path_usable_changed(PathId(0), false);
+        assert_eq!(steering.poll(), None);
 
         // The last usable path of the connection fails: unrestricted streams stall too
-        server.on_path_usable_changed(PathId(1), false);
+        steering.on_path_usable_changed(PathId(1), false);
         assert_eq!(
-            server.poll_group_event(),
+            steering.poll(),
             Some(GroupEvent::Suspended {
                 group: GroupId::DEFAULT
             })
         );
-        server.on_path_usable_changed(PathId(0), true);
+        steering.on_path_usable_changed(PathId(0), true);
         assert_eq!(
-            server.poll_group_event(),
+            steering.poll(),
             Some(GroupEvent::Resumed {
                 group: GroupId::DEFAULT
             })
@@ -3130,6 +2950,7 @@ mod tests {
     #[test]
     fn unpinned_stream_bootstraps_on_initial_path() {
         let mut server = make(Side::Server);
+        let mut steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 1000u32.into(),
@@ -3141,6 +2962,7 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
+            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -3155,7 +2977,7 @@ mod tests {
         }
         .write(b"hi")
         .unwrap();
-        assert!(server.is_queued_on(PathId::INITIAL, id));
-        assert!(server.can_send_stream_data(PathId::INITIAL));
+        assert!(server.is_queued_on(&steering, PathId::INITIAL, id));
+        assert!(server.can_send_stream_data(&steering, PathId::INITIAL));
     }
 }

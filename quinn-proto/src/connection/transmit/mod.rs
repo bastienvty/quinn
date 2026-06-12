@@ -175,7 +175,7 @@ impl<'a> Transmitter<'a> {
                 let in_flight = path.in_flight.bytes;
                 let mtu = path.current_mtu() as u64;
                 let is_ready = !path.congested && cwnd > in_flight + path.current_mtu() as u64;
-                let data = (self.conn.streams.pending_data(path_id)
+                let data = (self.conn.streams.pending_data(&self.conn.steering, path_id)
                     + self.conn.datagrams.pending_data(path_id)) as u64;
 
                 if !control_frames && data == 0 {
@@ -1297,6 +1297,7 @@ impl<'a> Transmitter<'a> {
         if !path_exclusive_only && epoch == Epoch::Data {
             self.conn.streams.write_stream_frames(
                 builder,
+                &self.conn.steering,
                 path_id,
                 self.conn.config.send_fairness,
                 &mut stats,
@@ -1606,7 +1607,11 @@ impl<'a> Transmitter<'a> {
             })
         });
 
-        let other = !is_backup && self.conn.streams.can_send_stream_data(path_id)
+        let other = !is_backup
+            && self
+                .conn
+                .streams
+                .can_send_stream_data(&self.conn.steering, path_id)
             || self
                 .conn
                 .datagrams

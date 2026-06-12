@@ -39,6 +39,233 @@ impl Default for GroupId {
     }
 }
 
+/// The steering groups of a connection
+///
+/// Owns every group's candidate topology and the suspension events they emit. Group
+/// slots are allocated only here, append-only and never reclaimed, so a [`GroupId`]
+/// indexes its group for the connection's lifetime. The queues a group schedules live
+/// with their payloads, as columns keyed by the same indices.
+///
+/// The group at index 0 is the default group ([`GroupId::DEFAULT`]). Its candidate set
+/// tracks every path of the connection, which yields connection-level failover for
+/// traffic that was never restricted.
+pub(crate) struct Steering {
+    groups: Vec<SteeringState>,
+    events: VecDeque<GroupEvent>,
+}
+
+impl Steering {
+    pub(super) fn new() -> Self {
+        let mut default_group = SteeringState::default();
+        default_group.insert_path(
+            PathId::INITIAL,
+            Candidate {
+                priority: 0,
+                usable: true,
+            },
+        );
+
+        Self {
+            groups: vec![default_group],
+            events: VecDeque::new(),
+        }
+    }
+
+    /// Number of groups ever created, bounding the valid group indices
+    #[allow(dead_code)]
+    pub(crate) fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// The indices of the groups whose carrying set contains `path_id`
+    pub(crate) fn carrying_groups(&self, path_id: PathId) -> impl Iterator<Item = usize> + '_ {
+        self.groups
+            .iter()
+            .enumerate()
+            .filter(move |(_, g)| g.carries_on(path_id))
+            .map(|(i, _)| i)
+    }
+
+    /// Yield queued steering-group suspension and resumption transitions
+    pub(super) fn poll(&mut self) -> Option<GroupEvent> {
+        self.events.pop_front()
+    }
+
+    /// Create a steering group pinned to `paths`, ranked by the given per-group priorities
+    ///
+    /// Returns [`GroupId::DEFAULT`] when `paths` is empty. Group slots are never reclaimed,
+    /// so the returned id stays valid for the connection's lifetime.
+    pub(super) fn create_group(
+        &mut self,
+        paths: impl IntoIterator<Item = (PathId, u8)>,
+    ) -> GroupId {
+        let mut group = SteeringState::default();
+        for (path_id, priority) in paths {
+            // Liveness is path state, mirrored from the default group, which tracks every
+            // known path. An unknown path may be pinned ahead of its creation: it starts out
+            // unusable and is activated by the usual path events once the path appears.
+            let usable = self.groups[0].is_usable(path_id);
+            group.insert_path(path_id, Candidate { priority, usable });
+        }
+
+        if group.candidate_count() == 0 {
+            return GroupId::DEFAULT;
+        }
+        let id = GroupId(self.groups.len() as u32);
+
+        // A group created without any usable candidate announces itself as suspended, so
+        // suspension and resumption always alternate over a group's lifetime
+        self.note_transition(id, false, group.is_suspended());
+        self.groups.push(group);
+        id
+    }
+
+    /// Add a candidate path to a steering group, or re-rank an existing one
+    ///
+    /// Liveness is mirrored from the default group, like at group creation, so a path may
+    /// be added ahead of its existence: it starts out unusable and is activated by the
+    /// usual path events once the path appears.
+    pub(super) fn add_group_path(
+        &mut self,
+        group_id: GroupId,
+        path_id: PathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        if group_id == GroupId::DEFAULT {
+            return Err(GroupError::DefaultGroup);
+        }
+        let usable = self.groups[0].is_usable(path_id);
+        let group = self
+            .groups
+            .get_mut(group_id.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+
+        let was_suspended = group.is_suspended();
+        group.insert_path(path_id, Candidate { priority, usable });
+        let is_suspended = group.is_suspended();
+
+        self.note_transition(group_id, was_suspended, is_suspended);
+        Ok(())
+    }
+
+    /// Remove a candidate path from a steering group
+    ///
+    /// Member streams are untouched, the carrying set is re-derived from the remaining
+    /// candidates at the next transmission. Removing the last candidate is rejected so a
+    /// group can never be emptied by an edit, only by path abandonment.
+    pub(super) fn remove_group_path(
+        &mut self,
+        group_id: GroupId,
+        path_id: PathId,
+    ) -> Result<(), GroupError> {
+        if group_id == GroupId::DEFAULT {
+            return Err(GroupError::DefaultGroup);
+        }
+
+        let group = self
+            .groups
+            .get_mut(group_id.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+
+        if !group.is_candidate(path_id) {
+            return Err(GroupError::UnknownPath);
+        }
+        if group.candidate_count() == 1 {
+            return Err(GroupError::LastCandidate);
+        }
+
+        let was_suspended = group.is_suspended();
+        group.remove_path(path_id);
+        let is_suspended = group.is_suspended();
+
+        self.note_transition(group_id, was_suspended, is_suspended);
+        Ok(())
+    }
+
+    /// Change the priority of a candidate path within a steering group
+    pub(super) fn set_group_priority(
+        &mut self,
+        group_id: GroupId,
+        path_id: PathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        let group = self
+            .groups
+            .get_mut(group_id.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+        if !group.is_candidate(path_id) {
+            return Err(GroupError::UnknownPath);
+        }
+        group.set_priority(path_id, priority);
+        Ok(())
+    }
+
+    /// React to a path gaining or losing the ability to carry stream data
+    ///
+    /// Driven by validation, failure, and recovery. Updates the path's liveness in every group
+    /// it is a candidate of. A group whose carrying set empties simply stops transmitting, and
+    /// one whose better tier recovers resumes there, with no stream requeueing in either case.
+    /// A group losing its last usable candidate or regaining its first queues a path event.
+    pub(super) fn on_path_usable_changed(&mut self, path_id: PathId, usable: bool) {
+        for index in 0..self.groups.len() {
+            let group = &mut self.groups[index];
+            let was_suspended = group.is_suspended();
+
+            group.set_usable(path_id, usable);
+            let is_suspended = group.is_suspended();
+
+            self.note_transition(GroupId(index as u32), was_suspended, is_suspended);
+        }
+    }
+
+    pub(super) fn new_path(&mut self, path_id: PathId) {
+        // Pinned groups are not joined: their candidate sets only change by explicit edits
+        self.groups[0].insert_path(
+            path_id,
+            Candidate {
+                priority: 0,
+                usable: false,
+            },
+        );
+    }
+
+    /// Drop an abandoned path from every group's candidate set
+    ///
+    /// Returns the pinned groups left without any candidate at all. Their members can
+    /// never make progress again, and what happens to them is the caller's decision per
+    /// payload. The default group is exempt: it regains candidates as paths are created.
+    pub(super) fn remove_path(&mut self, path_id: PathId) -> Vec<GroupId> {
+        let mut emptied = Vec::new();
+        for gi in 0..self.groups.len() {
+            let group = &mut self.groups[gi];
+            let was_suspended = group.is_suspended();
+
+            if group.remove_path(path_id).is_none() {
+                continue;
+            }
+
+            let is_suspended = group.is_suspended();
+            if gi != 0 && group.candidate_count() == 0 {
+                emptied.push(GroupId(gi as u32));
+            }
+
+            self.note_transition(GroupId(gi as u32), was_suspended, is_suspended);
+        }
+        emptied
+    }
+
+    /// Queue a group event if a group's suspension state flipped across a mutation
+    fn note_transition(&mut self, group: GroupId, was_suspended: bool, is_suspended: bool) {
+        if was_suspended == is_suspended {
+            return;
+        }
+        self.events.push_back(match is_suspended {
+            true => GroupEvent::Suspended { group },
+            false => GroupEvent::Resumed { group },
+        });
+    }
+}
+
 /// A candidate path's scheduling state within a [`SteeringState`]
 ///
 /// Lower priority values are more preferred.
@@ -51,9 +278,16 @@ pub(crate) struct Candidate {
 /// A steering group's candidate paths and their ranking
 ///
 /// Tracks each candidate's priority and liveness and derives the carrying set from them.
-/// Payload-agnostic: the queues a group schedules are kept by the payload that owns them.
+/// Eligibility is strict: only the carrying set ([`Self::carrying`]) may transmit the
+/// group's data, every other path is ignored even when idle. Candidate priorities belong
+/// to the group and are set by the application; liveness is path state, mirrored into
+/// every group containing the path by the connection's path events.
+///
+/// Payload-agnostic: the queues a group schedules are kept by the payload that owns
+/// them. Liveness changes never touch those queues, so a group whose carrying set dies
+/// simply stops transmitting and resumes unchanged once a candidate recovers.
 #[derive(Debug, Default)]
-pub(crate) struct SteeringState {
+pub(super) struct SteeringState {
     /// The candidate paths and their per-group scheduling state
     candidates: FxHashMap<PathId, Candidate>,
     /// The usable subset of `candidates`, grouped by priority
@@ -221,20 +455,4 @@ pub enum GroupEvent {
         /// The group that can transmit again
         group: GroupId,
     },
-}
-
-/// Queue a group event if a group's suspension state flipped across a mutation
-pub(crate) fn note_transition(
-    events: &mut VecDeque<GroupEvent>,
-    group: GroupId,
-    was_suspended: bool,
-    is_suspended: bool,
-) {
-    if was_suspended == is_suspended {
-        return;
-    }
-    events.push_back(match is_suspended {
-        true => GroupEvent::Suspended { group },
-        false => GroupEvent::Resumed { group },
-    });
 }

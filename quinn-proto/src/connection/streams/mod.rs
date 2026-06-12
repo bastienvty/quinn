@@ -6,8 +6,10 @@ use rustc_hash::FxBuildHasher;
 use thiserror::Error;
 use tracing::trace;
 
-use super::spaces::Retransmits;
-use super::steering::{GroupError, GroupEvent, GroupId};
+use super::{
+    spaces::Retransmits,
+    steering::{GroupError, GroupId, Steering},
+};
 use crate::{Dir, IntoPathId, PathId, StreamId, VarInt, frame};
 
 mod recv;
@@ -24,11 +26,11 @@ mod state;
 pub use state::StreamsState;
 use state::{get_or_insert_recv, get_or_insert_send};
 
-/// Access to streams
+/// Access to streams and the steering groups that pin them to paths
 pub struct Streams<'a> {
     pub(super) state: &'a mut StreamsState,
     pub(super) conn_state: &'a super::State,
-    // pub(super) groups: &'a mut Groups, // TODO(@bastienvty): steering groups at connection level
+    pub(super) steering: &'a mut Steering, // TODO(@bastienvty): remove it and the group methods
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
@@ -110,8 +112,13 @@ impl<'a> Streams<'a> {
     /// for the lifetime of the connection. Passing no paths returns [`GroupId::DEFAULT`],
     /// whose candidate set is every path of the connection.
     pub fn create_group<P: IntoPathId>(&mut self, paths: &[(P, u8)]) -> GroupId {
-        self.state
-            .create_group(paths.iter().map(|(p, prio)| (PathId(p.as_raw()), *prio)))
+        let id = self
+            .steering
+            .create_group(paths.iter().map(|(p, prio)| (PathId(p.as_raw()), *prio)));
+
+        // Keep the per-group stream queues index-aligned with the steering groups
+        self.state.register_group(id);
+        id
     }
 
     /// Change the priority of a candidate path within a steering group
@@ -125,7 +132,7 @@ impl<'a> Streams<'a> {
         path: impl IntoPathId,
         priority: u8,
     ) -> Result<(), GroupError> {
-        self.state
+        self.steering
             .set_group_priority(group, PathId(path.as_raw()), priority)
     }
 
@@ -146,7 +153,7 @@ impl<'a> Streams<'a> {
         path: impl IntoPathId,
         priority: u8,
     ) -> Result<(), GroupError> {
-        self.state
+        self.steering
             .add_group_path(group, PathId(path.as_raw()), priority)
     }
 
@@ -162,7 +169,8 @@ impl<'a> Streams<'a> {
         group: GroupId,
         path: impl IntoPathId,
     ) -> Result<(), GroupError> {
-        self.state.remove_group_path(group, PathId(path.as_raw()))
+        self.steering
+            .remove_group_path(group, PathId(path.as_raw()))
     }
 }
 
@@ -478,7 +486,6 @@ enum HeadKey {
 }
 
 /// A queue of streams with pending outgoing data, sorted by priority
-#[derive(Default)]
 struct PendingStreamsQueue {
     streams: PriorityQueue<StreamId, PendingStream, FxBuildHasher>,
     /// The next stream to write out. This is `Some` when `TransportConfig::send_fairness(false)` and writing a stream is
@@ -487,6 +494,13 @@ struct PendingStreamsQueue {
 }
 
 impl PendingStreamsQueue {
+    fn new() -> Self {
+        Self {
+            streams: PriorityQueue::with_default_hasher(),
+            next: None,
+        }
+    }
+
     fn peek_key(&self) -> Option<HeadKey> {
         if self.next.is_some() {
             return Some(HeadKey::Next);

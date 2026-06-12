@@ -36,6 +36,9 @@ use crate::{
 mod ack_frequency;
 use ack_frequency::AckFrequencyState;
 
+#[cfg(feature = "recv-ts")]
+pub(crate) mod ack_recv_timestamp;
+
 mod assembler;
 pub use assembler::Chunk;
 
@@ -46,8 +49,8 @@ mod datagrams;
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
 
-mod steering;
-pub use steering::{GroupError, GroupEvent, GroupId};
+mod delivery_rate;
+pub use delivery_rate::RateSampler;
 
 mod mtud;
 mod pacing;
@@ -81,6 +84,10 @@ use state::{Handshake, StateType};
 mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
 
+mod steering;
+pub(super) use steering::Steering;
+pub use steering::{GroupError, GroupEvent, GroupId};
+
 mod streams;
 #[cfg(fuzzing)]
 pub use streams::StreamsState;
@@ -97,12 +104,6 @@ pub mod timer;
 #[cfg(not(feature = "bench"))]
 mod timer;
 use timer::{ConnTimer, PathTimer, Timer, TimerTable};
-
-mod delivery_rate;
-pub use delivery_rate::RateSampler;
-
-#[cfg(feature = "recv-ts")]
-pub(crate) mod ack_recv_timestamp;
 
 mod transmit;
 pub use transmit::Transmitter;
@@ -242,6 +243,10 @@ pub struct Connection {
     rem_max_path_id: PathId,
     /// Path IDs that have been closed or are in the process of being closed, by either side
     abandoned_paths: Vec<PathId>, // TODO(@bastienvty): ArrayRangeSet?
+    /// The steering groups pinning traffic to candidate paths
+    ///
+    /// The registry the per-payload queue columns (streams, datagrams) are keyed by.
+    steering: Steering,
 }
 
 impl Connection {
@@ -301,6 +306,7 @@ impl Connection {
             expected_token: Bytes::new(),
             client_hello: None,
         });
+
         let mut this = Self {
             endpoint_config,
             crypto,
@@ -371,6 +377,7 @@ impl Connection {
             local_max_path_id: initial_path_id,
             rem_max_path_id: initial_path_id,
             abandoned_paths: Vec::new(),
+            steering: Steering::new(),
         };
         if path_validated {
             this.on_initial_path_validated();
@@ -468,7 +475,7 @@ impl Connection {
                 self.datagrams.outgoing.insert(path_id, Default::default());
             }
 
-            self.streams.new_path(path_id);
+            self.steering.new_path(path_id);
 
             self.timers.set(
                 Timer::PerPath(path_id, PathTimer::PathValidation),
@@ -510,7 +517,7 @@ impl Connection {
             return Some(Event::Stream(event));
         }
 
-        if let Some(event) = self.streams.poll_group_event() {
+        if let Some(event) = self.steering.poll() {
             return Some(Event::Group(event));
         }
 
@@ -533,6 +540,7 @@ impl Connection {
         Streams {
             state: &mut self.streams,
             conn_state: &self.state,
+            steering: &mut self.steering,
         }
     }
 
@@ -2263,7 +2271,8 @@ impl Connection {
             .push_back(EndpointEventInner::ClosePath(path_id));
 
         self.datagrams.outgoing.remove(path_id);
-        self.streams.remove_path(path_id);
+        let emptied = self.steering.remove_path(path_id);
+        self.streams.stop_members_of(&emptied);
         self.paths.remove(path_id);
     }
 
@@ -3476,7 +3485,7 @@ impl Connection {
                         }
                     }
                     if newly_usable {
-                        self.streams.on_path_usable_changed(path_id, true);
+                        self.steering.on_path_usable_changed(path_id, true);
                     }
                 }
                 Frame::MaxData(frame::MaxData(bytes)) => {
