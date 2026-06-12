@@ -28,6 +28,7 @@ use state::{get_or_insert_recv, get_or_insert_send};
 pub struct Streams<'a> {
     pub(super) state: &'a mut StreamsState,
     pub(super) conn_state: &'a super::State,
+    // pub(super) groups: &'a mut Groups, // TODO(@bastienvty): steering groups at connection level
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
@@ -477,6 +478,7 @@ enum HeadKey {
 }
 
 /// A queue of streams with pending outgoing data, sorted by priority
+#[derive(Default)]
 struct PendingStreamsQueue {
     streams: PriorityQueue<StreamId, PendingStream, FxBuildHasher>,
     /// The next stream to write out. This is `Some` when `TransportConfig::send_fairness(false)` and writing a stream is
@@ -485,13 +487,6 @@ struct PendingStreamsQueue {
 }
 
 impl PendingStreamsQueue {
-    fn new() -> Self {
-        Self {
-            streams: PriorityQueue::with_default_hasher(),
-            next: None,
-        }
-    }
-
     fn peek_key(&self) -> Option<HeadKey> {
         if self.next.is_some() {
             return Some(HeadKey::Next);

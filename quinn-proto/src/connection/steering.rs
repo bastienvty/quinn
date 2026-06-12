@@ -39,50 +39,6 @@ impl Default for GroupId {
     }
 }
 
-/// Errors when operating on a steering group
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum GroupError {
-    /// The stream has not been opened or has already been finished or reset
-    #[error("closed stream")]
-    ClosedStream,
-    /// The group was never created on this connection
-    #[error("unknown group")]
-    UnknownGroup,
-    /// The path is not a candidate of the group
-    #[error("path is not a candidate of the group")]
-    UnknownPath,
-    /// The path is the group's last candidate, removing it would empty the group
-    #[error("removing the group's last candidate")]
-    LastCandidate,
-    /// The default group's candidate set tracks the connection's paths and cannot be edited
-    #[error("the default group's candidate set cannot be edited")]
-    DefaultGroup,
-}
-
-/// Application events about steering groups
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupEvent {
-    /// A steering group was left without any usable candidate path
-    ///
-    /// Member streams stay queued but none of their data is transmitted until a candidate
-    /// recovers or a usable one is added. A group created without any usable candidate
-    /// announces itself with this event, so for any group suspension and resumption always
-    /// alternate. The application decides how to react, for example by opening a
-    /// replacement path and adding it to the group.
-    Suspended {
-        /// The group that can no longer transmit
-        group: GroupId,
-    },
-    /// A suspended steering group regained a usable candidate path
-    ///
-    /// Transmission of the member streams' queued data resumes on its own, no recovery
-    /// work is needed.
-    Resumed {
-        /// The group that can transmit again
-        group: GroupId,
-    },
-}
-
 /// A candidate path's scheduling state within a [`SteeringState`]
 ///
 /// Lower priority values are more preferred.
@@ -96,6 +52,7 @@ pub(crate) struct Candidate {
 ///
 /// Tracks each candidate's priority and liveness and derives the carrying set from them.
 /// Payload-agnostic: the queues a group schedules are kept by the payload that owns them.
+#[derive(Debug, Default)]
 pub(crate) struct SteeringState {
     /// The candidate paths and their per-group scheduling state
     candidates: FxHashMap<PathId, Candidate>,
@@ -108,13 +65,6 @@ pub(crate) struct SteeringState {
 }
 
 impl SteeringState {
-    pub(crate) fn new() -> Self {
-        Self {
-            candidates: FxHashMap::default(),
-            tiers: BTreeMap::new(),
-        }
-    }
-
     /// The carrying set: usable candidates at the most preferred priority
     ///
     /// Empty when no candidate is usable, in which case the group must not transmit.
@@ -227,6 +177,50 @@ impl SteeringState {
         }
         Some(candidate)
     }
+}
+
+/// Errors when operating on a steering group
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum GroupError {
+    /// The stream has not been opened or has already been finished or reset
+    #[error("closed stream")]
+    ClosedStream,
+    /// The group was never created on this connection
+    #[error("unknown group")]
+    UnknownGroup,
+    /// The path is not a candidate of the group
+    #[error("path is not a candidate of the group")]
+    UnknownPath,
+    /// The path is the group's last candidate, removing it would empty the group
+    #[error("removing the group's last candidate")]
+    LastCandidate,
+    /// The default group's candidate set tracks the connection's paths and cannot be edited
+    #[error("the default group's candidate set cannot be edited")]
+    DefaultGroup,
+}
+
+/// Application events about steering groups
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupEvent {
+    /// A steering group was left without any usable candidate path
+    ///
+    /// Member streams stay queued but none of their data is transmitted until a candidate
+    /// recovers or a usable one is added. A group created without any usable candidate
+    /// announces itself with this event, so for any group suspension and resumption always
+    /// alternate. The application decides how to react, for example by opening a
+    /// replacement path and adding it to the group.
+    Suspended {
+        /// The group that can no longer transmit
+        group: GroupId,
+    },
+    /// A suspended steering group regained a usable candidate path
+    ///
+    /// Transmission of the member streams' queued data resumes on its own, no recovery
+    /// work is needed.
+    Resumed {
+        /// The group that can transmit again
+        group: GroupId,
+    },
 }
 
 /// Queue a group event if a group's suspension state flipped across a mutation

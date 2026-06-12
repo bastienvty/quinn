@@ -13,6 +13,7 @@ use crate::{
 /// API to control datagram traffic
 pub struct Datagrams<'a> {
     pub(super) conn: &'a mut Connection,
+    // pub(super) groups: &'a mut Groups, // TODO(@bastienvty): steering groups at connection level
 }
 
 impl Datagrams<'_> {

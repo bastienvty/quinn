@@ -83,20 +83,12 @@ impl StreamRecv {
 /// The group at index 0 is the default group ([`crate::GroupId::DEFAULT`]). Its candidate
 /// set tracks every path of the connection, which yields connection-level failover for
 /// streams that were never restricted.
+#[derive(Default)]
 struct Group {
     /// Member streams with outgoing data, shared by all candidate paths
     pending: PendingStreamsQueue,
     /// The candidate paths and their ranking, shared steering state
     steering: SteeringState,
-}
-
-impl Group {
-    fn new() -> Self {
-        Self {
-            pending: PendingStreamsQueue::new(),
-            steering: SteeringState::new(),
-        }
-    }
 }
 
 #[allow(unreachable_pub)] // fuzzing only
@@ -198,7 +190,7 @@ impl StreamsState {
         stream_receive_window: VarInt,
     ) -> Self {
         // The initial path is born usable so streams can be queued before any validation
-        let mut default_group = Group::new();
+        let mut default_group = Group::default();
         default_group.steering.insert_path(
             PathId::INITIAL,
             Candidate {
@@ -1062,7 +1054,7 @@ impl StreamsState {
         &mut self,
         paths: impl IntoIterator<Item = (PathId, u8)>,
     ) -> GroupId {
-        let mut group = Group::new();
+        let mut group = Group::default();
         for (path_id, priority) in paths {
             // Liveness is path state, mirrored from the default group, which tracks every
             // known path. An unknown path may be pinned ahead of its creation: it starts out
