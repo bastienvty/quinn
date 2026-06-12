@@ -481,6 +481,12 @@ impl GroupId {
     pub const DEFAULT: Self = Self(0);
 }
 
+impl Default for GroupId {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
 /// Errors when operating on a steering group
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum GroupError {
