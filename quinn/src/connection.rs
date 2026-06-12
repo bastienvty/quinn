@@ -30,8 +30,8 @@ use crate::{
 };
 use proto::{
     ClosePathError, ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent,
-    GroupError, GroupId, IntoPathId, MaybeFrame, PathError, PathEvent, PathId, PathStats, Side,
-    StreamEvent, StreamId, TransportErrorCode, congestion::Controller,
+    GroupError, GroupEvent, GroupId, IntoPathId, MaybeFrame, PathError, PathEvent, PathId,
+    PathStats, Side, StreamEvent, StreamId, TransportErrorCode, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -1043,6 +1043,23 @@ impl Connection {
             notify: self.0.shared.path_event_received.notified(),
         }
     }
+
+    /// Receive the next steering group event
+    ///
+    /// Returns a future that resolves to the next group event that occurs on this
+    /// connection. A group event reports a steering group losing its last usable candidate
+    /// path ([`GroupEvent::Suspended`]) or regaining one ([`GroupEvent::Resumed`]). A
+    /// suspended group's streams stall silently until the group resumes, so an application
+    /// pinning streams to groups should watch these events to react, for example by opening
+    /// a replacement path and adding it with [`Connection::add_group_path`].
+    ///
+    /// [`Connection::add_group_path`]: Connection::add_group_path
+    pub fn read_group_event(&self) -> ReadGroupEvent<'_> {
+        ReadGroupEvent {
+            conn: &self.0,
+            notify: self.0.shared.group_event_received.notified(),
+        }
+    }
 }
 
 pin_project! {
@@ -1306,6 +1323,38 @@ impl Future for ReadPathEvent<'_> {
     }
 }
 
+pin_project! {
+    /// Future produced by [`Connection::read_group_event`]
+    pub struct ReadGroupEvent<'a> {
+        conn: &'a ConnectionRef,
+        #[pin]
+        notify: Notified<'a>,
+    }
+}
+
+impl Future for ReadGroupEvent<'_> {
+    type Output = Result<GroupEvent, ConnectionError>;
+    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        let mut state = this.conn.state.lock("ReadGroupEvent::poll");
+        if let Some(event) = state.group_events.pop_front() {
+            return Poll::Ready(Ok(event));
+        } else if let Some(ref e) = state.error {
+            return Poll::Ready(Err(e.clone()));
+        }
+        loop {
+            match this.notify.as_mut().poll(ctx) {
+                // `state` lock ensures
+                Poll::Pending => return Poll::Pending,
+                // Spurious wakeup, get a new future
+                Poll::Ready(()) => this
+                    .notify
+                    .set(this.conn.shared.group_event_received.notified()),
+            }
+        }
+    }
+}
+
 /// Per-connection pool of UDP sockets, keyed both by [`PathId`] and by local address.
 ///
 /// A path that shares its local address with another path also shares the underlying
@@ -1516,6 +1565,7 @@ impl ConnectionRef {
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
                 path_events: VecDeque::with_capacity(MAX_PATH_EVENTS),
+                group_events: VecDeque::with_capacity(MAX_GROUP_EVENTS),
             }),
             shared: Shared::default(),
         }))
@@ -1574,6 +1624,8 @@ pub(crate) struct Shared {
     datagrams_unblocked: Notify,
     /// Notified on path events reception
     path_event_received: Notify,
+    /// Notified on steering group events reception
+    group_event_received: Notify,
     closed: Notify,
 }
 
@@ -1607,6 +1659,8 @@ pub(crate) struct State {
     buffered_transmit: Option<proto::Transmit>,
     /// Buffered path events waiting to be delivered to the application
     path_events: VecDeque<PathEvent>,
+    /// Buffered steering group events waiting to be delivered to the application
+    group_events: VecDeque<GroupEvent>,
 }
 
 impl State {
@@ -1860,6 +1914,13 @@ impl State {
                     self.path_events.push_back(path_event);
                     shared.path_event_received.notify_waiters();
                 }
+                Group(group_event) => {
+                    if self.group_events.len() >= MAX_GROUP_EVENTS {
+                        self.group_events.pop_front();
+                    }
+                    self.group_events.push_back(group_event);
+                    shared.group_event_received.notify_waiters();
+                }
             }
         }
     }
@@ -1942,6 +2003,7 @@ impl State {
         shared.datagram_received.notify_waiters();
         shared.datagrams_unblocked.notify_waiters();
         shared.path_event_received.notify_waiters();
+        shared.group_event_received.notify_waiters();
         if let Some(x) = self.on_connected.take() {
             let _ = x.send(false);
         }
@@ -2054,3 +2116,7 @@ const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(10).expect("known"
 /// This buffer size should be sufficient for normal operation while preventing
 /// unbounded memory growth.
 const MAX_PATH_EVENTS: usize = 32;
+
+/// Steering group suspensions track path liveness, which makes them as infrequent as
+/// path events. The buffer bounds memory if the application does not drain them.
+const MAX_GROUP_EVENTS: usize = 32;

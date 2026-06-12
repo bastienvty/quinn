@@ -8,8 +8,8 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
 use super::{
-    GroupError, GroupId, PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit,
-    StreamEvent, StreamHalf,
+    GroupError, GroupEvent, GroupId, PendingStreamsQueue, Recv, Retransmits, Send, SendState,
+    ShouldTransmit, StreamEvent, StreamHalf,
 };
 use crate::{
     Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, TransportErrorCode, VarInt,
@@ -125,6 +125,11 @@ impl Group {
         self.carrying().contains(&path_id)
     }
 
+    /// Whether the group has no usable candidate and therefore must not transmit
+    fn is_suspended(&self) -> bool {
+        self.tiers.is_empty()
+    }
+
     /// Add or replace a candidate path
     ///
     /// Idempotent: any previous entry for the path is dropped first, so the tiers never
@@ -201,6 +206,22 @@ impl Group {
     }
 }
 
+/// Queue a group event if a group's suspension state flipped across a mutation
+fn note_group_transition(
+    events: &mut VecDeque<GroupEvent>,
+    group: GroupId,
+    was_suspended: bool,
+    is_suspended: bool,
+) {
+    if was_suspended == is_suspended {
+        return;
+    }
+    events.push_back(match is_suspended {
+        true => GroupEvent::Suspended { group },
+        false => GroupEvent::Resumed { group },
+    });
+}
+
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
     pub(super) side: Side,
@@ -246,6 +267,12 @@ pub struct StreamsState {
     /// meaningfully. Underflow is not a practical concern, as it is initialized to `u64::MAX`
     /// and decremented by 1 per queue push.
     recency: u64,
+    /// Queued suspension and resumption transitions of steering groups
+    ///
+    /// A group is suspended while none of its candidates is usable. The events for any
+    /// group always alternate, beginning with a suspension for a group created without a
+    /// usable candidate. Drained by the connection's event poll.
+    group_events: VecDeque<GroupEvent>,
 
     events: VecDeque<StreamEvent>,
     /// Streams blocked on connection-level flow control or stream window space
@@ -321,6 +348,7 @@ impl StreamsState {
             send_streams: 0,
             groups: vec![default_group],
             recency: u64::MAX,
+            group_events: VecDeque::new(),
             events: VecDeque::new(),
             connection_blocked: Vec::new(),
             max_data: 0,
@@ -963,6 +991,11 @@ impl StreamsState {
         self.events.pop_front()
     }
 
+    /// Yield queued steering-group suspension and resumption transitions
+    pub(crate) fn poll_group_event(&mut self) -> Option<GroupEvent> {
+        self.group_events.pop_front()
+    }
+
     /// Queues MAX_STREAM_ID frames in `pending` if needed
     ///
     /// Returns whether any frames were queued.
@@ -1166,8 +1199,12 @@ impl StreamsState {
         if group.candidates.is_empty() {
             return GroupId::DEFAULT;
         }
+        let id = GroupId(self.groups.len() as u32);
+        // A group created without any usable candidate announces itself as suspended, so
+        // suspension and resumption always alternate over a group's lifetime
+        note_group_transition(&mut self.group_events, id, false, group.is_suspended());
         self.groups.push(group);
-        GroupId((self.groups.len() - 1) as u32)
+        id
     }
 
     /// Move a stream to a steering group
@@ -1239,11 +1276,19 @@ impl StreamsState {
             .candidates
             .get(&path_id)
             .is_some_and(|p| p.usable);
+        let id = group;
         let group = self
             .groups
             .get_mut(group.0 as usize)
             .ok_or(GroupError::UnknownGroup)?;
+        let was_suspended = group.is_suspended();
         group.insert_path(path_id, Path { priority, usable });
+        note_group_transition(
+            &mut self.group_events,
+            id,
+            was_suspended,
+            group.is_suspended(),
+        );
         Ok(())
     }
 
@@ -1260,6 +1305,7 @@ impl StreamsState {
         if group == GroupId::DEFAULT {
             return Err(GroupError::DefaultGroup);
         }
+        let id = group;
         let group = self
             .groups
             .get_mut(group.0 as usize)
@@ -1270,7 +1316,14 @@ impl StreamsState {
         if group.candidates.len() == 1 {
             return Err(GroupError::LastCandidate);
         }
+        let was_suspended = group.is_suspended();
         group.remove_path(path_id);
+        note_group_transition(
+            &mut self.group_events,
+            id,
+            was_suspended,
+            group.is_suspended(),
+        );
         Ok(())
     }
 
@@ -1289,9 +1342,17 @@ impl StreamsState {
     /// Driven by validation, failure, and recovery. Updates the path's liveness in every group
     /// it is a candidate of. A group whose carrying set empties simply stops transmitting, and
     /// one whose better tier recovers resumes there, with no stream requeueing in either case.
+    /// A group losing its last usable candidate or regaining its first queues a path event.
     pub(crate) fn on_path_usable_changed(&mut self, path_id: PathId, usable: bool) {
-        for group in &mut self.groups {
+        for (index, group) in self.groups.iter_mut().enumerate() {
+            let was_suspended = group.is_suspended();
             group.set_usable(path_id, usable);
+            note_group_transition(
+                &mut self.group_events,
+                GroupId(index as u32),
+                was_suspended,
+                group.is_suspended(),
+            );
         }
     }
 
@@ -1314,7 +1375,17 @@ impl StreamsState {
         // are created.
         let mut emptied = Vec::new();
         for (gi, group) in self.groups.iter_mut().enumerate() {
-            if group.remove_path(path_id).is_some() && gi != 0 && group.candidates.is_empty() {
+            let was_suspended = group.is_suspended();
+            if group.remove_path(path_id).is_none() {
+                continue;
+            }
+            note_group_transition(
+                &mut self.group_events,
+                GroupId(gi as u32),
+                was_suspended,
+                group.is_suspended(),
+            );
+            if gi != 0 && group.candidates.is_empty() {
                 emptied.push(gi);
             }
         }
@@ -2644,10 +2715,12 @@ mod tests {
         assert_eq!(meta[0].id, id);
 
         // Path 1 fails: the group's carrying set falls over to its next pinned tier, path 2.
+        // The fallback tier keeps the group transmitting, so this is not a suspension.
         server.on_path_usable_changed(PathId(1), false);
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(!server.is_queued_on(PathId(1), id));
         assert!(server.is_queued_on(PathId(2), id));
+        assert_eq!(server.poll_group_event(), None);
 
         // Now path 2 carries the remaining bytes and the failed path 1 emits nothing.
         assert!(server.write_frames_for_test(PathId(1), 60, true).is_empty());
@@ -2775,6 +2848,7 @@ mod tests {
         stream.set_group(group).unwrap();
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(server.is_queued_on(PathId(1), id));
+        assert_eq!(server.poll_group_event(), None);
 
         // Path 1 fails: the carrying set is empty, so no path may transmit the stream.
         server.on_path_usable_changed(PathId(1), false);
@@ -2782,9 +2856,17 @@ mod tests {
         assert!(!server.is_queued_on(PathId(1), id));
         assert!(!server.can_send_stream_data(PathId(0)));
         assert!(!server.can_send_stream_data(PathId(1)));
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Suspended { group })
+        );
 
         // Path 1 returns: the stream is still queued and drains without any recovery work
         server.on_path_usable_changed(PathId(1), true);
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Resumed { group })
+        );
         assert!(server.is_queued_on(PathId(1), id));
         let meta = server.write_frames_for_test(PathId(1), 200, true);
         assert_eq!(meta.len(), 1);
@@ -2903,15 +2985,25 @@ mod tests {
         server.add_group_path(group, PathId(2), 0).unwrap();
         assert!(server.is_queued_on(PathId(0), id));
         assert!(!server.is_queued_on(PathId(2), id));
+        assert_eq!(server.poll_group_event(), None);
 
-        // The only usable candidate fails: the group goes dark
+        // The only usable candidate fails: the group is suspended
         server.on_path_usable_changed(PathId(0), false);
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(!server.is_queued_on(PathId(2), id));
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Suspended { group })
+        );
 
         // The pre-provisioned path appears and validates: the group resumes there
         server.new_path(PathId(2));
+        assert_eq!(server.poll_group_event(), None);
         server.on_path_usable_changed(PathId(2), true);
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Resumed { group })
+        );
         assert!(server.is_queued_on(PathId(2), id));
         let meta = server.write_frames_for_test(PathId(2), 200, true);
         assert_eq!(meta.len(), 1);
@@ -2944,9 +3036,17 @@ mod tests {
         server.on_path_usable_changed(PathId(0), false);
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(!server.can_send_stream_data(PathId(0)));
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Suspended { group })
+        );
 
         // Adding a usable candidate resumes the group without any recovery work
         server.add_group_path(group, PathId(1), 1).unwrap();
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Resumed { group })
+        );
         assert!(server.is_queued_on(PathId(1), id));
         let meta = server.write_frames_for_test(PathId(1), 200, true);
         assert_eq!(meta.len(), 1);
@@ -2976,11 +3076,13 @@ mod tests {
         assert!(server.is_queued_on(PathId(0), id));
         assert!(!server.is_queued_on(PathId(1), id));
 
-        // Removing the carrying candidate shifts the carrying set to the next tier
+        // Removing the carrying candidate shifts the carrying set to the next tier. The
+        // group keeps transmitting, so this is not a suspension.
         server.remove_group_path(group, PathId(0)).unwrap();
         assert!(!server.is_queued_on(PathId(0), id));
         assert!(server.is_queued_on(PathId(1), id));
         assert_eq!(server.times_queued(id), 1);
+        assert_eq!(server.poll_group_event(), None);
 
         assert!(
             server
@@ -3055,6 +3157,101 @@ mod tests {
         assert_eq!(
             server.remove_group_path(group, PathId(0)),
             Err(GroupError::LastCandidate)
+        );
+    }
+
+    #[test]
+    fn group_suspension_events_alternate() {
+        let mut server = two_tied_paths();
+        let group = server.create_group([(PathId(0), 0)]);
+        assert_eq!(server.poll_group_event(), None);
+
+        // A repeated liveness change is not a transition and emits nothing
+        server.on_path_usable_changed(PathId(0), false);
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Suspended { group })
+        );
+        server.on_path_usable_changed(PathId(0), false);
+        assert_eq!(server.poll_group_event(), None);
+        server.on_path_usable_changed(PathId(0), true);
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Resumed { group })
+        );
+
+        // Losing one of two usable candidates is not a transition
+        server.add_group_path(group, PathId(1), 1).unwrap();
+        server.on_path_usable_changed(PathId(0), false);
+        assert_eq!(server.poll_group_event(), None);
+
+        // Editing out the last usable candidate suspends, even though an unusable one stays
+        server.remove_group_path(group, PathId(1)).unwrap();
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Suspended { group })
+        );
+    }
+
+    #[test]
+    fn born_suspended_group_announces_itself() {
+        let mut server = two_tied_paths();
+
+        // Every candidate is pre-provisioned: the group starts out suspended
+        let group = server.create_group([(PathId(7), 0)]);
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Suspended { group })
+        );
+
+        // The path appears and validates: the group comes online
+        server.new_path(PathId(7));
+        assert_eq!(server.poll_group_event(), None);
+        server.on_path_usable_changed(PathId(7), true);
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Resumed { group })
+        );
+        assert_eq!(server.poll_group_event(), None);
+    }
+
+    #[test]
+    fn abandonment_emptying_group_suspends_it() {
+        let mut server = two_tied_paths();
+        let group = server.create_group([(PathId(1), 0)]);
+        assert_eq!(server.poll_group_event(), None);
+
+        // The lone candidate is abandoned entirely. The default group keeps a usable path,
+        // so only the pinned group reports a transition.
+        server.remove_path(PathId(1));
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Suspended { group })
+        );
+        assert_eq!(server.poll_group_event(), None);
+    }
+
+    #[test]
+    fn default_group_suspension_is_reported() {
+        let mut server = two_tied_paths();
+
+        server.on_path_usable_changed(PathId(0), false);
+        assert_eq!(server.poll_group_event(), None);
+
+        // The last usable path of the connection fails: unrestricted streams stall too
+        server.on_path_usable_changed(PathId(1), false);
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Suspended {
+                group: GroupId::DEFAULT
+            })
+        );
+        server.on_path_usable_changed(PathId(0), true);
+        assert_eq!(
+            server.poll_group_event(),
+            Some(GroupEvent::Resumed {
+                group: GroupId::DEFAULT
+            })
         );
     }
 

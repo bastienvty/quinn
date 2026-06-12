@@ -683,6 +683,30 @@ pub enum StreamEvent {
     },
 }
 
+/// Application events about steering groups
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupEvent {
+    /// A steering group was left without any usable candidate path
+    ///
+    /// Member streams stay queued but none of their data is transmitted until a candidate
+    /// recovers or a usable one is added. A group created without any usable candidate
+    /// announces itself with this event, so for any group suspension and resumption always
+    /// alternate. The application decides how to react, for example by opening a
+    /// replacement path and adding it to the group.
+    Suspended {
+        /// The group that can no longer transmit
+        group: GroupId,
+    },
+    /// A suspended steering group regained a usable candidate path
+    ///
+    /// Transmission of the member streams' queued data resumes on its own, no recovery
+    /// work is needed.
+    Resumed {
+        /// The group that can transmit again
+        group: GroupId,
+    },
+}
+
 /// Indicates whether a frame needs to be transmitted
 ///
 /// This type wraps around bool and uses the `#[must_use]` attribute in order

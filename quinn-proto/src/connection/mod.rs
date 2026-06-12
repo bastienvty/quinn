@@ -84,8 +84,8 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 pub(super) use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, GroupError, GroupId, ReadError, ReadableError, RecvStream,
-    SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, GroupError, GroupEvent, GroupId, ReadError, ReadableError,
+    RecvStream, SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 #[cfg(feature = "bench")]
@@ -505,6 +505,10 @@ impl Connection {
 
         if let Some(event) = self.streams.poll() {
             return Some(Event::Stream(event));
+        }
+
+        if let Some(event) = self.streams.poll_group_event() {
+            return Some(Event::Group(event));
         }
 
         if let Some(err) = self.state.take_error() {
@@ -4758,6 +4762,8 @@ pub enum Event {
     DatagramsUnblocked,
     /// A path event occurred
     Path(PathEvent),
+    /// A steering group event occurred
+    Group(GroupEvent),
 }
 
 fn instant_saturating_sub(x: Instant, y: Instant) -> Duration {
