@@ -15,21 +15,104 @@ use std::{
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
-use crate::connection::PathId;
+use crate::{
+    IntoPathId,
+    connection::{PathId, StreamsState},
+};
+
+/// Access to Steering Groups
+pub struct Groups<'a> {
+    pub(super) steering: &'a mut Steering,
+    pub(super) streams: &'a mut StreamsState,
+    // pub(super) datagrams: &'a mut DatagramState,
+}
+
+impl<'a> Groups<'a> {
+    /// Create a steering group pinned to the given candidate paths
+    ///
+    /// Each entry pairs a path with its priority within the group. Lower values are more
+    /// preferred. Only the live candidates at the group's most preferred priority carry its
+    /// data, the remaining entries are failover targets in priority order. A path may be
+    /// named before it exists: that candidate starts out unusable and activates once the
+    /// path is created and validated.
+    ///
+    /// Streams join the group with [`crate::SendStream::set_group`]. The returned id stays valid
+    /// for the lifetime of the connection. Passing no paths returns [`GroupId::DEFAULT`],
+    /// whose candidate set is every path of the connection.
+    pub fn create<P: IntoPathId>(&mut self, paths: &[(P, u8)]) -> GroupId {
+        let id = self
+            .steering
+            .create_group(paths.iter().map(|(p, prio)| (PathId(p.as_raw()), *prio)));
+
+        // Keep the per-group stream queues index-aligned with the steering groups
+        self.streams.register_group(id);
+        id
+    }
+
+    /// Add a candidate path to a steering group
+    ///
+    /// The path joins the group's failover ranking at the given priority. Lower values are
+    /// more preferred. Like at group creation, a path may be added before it exists: that
+    /// candidate starts out unusable and activates once the path is created and validated.
+    /// Adding a path that is already a candidate just moves it to the new priority.
+    ///
+    /// Member streams are unaffected. The group's carrying set is re-derived from the new
+    /// candidate set at the next transmission. Fails with [`GroupError::DefaultGroup`] for
+    /// [`GroupId::DEFAULT`], whose candidate set tracks the connection's paths and cannot
+    /// be edited.
+    pub fn add_path(
+        &mut self,
+        group: GroupId,
+        path: impl IntoPathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        self.steering
+            .add_group_path(group, PathId(path.as_raw()), priority)
+    }
+
+    /// Remove a candidate path from a steering group
+    ///
+    /// Member streams are unaffected and fail over to the remaining candidates at the next
+    /// transmission. Removing the last candidate fails with [`GroupError::LastCandidate`]:
+    /// a group can never be emptied by an edit, move its streams out instead. Fails with
+    /// [`GroupError::DefaultGroup`] for [`GroupId::DEFAULT`], whose candidate set tracks
+    /// the connection's paths and cannot be edited.
+    pub fn remove_path(&mut self, group: GroupId, path: impl IntoPathId) -> Result<(), GroupError> {
+        self.steering
+            .remove_group_path(group, PathId(path.as_raw()))
+    }
+
+    /// Change the priority of a candidate path within a steering group
+    ///
+    /// Lower values are more preferred. The group's carrying set is re-derived from the new
+    /// ranking at the next transmission, no streams are requeued. Fails with
+    /// [`GroupError::DefaultGroup`] for [`GroupId::DEFAULT`], which is immutable.
+    pub fn set_priority(
+        &mut self,
+        group: GroupId,
+        path: impl IntoPathId,
+        priority: u8,
+    ) -> Result<(), GroupError> {
+        self.steering
+            .set_group_priority(group, PathId(path.as_raw()), priority)
+    }
+}
 
 /// Identifier of a steering group within a connection
 ///
 /// A steering group restricts its member streams to a set of candidate paths, ranked by a
-/// per-group priority. Obtained from [`crate::Streams::create_group`] and applied to
-/// streams with [`crate::SendStream::set_group`].
+/// per-group priority. Obtained from [`Groups::create`] and applied to streams with
+/// [`crate::SendStream::set_group`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GroupId(pub(crate) u32);
 
 impl GroupId {
     /// The connection's default group
     ///
-    /// Its candidate set is every path of the connection, so member streams are not
-    /// restricted. Every stream starts out in this group.
+    /// Its candidate set is every path of the connection, all at one shared priority, so
+    /// member streams are not restricted. Every stream starts out in this group. The
+    /// default group is immutable: paths join and leave it with the connection's path
+    /// set, and no edit applies to it.
     pub const DEFAULT: Self = Self(0);
 }
 
@@ -47,8 +130,9 @@ impl Default for GroupId {
 /// with their payloads, as columns keyed by the same indices.
 ///
 /// The group at index 0 is the default group ([`GroupId::DEFAULT`]). Its candidate set
-/// tracks every path of the connection, which yields connection-level failover for
-/// traffic that was never restricted.
+/// tracks every path of the connection at one shared priority, which yields
+/// connection-level failover for traffic that was never restricted. It is immutable:
+/// no membership or priority edit applies to it.
 pub(crate) struct Steering {
     groups: Vec<SteeringState>,
     events: VecDeque<GroupEvent>,
@@ -183,16 +267,23 @@ impl Steering {
     }
 
     /// Change the priority of a candidate path within a steering group
+    ///
+    /// The default group is immutable and rejected like any other edit.
     pub(super) fn set_group_priority(
         &mut self,
         group_id: GroupId,
         path_id: PathId,
         priority: u8,
     ) -> Result<(), GroupError> {
+        if group_id == GroupId::DEFAULT {
+            return Err(GroupError::DefaultGroup);
+        }
+
         let group = self
             .groups
             .get_mut(group_id.0 as usize)
             .ok_or(GroupError::UnknownGroup)?;
+
         if !group.is_candidate(path_id) {
             return Err(GroupError::UnknownPath);
         }
@@ -428,8 +519,8 @@ pub enum GroupError {
     /// The path is the group's last candidate, removing it would empty the group
     #[error("removing the group's last candidate")]
     LastCandidate,
-    /// The default group's candidate set tracks the connection's paths and cannot be edited
-    #[error("the default group's candidate set cannot be edited")]
+    /// The default group is immutable and cannot be edited
+    #[error("the default group cannot be edited")]
     DefaultGroup,
 }
 

@@ -813,8 +813,9 @@ fn close_path_stops_pinned_stream() {
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     let group = pair
-        .client_streams(client_ch)
-        .create_group(&[(path_one, 0)]);
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(path_one, 0)]);
     {
         let mut send = pair.client_send(client_ch, s);
         send.set_group(group).unwrap();

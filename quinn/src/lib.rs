@@ -51,6 +51,7 @@ mod path;
 mod recv_stream;
 mod runtime;
 mod send_stream;
+mod steering_group;
 mod work_limiter;
 
 #[cfg(not(wasm_browser))]
@@ -93,6 +94,7 @@ pub use crate::runtime::SmolRuntime;
 pub use crate::runtime::TokioRuntime;
 pub use crate::runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller, default_runtime};
 pub use crate::send_stream::{SendStream, StoppedError, WriteError};
+pub use crate::steering_group::SteeringGroup;
 
 #[cfg(test)]
 mod tests;

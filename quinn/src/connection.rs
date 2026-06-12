@@ -26,12 +26,13 @@ use crate::{
     recv_stream::RecvStream,
     runtime::{AsyncTimer, Runtime, UdpPoller},
     send_stream::SendStream,
+    steering_group::SteeringGroup,
     udp_transmit,
 };
 use proto::{
     ClosePathError, ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent,
-    GroupError, GroupEvent, GroupId, IntoPathId, MaybeFrame, PathError, PathEvent, PathId,
-    PathStats, Side, StreamEvent, StreamId, TransportErrorCode, congestion::Controller,
+    GroupEvent, GroupId, IntoPathId, MaybeFrame, PathError, PathEvent, PathId, PathStats, Side,
+    StreamEvent, StreamId, TransportErrorCode, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -349,85 +350,6 @@ impl Connection {
         }
     }
 
-    /// Create a steering group pinned to the given candidate paths
-    ///
-    /// Each entry pairs a path with its priority within the group. Lower values are more
-    /// preferred. Only the live candidates at the group's most preferred priority carry its
-    /// data, the remaining entries are failover targets in priority order. A path may be
-    /// named before it exists: that candidate starts out unusable and activates once the
-    /// path is created and validated.
-    ///
-    /// Streams join the group with [`SendStream::set_group`]. The returned id stays valid
-    /// for the lifetime of the connection. Passing no paths returns [`GroupId::DEFAULT`],
-    /// whose candidate set is every path of the connection.
-    ///
-    /// [`SendStream::set_group`]: crate::SendStream::set_group
-    pub fn create_group<P: IntoPathId>(&self, paths: &[(P, u8)]) -> GroupId {
-        let mut state = self.0.state.lock("create_group");
-        state.inner.streams().create_group(paths)
-    }
-
-    /// Change the priority of a candidate path within a steering group
-    ///
-    /// Lower values are more preferred. The group's carrying set is re-derived from the new
-    /// ranking at the next transmission. Applies equally to [`GroupId::DEFAULT`], which
-    /// re-ranks the connection's paths for streams in the default group.
-    pub fn set_group_priority(
-        &self,
-        group: GroupId,
-        path: impl IntoPathId,
-        priority: u8,
-    ) -> Result<(), GroupError> {
-        let mut state = self.0.state.lock("set_group_priority");
-        state
-            .inner
-            .streams()
-            .set_group_priority(group, path, priority)?;
-        // The new ranking may move queued data onto a path that was idle until now
-        state.wake();
-        Ok(())
-    }
-
-    /// Add a candidate path to a steering group
-    ///
-    /// The path joins the group's failover ranking at the given priority, lower values are
-    /// more preferred. A path may be added before it exists: it starts out unusable and
-    /// activates once the path is created and validated. The candidate set of
-    /// [`GroupId::DEFAULT`] is every path of the connection and cannot be edited.
-    pub fn add_group_path(
-        &self,
-        group: GroupId,
-        path: impl IntoPathId,
-        priority: u8,
-    ) -> Result<(), GroupError> {
-        let mut state = self.0.state.lock("add_group_path");
-        state
-            .inner
-            .streams()
-            .add_group_path(group, path, priority)?;
-        // The new candidate may make queued data sendable on a path that was idle until now
-        state.wake();
-        Ok(())
-    }
-
-    /// Remove a candidate path from a steering group
-    ///
-    /// Member streams are unaffected and fail over to the group's remaining candidates.
-    /// Removing the last candidate is rejected: a group can never be emptied by an edit.
-    /// The candidate set of [`GroupId::DEFAULT`] is every path of the connection and
-    /// cannot be edited.
-    pub fn remove_group_path(
-        &self,
-        group: GroupId,
-        path: impl IntoPathId,
-    ) -> Result<(), GroupError> {
-        let mut state = self.0.state.lock("remove_group_path");
-        state.inner.streams().remove_group_path(group, path)?;
-        // Removal can shift the carrying set onto paths that were idle until now
-        state.wake();
-        Ok(())
-    }
-
     /// Accept the next incoming uni-directional stream
     pub fn accept_uni(&self) -> AcceptUni<'_> {
         AcceptUni {
@@ -459,6 +381,36 @@ impl Connection {
             conn: &self.0,
             notify: self.0.shared.datagram_received.notified(),
         }
+    }
+
+    /// Create a steering group pinned to the given candidate paths
+    ///
+    /// Each entry pairs a path with its priority within the group. Lower values are more
+    /// preferred. Only the live candidates at the group's most preferred priority carry its
+    /// data, the remaining entries are failover targets in priority order. A path may be
+    /// named before it exists: that candidate starts out unusable and activates once the
+    /// path is created and validated.
+    ///
+    /// Streams join the group by passing [`SteeringGroup::id`] to
+    /// [`SendStream::set_group`]. Passing no paths returns a handle to [`GroupId::DEFAULT`],
+    /// the immutable group whose candidate set is every path of the connection.
+    ///
+    /// [`SendStream::set_group`]: crate::SendStream::set_group
+    pub fn create_group<P: IntoPathId>(&self, paths: &[(P, u8)]) -> SteeringGroup {
+        let mut state = self.0.state.lock("create_group");
+        let group = state.inner.groups().create(paths);
+        drop(state);
+        SteeringGroup::new(group, self.0.clone())
+    }
+
+    /// Get a handle to a steering group by its identifier
+    ///
+    /// The identifier is not validated: operations through a handle to a group that was
+    /// never created fail with [`GroupError::UnknownGroup`].
+    ///
+    /// [`GroupError::UnknownGroup`]: crate::GroupError::UnknownGroup
+    pub fn group(&self, id: GroupId) -> SteeringGroup {
+        SteeringGroup::new(id, self.0.clone())
     }
 
     /// Wait for the connection to be closed for any reason
@@ -1051,9 +1003,9 @@ impl Connection {
     /// path ([`GroupEvent::Suspended`]) or regaining one ([`GroupEvent::Resumed`]). A
     /// suspended group's streams stall silently until the group resumes, so an application
     /// pinning streams to groups should watch these events to react, for example by opening
-    /// a replacement path and adding it with [`Connection::add_group_path`].
+    /// a replacement path and adding it with [`SteeringGroup::add_path`].
     ///
-    /// [`Connection::add_group_path`]: Connection::add_group_path
+    /// [`SteeringGroup::add_path`]: crate::SteeringGroup::add_path
     pub fn read_group_event(&self) -> ReadGroupEvent<'_> {
         ReadGroupEvent {
             conn: &self.0,

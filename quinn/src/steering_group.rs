@@ -1,0 +1,80 @@
+use proto::{GroupError, GroupId, IntoPathId};
+
+use crate::connection::ConnectionRef;
+
+/// A steering group of a connection
+///
+/// Pins its member streams to the group's candidate paths, failing over among them by
+/// their priority within the group. Created with [`Connection::create_group`], or named
+/// by identifier with [`Connection::group`]. Streams join the group by passing
+/// [`Self::id`] to [`SendStream::set_group`].
+///
+/// Like a stream handle, holding a `SteeringGroup` keeps the connection open. The group
+/// itself lives for the connection's lifetime, so an application that only needs the
+/// group's name can store the [`GroupId`] and mint a handle on demand.
+///
+/// [`Connection::create_group`]: crate::Connection::create_group
+/// [`Connection::group`]: crate::Connection::group
+/// [`SendStream::set_group`]: crate::SendStream::set_group
+#[derive(Debug, Clone)]
+pub struct SteeringGroup {
+    id: GroupId,
+    conn: ConnectionRef,
+}
+
+impl SteeringGroup {
+    pub(crate) fn new(id: GroupId, conn: ConnectionRef) -> Self {
+        Self { id, conn }
+    }
+
+    /// The group's identifier, used to pin streams via [`SendStream::set_group`]
+    ///
+    /// [`SendStream::set_group`]: crate::SendStream::set_group
+    pub fn id(&self) -> GroupId {
+        self.id
+    }
+
+    /// Add a candidate path to the group, or re-rank an existing one
+    ///
+    /// The path joins the group's failover ranking at the given priority, lower values
+    /// are more preferred. A path may be added before it exists: it starts out unusable
+    /// and activates once the path is created and validated. Adding a path that is
+    /// already a candidate just moves it to the new priority.
+    ///
+    /// Member streams are unaffected. Fails with [`GroupError::DefaultGroup`] on the
+    /// default group, which is immutable.
+    pub fn add_path(&self, path: impl IntoPathId, priority: u8) -> Result<(), GroupError> {
+        let mut state = self.conn.state.lock("group_add_path");
+        state.inner.groups().add_path(self.id, path, priority)?;
+        // The new candidate may make queued data sendable on a path that was idle until now
+        state.wake();
+        Ok(())
+    }
+
+    /// Remove a candidate path from the group
+    ///
+    /// Member streams are unaffected and fail over to the remaining candidates. Removing
+    /// the last candidate is rejected with [`GroupError::LastCandidate`]: a group can
+    /// never be emptied by an edit. Fails with [`GroupError::DefaultGroup`] on the
+    /// default group, which is immutable.
+    pub fn remove_path(&self, path: impl IntoPathId) -> Result<(), GroupError> {
+        let mut state = self.conn.state.lock("group_remove_path");
+        state.inner.groups().remove_path(self.id, path)?;
+        // Removal can shift the carrying set onto paths that were idle until now
+        state.wake();
+        Ok(())
+    }
+
+    /// Change the priority of a candidate path within the group
+    ///
+    /// Lower values are more preferred. The group's carrying set is re-derived from the
+    /// new ranking at the next transmission. Fails with [`GroupError::DefaultGroup`] on
+    /// the default group, which is immutable.
+    pub fn set_priority(&self, path: impl IntoPathId, priority: u8) -> Result<(), GroupError> {
+        let mut state = self.conn.state.lock("group_set_priority");
+        state.inner.groups().set_priority(self.id, path, priority)?;
+        // The new ranking may move queued data onto a path that was idle until now
+        state.wake();
+        Ok(())
+    }
+}

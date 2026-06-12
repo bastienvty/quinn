@@ -8,9 +8,9 @@ use tracing::trace;
 
 use super::{
     spaces::Retransmits,
-    steering::{GroupError, GroupId, Steering},
+    steering::{GroupError, GroupId},
 };
-use crate::{Dir, IntoPathId, PathId, StreamId, VarInt, frame};
+use crate::{Dir, StreamId, VarInt, frame};
 
 mod recv;
 use recv::Recv;
@@ -26,11 +26,10 @@ mod state;
 pub use state::StreamsState;
 use state::{get_or_insert_recv, get_or_insert_send};
 
-/// Access to streams and the steering groups that pin them to paths
+/// Access to streams
 pub struct Streams<'a> {
     pub(super) state: &'a mut StreamsState,
     pub(super) conn_state: &'a super::State,
-    pub(super) steering: &'a mut Steering, // TODO(@bastienvty): remove it and the group methods
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
@@ -98,79 +97,6 @@ impl<'a> Streams<'a> {
         self.state.next_remote[dir as usize]
             - (self.state.max_remote[dir as usize]
                 - self.state.allocated_remote_count[dir as usize])
-    }
-
-    /// Create a steering group pinned to the given candidate paths
-    ///
-    /// Each entry pairs a path with its priority within the group. Lower values are more
-    /// preferred. Only the live candidates at the group's most preferred priority carry its
-    /// data, the remaining entries are failover targets in priority order. A path may be
-    /// named before it exists: that candidate starts out unusable and activates once the
-    /// path is created and validated.
-    ///
-    /// Streams join the group with [`SendStream::set_group`]. The returned id stays valid
-    /// for the lifetime of the connection. Passing no paths returns [`GroupId::DEFAULT`],
-    /// whose candidate set is every path of the connection.
-    pub fn create_group<P: IntoPathId>(&mut self, paths: &[(P, u8)]) -> GroupId {
-        let id = self
-            .steering
-            .create_group(paths.iter().map(|(p, prio)| (PathId(p.as_raw()), *prio)));
-
-        // Keep the per-group stream queues index-aligned with the steering groups
-        self.state.register_group(id);
-        id
-    }
-
-    /// Change the priority of a candidate path within a steering group
-    ///
-    /// Lower values are more preferred. The group's carrying set is re-derived from the new
-    /// ranking at the next transmission, no streams are requeued. Applies equally to
-    /// [`GroupId::DEFAULT`], which re-ranks the connection's paths for unrestricted streams.
-    pub fn set_group_priority(
-        &mut self,
-        group: GroupId,
-        path: impl IntoPathId,
-        priority: u8,
-    ) -> Result<(), GroupError> {
-        self.steering
-            .set_group_priority(group, PathId(path.as_raw()), priority)
-    }
-
-    /// Add a candidate path to a steering group
-    ///
-    /// The path joins the group's failover ranking at the given priority. Lower values are
-    /// more preferred. Like at group creation, a path may be added before it exists: that
-    /// candidate starts out unusable and activates once the path is created and validated.
-    /// Adding a path that is already a candidate just moves it to the new priority.
-    ///
-    /// Member streams are unaffected. The group's carrying set is re-derived from the new
-    /// candidate set at the next transmission. Fails with [`GroupError::DefaultGroup`] for
-    /// [`GroupId::DEFAULT`], whose candidate set tracks the connection's paths and cannot
-    /// be edited.
-    pub fn add_group_path(
-        &mut self,
-        group: GroupId,
-        path: impl IntoPathId,
-        priority: u8,
-    ) -> Result<(), GroupError> {
-        self.steering
-            .add_group_path(group, PathId(path.as_raw()), priority)
-    }
-
-    /// Remove a candidate path from a steering group
-    ///
-    /// Member streams are unaffected and fail over to the remaining candidates at the next
-    /// transmission. Removing the last candidate fails with [`GroupError::LastCandidate`]:
-    /// a group can never be emptied by an edit, move its streams out instead. Fails with
-    /// [`GroupError::DefaultGroup`] for [`GroupId::DEFAULT`], whose candidate set tracks
-    /// the connection's paths and cannot be edited.
-    pub fn remove_group_path(
-        &mut self,
-        group: GroupId,
-        path: impl IntoPathId,
-    ) -> Result<(), GroupError> {
-        self.steering
-            .remove_group_path(group, PathId(path.as_raw()))
     }
 }
 

@@ -86,7 +86,7 @@ pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
 
 mod steering;
 pub(super) use steering::Steering;
-pub use steering::{GroupError, GroupEvent, GroupId};
+pub use steering::{GroupError, GroupEvent, GroupId, Groups};
 
 mod streams;
 #[cfg(fuzzing)]
@@ -540,7 +540,6 @@ impl Connection {
         Streams {
             state: &mut self.streams,
             conn_state: &self.state,
-            steering: &mut self.steering,
         }
     }
 
@@ -557,13 +556,22 @@ impl Connection {
 
     /// Provide control over streams
     #[must_use]
-    pub fn send_stream<'a>(&'a mut self, id: StreamId) -> SendStream<'a> {
+    pub fn send_stream(&mut self, id: StreamId) -> SendStream<'_> {
         assert!(id.dir() == Dir::Bi || id.initiator() == self.side.side());
         SendStream {
             id,
             state: &mut self.streams,
             pending: &mut self.spaces[Epoch::Data].pending,
             conn_state: &self.state,
+        }
+    }
+
+    /// Provide control over steering groups
+    #[must_use]
+    pub fn groups(&mut self) -> Groups<'_> {
+        Groups {
+            steering: &mut self.steering,
+            streams: &mut self.streams,
         }
     }
 
@@ -1234,13 +1242,13 @@ impl Connection {
     /// Should never be called if multipath is not enabled or it will simply return `Ok(())`.
     ///
     /// The closing path is dropped from the candidate set of every steering group (see
-    /// [`Streams::create_group`]). Send streams in a group left with no candidates at all
+    /// [`Groups::create`]). Send streams in a group left with no candidates at all
     /// will be stopped once the path is dropped. A [`StreamEvent::Stopped`] event carrying
     /// the [`APPLICATION_ABANDON_PATH`] error code is emitted in that case, and subsequent
     /// writes fail with [`WriteError::Stopped`]. Groups with remaining candidates keep
     /// sending on those.
     ///
-    /// [`Streams::create_group`]: crate::Streams::create_group
+    /// [`Groups::create`]: crate::Groups::create
     /// [`StreamEvent::Stopped`]: crate::StreamEvent::Stopped
     /// [`APPLICATION_ABANDON_PATH`]: crate::TransportErrorCode::APPLICATION_ABANDON_PATH
     pub fn close_path(&mut self, now: Instant, path_id: PathId) -> Result<(), ClosePathError> {

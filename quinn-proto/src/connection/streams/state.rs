@@ -1001,7 +1001,7 @@ impl StreamsState {
     ///
     /// Grown eagerly at group creation so the queues stay index-aligned with the
     /// connection's steering groups and direct indexing by a stream's group is valid.
-    pub(super) fn register_group(&mut self, group: GroupId) {
+    pub(crate) fn register_group(&mut self, group: GroupId) {
         let index = group.0 as usize;
         if index >= self.pending.len() {
             // We are sure to be at the right index, even if lost track at some point
@@ -1436,7 +1436,6 @@ mod tests {
     #[test]
     fn send_stopped() {
         let mut server = make(Side::Server);
-        let mut steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_uni: 1u32.into(),
             initial_max_data: 42u32.into(),
@@ -1448,7 +1447,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Uni)
         .unwrap();
@@ -1499,7 +1497,7 @@ mod tests {
     #[test]
     fn stream_priority() {
         let mut server = make(Side::Server);
-        let mut steering = Steering::new();
+        let steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 10u32.into(),
@@ -1511,7 +1509,6 @@ mod tests {
         let mut streams = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         };
 
         let id_high = streams.open(Dir::Bi).unwrap();
@@ -1556,7 +1553,7 @@ mod tests {
     #[test]
     fn requeue_stream_priority() {
         let mut server = make(Side::Server);
-        let mut steering = Steering::new();
+        let steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 1000u32.into(),
@@ -1568,7 +1565,6 @@ mod tests {
         let mut streams = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         };
 
         let id_high = streams.open(Dir::Bi).unwrap();
@@ -1626,7 +1622,7 @@ mod tests {
     fn same_stream_priority() {
         for fair in [true, false] {
             let mut server = make(Side::Server);
-            let mut steering = Steering::new();
+            let steering = Steering::new();
             server.set_params(&TransportParameters {
                 initial_max_streams_bidi: 3u32.into(),
                 initial_max_data: 300u32.into(),
@@ -1638,7 +1634,6 @@ mod tests {
             let mut streams = Streams {
                 state: &mut server,
                 conn_state: &state,
-                steering: &mut steering,
             };
 
             // a, b and c all have the same priority
@@ -1706,7 +1701,7 @@ mod tests {
     #[test]
     fn unfair_priority_bump() {
         let mut server = make(Side::Server);
-        let mut steering = Steering::new();
+        let steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 300u32.into(),
@@ -1718,7 +1713,6 @@ mod tests {
         let mut streams = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         };
 
         // a, and b have the same priority, c has higher priority
@@ -1810,7 +1804,7 @@ mod tests {
     #[test]
     fn reset_stream_cannot_send() {
         let mut server = make(Side::Server);
-        let mut steering = Steering::new();
+        let steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_uni: 1u32.into(),
             initial_max_data: 42u32.into(),
@@ -1821,7 +1815,6 @@ mod tests {
         let mut streams = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         };
 
         let id = streams.open(Dir::Uni).unwrap();
@@ -2105,7 +2098,6 @@ mod tests {
     #[test]
     fn expand_send_window() {
         let mut server = make(Side::Server);
-        let mut steering = Steering::new();
 
         let initial_send_window = server.send_window;
         let larger_send_window = initial_send_window * 2;
@@ -2127,7 +2119,6 @@ mod tests {
         let stream_id = Streams {
             state: &mut server,
             conn_state: &conn_state,
-            steering: &mut steering,
         }
         .open(Dir::Uni)
         .expect("should be able to open a stream");
@@ -2182,7 +2173,6 @@ mod tests {
     #[test]
     fn shrink_send_window() {
         let mut server = make(Side::Server);
-        let mut steering = Steering::new();
 
         let initial_send_window = server.send_window;
         let smaller_send_window = server.send_window / 2;
@@ -2204,7 +2194,6 @@ mod tests {
         let stream_id = Streams {
             state: &mut server,
             conn_state: &conn_state,
-            steering: &mut steering,
         }
         .open(Dir::Uni)
         .expect("should be able to open a stream");
@@ -2296,7 +2285,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2382,7 +2370,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2466,12 +2453,11 @@ mod tests {
 
     #[test]
     fn drain_removes_stream_from_tied_sibling() {
-        let (mut steering, mut server) = two_tied_paths();
+        let (steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2499,12 +2485,11 @@ mod tests {
 
     #[test]
     fn tied_paths_spread_without_double_send() {
-        let (mut steering, mut server) = two_tied_paths();
+        let (steering, mut server) = two_tied_paths();
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2548,7 +2533,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2593,7 +2577,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2638,7 +2621,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2682,7 +2664,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2730,7 +2711,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2767,7 +2747,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2809,7 +2788,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();
@@ -2845,6 +2823,10 @@ mod tests {
         );
         assert_eq!(
             steering.remove_group_path(GroupId::DEFAULT, PathId(1)),
+            Err(GroupError::DefaultGroup)
+        );
+        assert_eq!(
+            steering.set_group_priority(GroupId::DEFAULT, PathId(1), 1),
             Err(GroupError::DefaultGroup)
         );
 
@@ -2950,7 +2932,7 @@ mod tests {
     #[test]
     fn unpinned_stream_bootstraps_on_initial_path() {
         let mut server = make(Side::Server);
-        let mut steering = Steering::new();
+        let steering = Steering::new();
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
             initial_max_data: 1000u32.into(),
@@ -2962,7 +2944,6 @@ mod tests {
         let id = Streams {
             state: &mut server,
             conn_state: &state,
-            steering: &mut steering,
         }
         .open(Dir::Bi)
         .unwrap();

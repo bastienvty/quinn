@@ -41,7 +41,7 @@ pub use bloom_token_log::BloomTokenLog;
 mod connection;
 pub use crate::connection::{
     Chunk, Chunks, ClosePathError, ClosedStream, Connection, ConnectionError, ConnectionStats,
-    Datagrams, Event, FinishError, FrameStats, GroupError, GroupEvent, GroupId, IntoPathId,
+    Datagrams, Event, FinishError, FrameStats, GroupError, GroupEvent, GroupId, Groups, IntoPathId,
     MaxPathIdError, PathError, PathEvent, PathId, PathStats, PathStatusType, RateSampler,
     ReadError, ReadableError, RecvStream, RttEstimator, SendDatagramError, SendStream,
     ShouldTransmit, StreamEvent, Streams, Transmitter, UdpStats, WriteError, Written,
@@ -114,6 +114,9 @@ pub mod bench {
     pub use crate::connection::timer::bench_helpers::*;
 }
 
+// TODO(@bastienvty): the cfg(fuzzing) build has been broken since the per-path
+// packet-space refactor (`PacketSpace`, `SentPacket`, and `ThinRetransmits` no longer
+// exist under their old paths), so the fuzz targets do not compile.
 #[cfg(fuzzing)]
 pub mod fuzzing {
     pub use crate::connection::{Retransmits, State as ConnectionState, StreamsState};
