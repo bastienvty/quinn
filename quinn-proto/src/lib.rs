@@ -42,7 +42,7 @@ mod connection;
 pub use crate::connection::{
     Chunk, Chunks, ClosePathError, ClosedStream, Connection, ConnectionError, ConnectionStats,
     Datagrams, Event, FinishError, FrameStats, GroupError, GroupEvent, GroupId, Groups, IntoPathId,
-    MaxPathIdError, PathError, PathEvent, PathId, PathStats, PathStatusType, RateSampler,
+    MaxPathIdError, Path, PathError, PathEvent, PathId, PathStats, PathStatusType, RateSampler,
     ReadError, ReadableError, RecvStream, RttEstimator, SendDatagramError, SendStream,
     ShouldTransmit, StreamEvent, Streams, Transmitter, UdpStats, WriteError, Written,
 };

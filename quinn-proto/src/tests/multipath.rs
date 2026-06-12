@@ -124,16 +124,18 @@ fn path_acks() {
     let client_conn = pair.client_conn_mut(client_ch);
     assert!(
         client_conn
-            .path_stats(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .unwrap()
+            .stats()
             .frame_rx
             .path_acks
             > 0
     );
     assert!(
         client_conn
-            .path_stats(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .unwrap()
+            .stats()
             .frame_tx
             .path_acks
             > 0
@@ -147,10 +149,17 @@ fn path_status() {
 
     let client_conn = pair.client_conn_mut(client_ch);
     let mut prev_status = client_conn
-        .set_path_status(PathId::INITIAL, PathStatusType::Backup)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .set_status(PathStatusType::Backup);
     assert_eq!(prev_status, PathStatusType::Available);
-    assert!(client_conn.remote_path_status(PathId::INITIAL).is_none());
+    assert!(
+        client_conn
+            .path(PathId::INITIAL)
+            .unwrap()
+            .remote_status()
+            .is_none()
+    );
 
     pair.drive();
 
@@ -161,12 +170,17 @@ fn path_status() {
     );
     assert!(server_conn.poll().is_none());
     assert_eq!(
-        server_conn.remote_path_status(PathId::INITIAL).unwrap(),
+        server_conn
+            .path(PathId::INITIAL)
+            .unwrap()
+            .remote_status()
+            .unwrap(),
         PathStatusType::Backup
     );
     prev_status = server_conn
-        .set_path_status(PathId::INITIAL, PathStatusType::Available)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .set_status(PathStatusType::Available);
     assert_eq!(prev_status, PathStatusType::Available);
 
     pair.drive();
@@ -178,12 +192,17 @@ fn path_status() {
     );
     assert!(client_conn.poll().is_none());
     assert_eq!(
-        client_conn.remote_path_status(PathId::INITIAL).unwrap(),
+        client_conn
+            .path(PathId::INITIAL)
+            .unwrap()
+            .remote_status()
+            .unwrap(),
         PathStatusType::Available
     );
     prev_status = client_conn
-        .set_path_status(PathId::INITIAL, PathStatusType::Available)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .set_status(PathStatusType::Available);
     assert_eq!(prev_status, PathStatusType::Backup);
 
     pair.drive();
@@ -197,8 +216,9 @@ fn path_status() {
 
     let client_stats = pair
         .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
     assert_eq!(client_stats.frame_tx.path_status_available, 1);
     assert_eq!(client_stats.frame_tx.path_status_backup, 1);
     assert_eq!(client_stats.frame_rx.path_status_available, 1);
@@ -206,8 +226,9 @@ fn path_status() {
 
     let server_stats = pair
         .server_conn_mut(server_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
     assert_eq!(server_stats.frame_tx.path_status_available, 1);
     assert_eq!(server_stats.frame_tx.path_status_backup, 0);
     assert_eq!(server_stats.frame_rx.path_status_available, 1);
@@ -250,8 +271,9 @@ fn max_path_id() {
     let server_new_cids = CidQueue::LEN as u64 - 1;
     let stats = pair
         .server_conn_mut(server_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
     assert_eq!(stats.frame_tx.max_path_id, 0);
     assert_eq!(stats.frame_tx.new_connection_id, server_new_cids);
 
@@ -265,8 +287,9 @@ fn max_path_id() {
     pair.drive();
     let stats = pair
         .server_conn_mut(server_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
 
     // Server should have sent MAX_PATH_ID and new CIDs
     let server_new_cids = (MAX_ADD_PATHS.0 as u64) * CidQueue::LEN as u64;
@@ -283,8 +306,9 @@ fn max_path_id() {
     pair.drive();
     let stats = pair
         .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
 
     // Server and client should not have sent any new CIDs
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -309,8 +333,9 @@ fn paths_blocked() {
     // Client should have sent a PATHS_BLOCKED frame that the server ignores
     let stats = pair
         .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
     assert_eq!(stats.frame_tx.paths_blocked, 1);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
 
@@ -320,7 +345,7 @@ fn paths_blocked() {
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.path_stats(PathId::INITIAL).unwrap();
+    let stats = server_conn.path(PathId::INITIAL).unwrap().stats();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 1);
 
@@ -337,8 +362,9 @@ fn paths_blocked() {
     // with a MAX_PATH_ID frame that does not trigger new CIDs as server's max is still 0
     let stats = pair
         .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
     assert_eq!(stats.frame_tx.paths_blocked, 2);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -350,7 +376,7 @@ fn paths_blocked() {
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.path_stats(PathId::INITIAL).unwrap();
+    let stats = server_conn.path(PathId::INITIAL).unwrap().stats();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 2);
     assert_eq!(stats.frame_tx.max_path_id, 0);
@@ -374,16 +400,18 @@ fn paths_blocked() {
     // Client should have not sent any PATHS_BLOCKED frame as the blockage comes from itself
     let stats = pair
         .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
     assert_eq!(stats.frame_tx.paths_blocked, 2);
     assert_eq!(stats.frame_rx.paths_blocked, 0);
     assert_eq!(stats.frame_tx.max_path_id, 1);
     assert_eq!(stats.frame_rx.max_path_id, 1);
     let stats = pair
         .server_conn_mut(server_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
     assert_eq!(stats.frame_tx.paths_blocked, 0);
     assert_eq!(stats.frame_rx.paths_blocked, 2);
     assert_eq!(stats.frame_tx.max_path_id, 1);
@@ -414,16 +442,18 @@ fn path_cids_blocked() {
     // The server will issue an entire batch of CIDs for the path.
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .unwrap()
+            .stats()
             .frame_tx
             .path_cids_blocked,
         1
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .path_stats(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .unwrap()
+            .stats()
             .frame_rx
             .path_cids_blocked,
         1
@@ -438,8 +468,9 @@ fn cid_initial_issued() {
 
     let client_stats = pair
         .client_conn_mut(client_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
 
     // The client queues its initial CIDs only once the handshake completes, so
     // they all go out as PATH_NEW_CONNECTION_ID.
@@ -544,8 +575,9 @@ fn cid_rotation() {
 
     let stats = pair
         .server_conn_mut(server_ch)
-        .path_stats(PathId::INITIAL)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .stats();
     dbg!(&stats);
 
     // Server sends 4 plain NEW_CONNECTION_ID frames for PathId::INITIAL during
@@ -789,7 +821,7 @@ fn close_path() {
     );
     assert!(server_conn.poll().is_none());
 
-    let stats = server_conn.path_stats(path_one).unwrap();
+    let stats = server_conn.path(path_one).unwrap().stats();
     assert_eq!(stats.frame_tx.path_abandon, 1);
     assert_eq!(stats.frame_rx.path_abandon, 1);
 }
@@ -946,8 +978,9 @@ fn paths_available_backup() {
     // Set path status to backup on path INITIAL and path_one
     let client_conn = pair.client_conn_mut(client_ch);
     client_conn
-        .set_path_status(PathId::INITIAL, PathStatusType::Backup)
-        .unwrap();
+        .path(PathId::INITIAL)
+        .unwrap()
+        .set_status(PathStatusType::Backup);
     // client_conn
     //     .set_path_status(path_one, PathStatusType::Backup)
     //     .unwrap();
@@ -1059,15 +1092,17 @@ fn key_update() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .unwrap()
+            .stats()
             .lost_packets,
         0
     );
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .path_stats(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .unwrap()
+            .stats()
             .lost_packets,
         0
     );
@@ -1097,16 +1132,18 @@ fn key_update() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(add_path)
+            .path(add_path)
             .unwrap()
+            .stats()
             .lost_packets,
         0
     );
 
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .path_stats(add_path)
+            .path(add_path)
             .unwrap()
+            .stats()
             .lost_packets,
         0
     );
@@ -1264,8 +1301,9 @@ fn zero_rtt() {
 
     assert_eq!(
         pair.client_conn_mut(client_ch)
-            .path_stats(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .unwrap()
+            .stats()
             .lost_packets,
         0
     );
@@ -1292,13 +1330,15 @@ fn datagram_send_on_path() {
 
     let rx_initial_before = pair
         .server_conn_mut(server_ch)
-        .path_stats(PathId::INITIAL)
+        .path(PathId::INITIAL)
         .unwrap()
+        .stats()
         .received_packets;
     let rx_path_before = pair
         .server_conn_mut(server_ch)
-        .path_stats(path_id)
+        .path(path_id)
         .unwrap()
+        .stats()
         .received_packets;
 
     pair.client_datagrams(client_ch)
@@ -1315,15 +1355,17 @@ fn datagram_send_on_path() {
 
     assert_eq!(
         pair.server_conn_mut(server_ch)
-            .path_stats(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .unwrap()
+            .stats()
             .received_packets,
         rx_initial_before
     );
     assert!(
         pair.server_conn_mut(server_ch)
-            .path_stats(path_id)
+            .path(path_id)
             .unwrap()
+            .stats()
             .received_packets
             > rx_path_before
     );

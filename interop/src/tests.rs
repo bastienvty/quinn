@@ -482,7 +482,7 @@ impl TestSuite {
             .await
             .map_err(|e| anyhow!("Failed to validate path: {}", e))?;
 
-        new_path.ping();
+        new_path.ping()?;
 
         Ok((
             format!(
@@ -581,7 +581,7 @@ impl TestSuite {
         if path.status()? != PathStatusType::Available {
             return Err(anyhow!("Path not available"));
         }
-        if path.remote_status().is_some() {
+        if path.remote_status().ok().is_some() {
             return Err(anyhow!("Path status already set"));
         }
 

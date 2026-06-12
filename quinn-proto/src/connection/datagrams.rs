@@ -51,7 +51,7 @@ impl Datagrams<'_> {
         }
         let size = self
             .conn
-            .path(path_id)
+            .path_ref(path_id)
             .ok_or(SendDatagramError::PathNotFound)?
             .config
             .datagram_send_buffer_size;
@@ -104,7 +104,7 @@ impl Datagrams<'_> {
         // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
         // datagrams to suffer avoidable packet loss.
         let max_size = match path_id {
-            Some(path_id) => self.conn.path(path_id).map_or_else(
+            Some(path_id) => self.conn.path_ref(path_id).map_or_else(
                 || self.conn.current_max_mtu() as usize,
                 |data| data.current_mtu() as usize,
             ),
@@ -142,7 +142,7 @@ impl Datagrams<'_> {
     /// size on the specified path is guaranteed not to cause older datagrams on that path to be
     /// dropped. Returns `None` if the path does not exist or is not yet active.
     pub fn send_path_buffer_space(&self, path_id: PathId) -> Option<usize> {
-        let path = self.conn.path(path_id)?;
+        let path = self.conn.path_ref(path_id)?;
         let queue = self.conn.datagrams.outgoing.get(path_id)?;
         Some(
             path.config

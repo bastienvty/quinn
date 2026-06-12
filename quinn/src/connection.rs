@@ -184,13 +184,12 @@ impl Connecting {
     /// Will panic if called after `poll` has returned `Ready`.
     pub fn local_ip(&self) -> Option<IpAddr> {
         let conn = self.conn.as_ref().unwrap();
-        let inner = conn.state.lock("local_ip");
+        let mut state = conn.state.lock("local_ip");
 
-        inner
-            .inner
-            .local_address(PathId::INITIAL)
-            .ok()
-            .map(|addr| addr.ip())
+        // TODO(@bastienvty): Should never fail as we have to have the initial path during
+        // establishement of connection => unwrap?
+        let path = state.inner.path(PathId::INITIAL).ok()?;
+        Some(path.local_address().ip())
     }
 
     /// The peer's initial UDP address
@@ -198,12 +197,11 @@ impl Connecting {
     /// Will panic if called after `poll` has returned `Ready`.
     pub fn remote_address(&self) -> SocketAddr {
         let conn_ref: &ConnectionRef = self.conn.as_ref().expect("used after yielding Ready");
-        conn_ref
-            .state
-            .lock("remote_address")
-            .inner
-            .remote_address(PathId::INITIAL)
-            .unwrap() // safe to unwrap because initial path cannot be closed during connection establishment
+        let mut state = conn_ref.state.lock("remote_address");
+
+        // safe: initial path cannot be closed during connection establishment
+        let path = state.inner.path(PathId::INITIAL).unwrap();
+        path.remote_address()
     }
 }
 
@@ -576,7 +574,7 @@ impl Connection {
                     warn!(error = %e, "socket local_addr failed");
                     PathError::Io(e.kind())
                 })?;
-                state.inner.set_path_local_address(path_id, local_addr)?;
+                state.inner.path(path_id)?.set_local_address(local_addr);
                 state
                     .io_pollers
                     .insert(path_id, socket.0.clone().create_io_poller());
@@ -626,7 +624,7 @@ impl Connection {
 
     /// List of currently active paths
     pub fn paths(&self) -> Vec<PathId> {
-        self.0.state.lock("paths").inner.paths().collect()
+        self.0.state.lock("paths").inner.iter_paths().collect()
     }
 
     /// Run `f` over the currently active paths without allocating
@@ -635,7 +633,7 @@ impl Connection {
     /// short and must not call back into the connection.
     pub fn paths_with<R>(&self, f: impl FnOnce(&mut dyn Iterator<Item = PathId>) -> R) -> R {
         let state = self.0.state.lock("paths_with");
-        let mut iter = state.inner.paths();
+        let mut iter = state.inner.iter_paths();
         f(&mut iter)
     }
 
@@ -692,12 +690,12 @@ impl Connection {
     /// Returns `None` if the initial path has been closed. For multipath connections, use
     /// [`Path::remote_address`](crate::Path::remote_address) to query a specific path.
     pub fn remote_address(&self) -> Option<SocketAddr> {
-        self.0
-            .state
-            .lock("remote_address")
+        let mut state = self.0.state.lock("remote_address");
+        state
             .inner
-            .remote_address(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .ok()
+            .map(|p| p.remote_address())
     }
 
     /// The local UDP address on the initial path
@@ -705,19 +703,19 @@ impl Connection {
     /// Returns `None` if the initial path has been closed. For multipath connections, use
     /// [`Path::local_address`](crate::Path::local_address) to query a specific path.
     pub fn local_address(&self) -> Option<SocketAddr> {
-        self.0
-            .state
-            .lock("local_ip")
+        let mut state = self.0.state.lock("local_address");
+        state
             .inner
-            .local_address(PathId::INITIAL)
+            .path(PathId::INITIAL)
             .ok()
+            .map(|p| p.local_address())
     }
 
     /// Current best estimate of this connection's latency (round-trip-time)
     ///
-    /// If multipath is enabled, this returns the minimum RTT among all paths.
+    /// Returns the minimum RTT among all paths.
     pub fn rtt(&self) -> Duration {
-        self.0.state.lock("rtt").inner.rtt(None).unwrap_or_default()
+        self.0.state.lock("rtt").inner.min_rtt()
     }
 
     /// Returns connection statistics
@@ -726,13 +724,9 @@ impl Connection {
     }
 
     /// Statistics for the connection's initial path.
-    pub fn path_stats(&self) -> PathStats {
-        self.0
-            .state
-            .lock("path_stats")
-            .inner
-            .path_stats(PathId::INITIAL)
-            .unwrap_or_default()
+    pub fn path_stats(&self) -> Option<PathStats> {
+        let mut state = self.0.state.lock("path_stats");
+        state.inner.path(PathId::INITIAL).ok().map(|p| p.stats())
     }
 
     /// Statistics for every currently active path, paired with its [`PathId`].
@@ -747,15 +741,14 @@ impl Connection {
 
     /// Current state of the congestion control algorithm, for debugging purposes
     ///
-    /// Returns the congestion state of the first available path in the connection.
-    pub fn congestion_state(&self) -> Box<dyn Controller> {
-        self.0
-            .state
-            .lock("congestion_state")
+    /// Returns the congestion state of the connection's initial path.
+    pub fn congestion_state(&self) -> Option<Box<dyn Controller>> {
+        let mut state = self.0.state.lock("congestion_state");
+        state
             .inner
-            .congestion_state(None)
-            .unwrap() // safe because congestion state is always available with `None`
-            .clone_box()
+            .path(PathId::INITIAL)
+            .ok()
+            .map(|p| p.congestion_state().clone_box())
     }
 
     /// Parameters negotiated during the handshake
@@ -941,7 +934,7 @@ impl Connection {
         }
 
         // Check if initial path still exists
-        if state.inner.paths().any(|p| p == PathId::INITIAL) {
+        if state.inner.iter_paths().any(|p| p == PathId::INITIAL) {
             drop(state);
             Some(Path {
                 id: PathId::INITIAL,

@@ -16,7 +16,6 @@ use crate::{
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     config::{PathConfig, ServerConfig, TransportConfig},
-    congestion::Controller,
     crypto::{self, KeyPair, Keys, PacketKey},
     frame::{self, Ack, ApplicationClose, Close, ConnectionClose, Crypto, MaybeFrame, PathStatus},
     packet::{
@@ -60,7 +59,8 @@ use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
 pub use paths::{
-    ClosePathError, MaxPathIdError, PathError, PathEvent, PathId, PathStatusType, RttEstimator,
+    ClosePathError, MaxPathIdError, Path, PathError, PathEvent, PathId, PathStatusType,
+    RttEstimator,
 };
 use paths::{PathData, PathDataState, PathMap, PathSpace, PathState};
 
@@ -391,7 +391,7 @@ impl Connection {
     }
 
     /// Gets a reference to the [`PathData`] for a [`PathId`]
-    fn path(&self, path_id: PathId) -> Option<&PathData> {
+    fn path_ref(&self, path_id: PathId) -> Option<&PathData> {
         self.paths.get(path_id)?.data.active()
     }
 
@@ -566,6 +566,40 @@ impl Connection {
         }
     }
 
+    /// Control datagrams
+    pub fn datagrams(&mut self) -> Datagrams<'_> {
+        Datagrams { conn: self }
+    }
+
+    /// Provide control over a single active path
+    ///
+    /// Fails with [`PathError::Pending`] while the path is not yet validated, with
+    /// [`ClosePathError::AlreadyClosed`] for an abandoned path, and with
+    /// [`PathError::NotFound`] for a path that never existed.
+    ///
+    /// Closing a path is a connection-level operation, see [`Connection::close_path`].
+    ///
+    /// [`Connection::close_path`]: Connection::close_path
+    #[must_use]
+    pub fn path(&mut self, path_id: PathId) -> Result<Path<'_>, PathError> {
+        let state = if let Some(state) = self.paths.get_mut(path_id) {
+            if !state.is_active() {
+                return Err(PathError::Pending);
+            }
+            state
+        } else if self.abandoned_paths.contains(&path_id) {
+            return Err(PathError::Close(ClosePathError::AlreadyClosed));
+        } else {
+            return Err(PathError::NotFound);
+        };
+
+        Ok(Path {
+            id: path_id,
+            state,
+            space: &mut self.spaces[Epoch::Data], // TODO(@bastienvty): maybe self.highest_epoch?
+        })
+    }
+
     /// Provide control over steering groups
     #[must_use]
     pub fn groups(&mut self) -> Groups<'_> {
@@ -645,7 +679,7 @@ impl Connection {
                 }
 
                 let was_anti_amplification_blocked = self
-                    .path(path_id)
+                    .path_ref(path_id)
                     .map_or(true, |path| path.anti_amplification_blocked(1));
 
                 self.stats.udp_rx.datagrams += 1;
@@ -947,11 +981,6 @@ impl Connection {
         self.endpoint_events.push_back(EndpointEventInner::Drained);
     }
 
-    /// Control datagrams
-    pub fn datagrams(&mut self) -> Datagrams<'_> {
-        Datagrams { conn: self }
-    }
-
     /// Returns connection statistics
     pub fn stats(&mut self) -> ConnectionStats {
         self.stats.queued_datagrams = self
@@ -966,11 +995,6 @@ impl Connection {
             self.streams.queued_streams_stats();
 
         self.stats.clone()
-    }
-
-    /// Returns statistics for a specific path, or `None` if the path does not exist
-    pub fn path_stats(&self, path_id: PathId) -> Option<PathStats> {
-        Some(PathStats::from(self.paths.get(path_id)?))
     }
 
     /// Iterator over statistics for all paths
@@ -1101,65 +1125,6 @@ impl Connection {
             .then(|| self.local_max_path_id.min(self.rem_max_path_id))
     }
 
-    /// Returns the current [`PathStatusType`] of a path
-    pub fn path_status(&self, path_id: PathId) -> Result<PathStatusType, ClosePathError> {
-        self.path(path_id)
-            .map(|path| path.path_status.local_status())
-            .ok_or(ClosePathError::AlreadyClosed)
-    }
-
-    /// Sets the current [`PathStatusType`] of a path
-    ///
-    /// Should never be called if multipath is not enabled.
-    /// Returns the previous status on success.
-    pub fn set_path_status(
-        &mut self,
-        path_id: PathId,
-        status: PathStatusType,
-    ) -> Result<PathStatusType, ClosePathError> {
-        match self
-            .path_mut(path_id)
-            .map(|path| path.path_status.set_local_status(status))
-        {
-            Some(prev_status) => {
-                self.spaces[Epoch::Data]
-                    .pending
-                    .path_status_updates
-                    .insert(path_id);
-                // TODO(@bastienvty): work with effective status rather
-                // match (prev_status, status) {
-                //     (PathStatusType::Available, PathStatusType::Backup) => {
-                //         self.timers.stop_per_path(path_id);
-                //     }
-                //     _ => {}
-                // }
-                Ok(prev_status)
-            }
-            None => Err(ClosePathError::AlreadyClosed),
-        }
-    }
-
-    /// Returns the current remote [`PathStatusType`] of a path
-    pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatusType> {
-        self.path(path_id)
-            .map(|path| path.path_status.remote_status())?
-    }
-
-    /// Sets the DSCP value of a path.
-    pub fn set_path_dscp(&mut self, path_id: PathId, dscp: u8) -> Result<(), PathError> {
-        let path = self.paths.get_mut(path_id).ok_or(PathError::NotFound)?;
-        let data = path.data.active_mut().ok_or(PathError::Pending)?;
-        data.dscp = Some(dscp);
-        Ok(())
-    }
-
-    /// Returns the DSCP value of a path.
-    ///
-    /// If the path doesn't have a DSCP value, returns the connection-level DSCP value.
-    pub fn path_dscp(&self, path_id: PathId) -> Option<u8> {
-        self.path(path_id)?.dscp.or(self.dscp)
-    }
-
     /// Open a new network path to `remote` from `local`
     ///
     /// Establishes another concurrent path on a multipath QUIC connection. When `config` is
@@ -1270,7 +1235,7 @@ impl Connection {
             return Err(ClosePathError::AlreadyClosed);
         }
 
-        if self.active_paths().count() == 1 && self.path(path_id).is_some() {
+        if self.active_paths().count() == 1 && self.path_ref(path_id).is_some() {
             return Err(ClosePathError::LastPath);
         }
 
@@ -1289,29 +1254,8 @@ impl Connection {
         Ok(())
     }
 
-    /// Sets the local address of a path
-    ///
-    /// The caller is responsible for ensuring that `local` is a valid address on the host (e.g. by
-    /// binding a UDP socket to it first).
-    pub fn set_path_local_address(
-        &mut self,
-        path_id: PathId,
-        local: SocketAddr,
-    ) -> Result<(), PathError> {
-        if !self.multipath_enabled() {
-            return Err(PathError::MultipathNotNegotiated);
-        }
-        let path = self.paths.get_mut(path_id).ok_or(PathError::NotFound)?;
-        path.data
-            .active_mut()
-            .ok_or(PathError::Pending)?
-            .addresses
-            .local = local;
-        Ok(())
-    }
-
     /// Iterator over currently active paths
-    pub fn paths(&self) -> impl Iterator<Item = PathId> + '_ {
+    pub fn iter_paths(&self) -> impl Iterator<Item = PathId> + '_ {
         self.active_paths().map(|(id, _)| id)
     }
 
@@ -1325,72 +1269,16 @@ impl Connection {
         self.paths.get(id).map(|_| id)
     }
 
-    /// The peer's UDP address for the given path
+    /// The minimum round-trip-time estimate among the connection's active paths
     ///
-    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if the path doesn't exist or was closed.
-    /// Returns [`Err`]`(`[`PathError::Pending`]`)` if the path exists but is not yet validated.
-    pub fn remote_address(&self, path_id: PathId) -> Result<SocketAddr, PathError> {
-        let path = self.paths.get(path_id).ok_or(PathError::NotFound)?;
-        Ok(path
-            .data
-            .active()
-            .ok_or(PathError::Pending)?
-            .addresses
-            .remote)
-    }
-
-    /// The local UDP address used by the given path
+    /// Per-path estimates are available through [`Path::rtt`].
     ///
-    /// Returns [`Err`]`(`[`PathError::NotFound`]`)` if the path doesn't exist or was closed.
-    /// Returns [`Err`]`(`[`PathError::Pending`]`)` if the path exists but is not yet validated.
-    pub fn local_address(&self, path_id: PathId) -> Result<SocketAddr, PathError> {
-        let path = self.paths.get(path_id).ok_or(PathError::NotFound)?;
-        Ok(path
-            .data
-            .active()
-            .ok_or(PathError::Pending)?
-            .addresses
-            .local)
-    }
-
-    /// Current best estimate of this connection's latency (round-trip-time)
-    ///
-    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
-    /// If the path exists but is pending, returns [`Err`]`(`[`PathError::Pending`]`)`.
-    /// If `path_id` is `None`, returns the minimum RTT among all available paths.
-    pub fn rtt(&self, path_id: Option<PathId>) -> Result<Duration, PathError> {
-        match path_id {
-            Some(id) => {
-                let path = self.paths.get(id).ok_or(PathError::NotFound)?;
-                Ok(path.data.active().ok_or(PathError::Pending)?.rtt.get())
-            }
-            None => Ok(self
-                .active_paths()
-                .map(|(_, d)| d.rtt.get())
-                .min()
-                .unwrap_or_default()),
-        }
-    }
-
-    /// Current state of this connection's congestion controller, for debugging purposes
-    ///
-    /// If `path_id` is `Some` but the path doesn't exist, returns [`Err`]`(`[`PathError::NotFound`]`)`.
-    /// If the path exists but is pending, returns [`Err`]`(`[`PathError::Pending`]`)`.
-    /// If `path_id` is `None`, returns the congestion state of the first available path.
-    pub fn congestion_state(&self, path_id: Option<PathId>) -> Result<&dyn Controller, PathError> {
-        match path_id {
-            Some(id) => {
-                let path = self.paths.get(id).ok_or(PathError::NotFound)?;
-                Ok(path
-                    .data
-                    .active()
-                    .ok_or(PathError::Pending)?
-                    .congestion
-                    .as_ref())
-            }
-            // safe: a connection always has at least one active path
-            None => Ok(self.active_paths().next().unwrap().1.congestion.as_ref()),
-        }
+    /// [`Path::rtt`]: crate::Path::rtt
+    pub fn min_rtt(&self) -> Duration {
+        self.active_paths()
+            .map(|(_, d)| d.rtt.get())
+            .min()
+            .unwrap_or_default()
     }
 
     /// Resets path-specific settings.
@@ -2370,7 +2258,7 @@ impl Connection {
         if !self.state.is_established() {
             return;
         }
-        let deadline = self.path(path_id).and_then(|p| {
+        let deadline = self.path_ref(path_id).and_then(|p| {
             if p.path_status.effective_status(self.side()) == PathStatusType::Backup {
                 return None;
             }
@@ -2397,7 +2285,7 @@ impl Connection {
 
         self.timers.set_or_stop(
             Timer::PerPath(path_id, PathTimer::KeepAlive),
-            self.path(path_id)
+            self.path_ref(path_id)
                 .and_then(|p| p.config.keep_alive_interval)
                 .map(|interval| now + interval),
         );
@@ -2857,7 +2745,7 @@ impl Connection {
                             self.ensure_path(path_id, local, remote, now, None, number);
                         }
 
-                        if self.path(path_id).is_some() {
+                        if self.path_ref(path_id).is_some() {
                             self.on_packet_authenticated(
                                 now,
                                 packet.header.epoch(),
@@ -2904,7 +2792,7 @@ impl Connection {
 
         // Transmit CONNECTION_CLOSE if necessary
         if self.state.as_type() == StateType::Closed {
-            if let Some(data) = self.path(path_id) {
+            if let Some(data) = self.path_ref(path_id) {
                 self.close = remote == data.addresses.remote;
             }
         }
@@ -2918,7 +2806,7 @@ impl Connection {
         number: Option<u64>,
         packet: Packet,
     ) -> Result<(), ConnectionError> {
-        if self.path(path_id).is_none() {
+        if self.path_ref(path_id).is_none() {
             // If the path is unknown or not yet active (Pending), we can't process the packet
             trace!(%path_id, ?number, "discarding packet for non-existent or inactive path");
             return Ok(());

@@ -78,57 +78,49 @@ impl Path {
     }
 
     /// The current local [`PathStatusType`] of this path.
-    pub fn status(&self) -> Result<PathStatusType, ClosePathError> {
-        self.conn
-            .state
-            .lock("path_status")
-            .inner
-            .path_status(self.id)
+    pub fn status(&self) -> Result<PathStatusType, PathError> {
+        let mut state = self.conn.state.lock("path_status");
+        let path = state.inner.path(self.id)?;
+        Ok(path.status())
     }
 
     /// Set the current local [`PathStatusType`] of this path.
     ///
     /// Returns the previous status on success.
-    pub fn set_status(&self, status: PathStatusType) -> Result<PathStatusType, ClosePathError> {
+    pub fn set_status(&self, status: PathStatusType) -> Result<PathStatusType, PathError> {
         let mut state = self.conn.state.lock("set_path_status");
-        let status = state.inner.set_path_status(self.id, status);
+        let mut path = state.inner.path(self.id)?;
+        let status = path.set_status(status);
         state.wake();
-        status
+        Ok(status)
     }
 
     /// The current remote [`PathStatusType`] of this path.
-    pub fn remote_status(&self) -> Option<PathStatusType> {
-        self.conn
-            .state
-            .lock("remote_path_status")
-            .inner
-            .remote_path_status(self.id)
+    pub fn remote_status(&self) -> Result<Option<PathStatusType>, PathError> {
+        let mut state = self.conn.state.lock("remote_path_status");
+        let path = state.inner.path(self.id)?;
+        Ok(path.remote_status())
     }
 
     /// Request that a PING frame be sent on this path
-    pub fn ping(&self) {
+    pub fn ping(&self) -> Result<(), PathError> {
         let mut state = self.conn.state.lock("ping_path");
         if state.error.is_some() {
-            return;
+            return Ok(());
         }
-        state.inner.ping_on_path(self.id);
+        state.inner.path(self.id)?.ping();
         state.wake();
+        Ok(())
     }
 
     /// The DSCP value of this path, if any
     ///
-    /// This is the value that will be used for outgoing packets on this path.
-    /// It may be `None` if the application did not specify a DSCP value or if
-    /// the path has not yet been validated.
-    ///
-    /// If no DSCP value is set for this path, the connection-level DSCP value
-    /// (if any) will be used instead.
-    pub fn dscp(&self) -> Option<u8> {
-        self.conn
-            .state
-            .lock("get_path_dscp")
-            .inner
-            .path_dscp(self.id)
+    /// This is the value used for outgoing packets on this path. It is `None` if the
+    /// application did not set one.
+    pub fn dscp(&self) -> Result<Option<u8>, PathError> {
+        let mut state = self.conn.state.lock("get_path_dscp");
+        let path = state.inner.path(self.id)?;
+        Ok(path.dscp())
     }
 
     /// Set the DSCP value for this path
@@ -137,55 +129,44 @@ impl Path {
     /// It will not affect the DSCP value of already-sent packets or the DSCP value
     /// used for other paths.
     pub fn set_dscp(&self, dscp: u8) -> Result<(), PathError> {
-        self.conn
-            .state
-            .lock("set_path_dscp")
-            .inner
-            .set_path_dscp(self.id, dscp)
+        let mut state = self.conn.state.lock("set_path_dscp");
+        state.inner.path(self.id)?.set_dscp(dscp);
+        Ok(())
     }
 
     /// The peer's UDP address for this path
     pub fn remote_address(&self) -> Result<SocketAddr, PathError> {
-        self.conn
-            .state
-            .lock("path_remote_address")
-            .inner
-            .remote_address(self.id)
+        let mut state = self.conn.state.lock("path_remote_address");
+        let path = state.inner.path(self.id)?;
+        Ok(path.remote_address())
     }
 
     /// The local UDP address used by this path
     pub fn local_address(&self) -> Result<SocketAddr, PathError> {
-        self.conn
-            .state
-            .lock("path_local_address")
-            .inner
-            .local_address(self.id)
+        let mut state = self.conn.state.lock("path_local_address");
+        let path = state.inner.path(self.id)?;
+        Ok(path.local_address())
     }
 
     /// Current best estimate of this path's latency (round-trip-time)
     pub fn rtt(&self) -> Result<Duration, PathError> {
-        self.conn.state.lock("path_rtt").inner.rtt(Some(self.id))
+        let mut state = self.conn.state.lock("path_rtt");
+        let path = state.inner.path(self.id)?;
+        Ok(path.rtt())
     }
 
     /// Returns statistics for this path
     pub fn stats(&self) -> Result<PathStats, PathError> {
-        self.conn
-            .state
-            .lock("path_stats")
-            .inner
-            .path_stats(self.id)
-            .ok_or_else(|| PathError::NotFound)
+        let mut state = self.conn.state.lock("path_stats");
+        let path = state.inner.path(self.id)?;
+        Ok(path.stats())
     }
 
     /// Current state of the congestion control algorithm for this path, for debugging purposes
     pub fn congestion_state(&self) -> Result<Box<dyn Controller>, PathError> {
-        Ok(self
-            .conn
-            .state
-            .lock("path_congestion_state")
-            .inner
-            .congestion_state(Some(self.id))?
-            .clone_box())
+        let mut state = self.conn.state.lock("path_congestion_state");
+        let path = state.inner.path(self.id)?;
+        Ok(path.congestion_state().clone_box())
     }
 
     /// Gracefully close this path

@@ -15,7 +15,7 @@ use super::{
     ConnectionError, PathStats, RateSampler, Side, delivery_rate,
     mtud::MtuDiscovery,
     pacing::Pacer,
-    spaces::{PacketNumberSpace, SentPacket},
+    spaces::{PacketNumberSpace, PacketSpace, SentPacket},
 };
 use crate::{
     ConnectionId, Duration, FourTuple, Instant, PathConfig, TIMER_GRANULARITY, TransportErrorCode,
@@ -34,12 +34,111 @@ use qlog::events::quic::MetricsUpdated;
 use crate::connection::ack_recv_timestamp::AckTimestampBuilder;
 use crate::connection::cid_state::CidState;
 
+/// Access to a single active path of a connection
+///
+/// Obtained from [`Connection::path`], which fails while the path is not, or is no
+/// longer, active. A `Path` is proof that the path is active for as long as it is held:
+/// it borrows the connection exclusively, so the path cannot be invalidated under it.
+/// This is what makes its methods infallible.
+///
+/// [`Connection::path`]: crate::Connection::path
+pub struct Path<'a> {
+    pub(super) id: PathId,
+    pub(super) state: &'a mut PathState,
+    pub(super) space: &'a mut PacketSpace,
+}
+
+impl<'a> Path<'a> {
+    /// Returns the current [`PathStatusType`] of the path
+    pub fn status(&self) -> PathStatusType {
+        self.data().path_status.local_status()
+    }
+
+    /// Sets the current [`PathStatusType`] of the path, returning the previous status
+    ///
+    /// Should never be called if multipath is not enabled.
+    pub fn set_status(&mut self, status: PathStatusType) -> PathStatusType {
+        let prev_status = self.data_mut().path_status.set_local_status(status);
+        self.space.pending.path_status_updates.insert(self.id);
+        // TODO(@bastienvty): work with effective status rather
+        // match (prev_status, status) {
+        //     (PathStatusType::Available, PathStatusType::Backup) => {
+        //         self.timers.stop_per_path(path_id);
+        //     }
+        //     _ => {}
+        // }
+        prev_status
+    }
+
+    /// Returns the current remote [`PathStatusType`] of the path
+    pub fn remote_status(&self) -> Option<PathStatusType> {
+        self.data().path_status.remote_status()
+    }
+
+    /// Queue a PING frame for transmission on this path
+    pub fn ping(&mut self) {
+        self.state.pns_mut(Epoch::Data).ping_pending = true;
+    }
+
+    /// Returns the DSCP value of the path
+    pub fn dscp(&self) -> Option<u8> {
+        self.data().dscp
+    }
+
+    /// Sets the DSCP value of the path
+    pub fn set_dscp(&mut self, dscp: u8) {
+        self.data_mut().dscp.replace(dscp);
+    }
+
+    /// The peer's UDP address for the path
+    pub fn remote_address(&self) -> SocketAddr {
+        self.data().addresses.remote
+    }
+
+    /// The local UDP address used by the path
+    pub fn local_address(&self) -> SocketAddr {
+        self.data().addresses.local
+    }
+
+    /// Sets the local address of a path
+    ///
+    /// The caller is responsible for ensuring that `local` is a valid address on the host (e.g. by
+    /// binding a UDP socket to it first).
+    pub fn set_local_address(&mut self, local: SocketAddr) {
+        self.data_mut().addresses.local = local;
+    }
+
+    /// Current best estimate of this path's latency (round-trip time)
+    pub fn rtt(&self) -> Duration {
+        self.data().rtt.get()
+    }
+
+    /// Current state of this path's congestion controller, for debugging purposes
+    pub fn congestion_state(&self) -> &dyn congestion::Controller {
+        self.data().congestion.as_ref()
+    }
+
+    /// Returns statistics for this path
+    pub fn stats(&self) -> PathStats {
+        self.state.stats
+    }
+
+    // The unwraps are safe: `Connection::path` only constructs `Path` for active paths
+    fn data(&self) -> &PathData {
+        self.state.data.active().unwrap()
+    }
+
+    fn data_mut(&mut self) -> &mut PathData {
+        self.state.data.active_mut().unwrap()
+    }
+}
+
 /// A unique identifier for a network path.
 ///
 /// `PathId` values cannot be constructed directly. They are obtained from the API, e.g. via
-/// [`PathId::INITIAL`], [`Connection::paths()`], or path-related events.
+/// [`PathId::INITIAL`], [`Connection::iter_paths()`], or path-related events.
 ///
-/// [`Connection::paths()`]: crate::Connection::paths
+/// [`Connection::iter_paths()`]: crate::Connection::iter_paths
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PathId(pub(crate) u32);
 
@@ -1444,6 +1543,9 @@ pub enum PathError {
     /// The [`PathId`] space has been exhausted ([`u32::MAX`] reached)
     #[error("maximum number of paths reached")]
     MaxPaths,
+    /// The path was closed or is in the process of being closed
+    #[error(transparent)]
+    Close(#[from] ClosePathError),
 }
 
 /// Errors triggered when the max path ID is reached
