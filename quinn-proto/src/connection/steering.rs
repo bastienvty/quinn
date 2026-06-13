@@ -17,14 +17,14 @@ use thiserror::Error;
 
 use crate::{
     IntoPathId,
-    connection::{PathId, StreamsState},
+    connection::{DatagramState, PathId, StreamsState},
 };
 
 /// Access to Steering Groups
 pub struct Groups<'a> {
     pub(super) steering: &'a mut Steering,
     pub(super) streams: &'a mut StreamsState,
-    // pub(super) datagrams: &'a mut DatagramState,
+    pub(super) datagrams: &'a mut DatagramState,
 }
 
 impl<'a> Groups<'a> {
@@ -46,6 +46,7 @@ impl<'a> Groups<'a> {
 
         // Keep the per-group stream queues index-aligned with the steering groups
         self.streams.register_group(id);
+        self.datagrams.register_group(id);
         id
     }
 
@@ -168,6 +169,16 @@ impl Steering {
             .enumerate()
             .filter(move |(_, g)| g.carries_on(path_id))
             .map(|(i, _)| i)
+    }
+
+    /// The carrying set of the group at `index`
+    ///
+    /// Empty when the group is suspended or `index` names no group.
+    pub(crate) fn carrying_set(&self, index: usize) -> &[PathId] {
+        self.groups
+            .get(index)
+            .map(|g| g.carrying())
+            .unwrap_or(&[])
     }
 
     /// Yield queued steering-group suspension and resumption transitions

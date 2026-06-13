@@ -6,17 +6,13 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
 use proto::{
     ClosePathError, ConnectionError, PathError, PathId, PathStats, PathStatusType,
     TransportErrorCode, congestion::Controller,
 };
 use tokio::sync::oneshot;
 
-use crate::{
-    SendDatagramError,
-    connection::{ConnectionRef, SendDatagram},
-};
+use crate::connection::ConnectionRef;
 
 /// Future produced by [`Connection::open_path`](crate::Connection::open_path)
 ///
@@ -204,72 +200,5 @@ impl Path {
         }
 
         close_rx.await.map_err(|_| ClosePathError::AlreadyClosed)?
-    }
-
-    /// Transmit `data` as an unreliable, unordered application datagram on this path.
-    ///
-    /// See [`Connection::send_datagram()`] for details.
-    ///
-    /// [`Connection::send_datagram()`]: crate::Connection::send_datagram
-    pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
-        let conn = &mut *self.conn.state.lock("path_send_datagram");
-        if let Some(ref x) = conn.error {
-            return Err(SendDatagramError::ConnectionLost(x.clone()));
-        }
-        use proto::SendDatagramError::*;
-        match conn.inner.datagrams().send_on_path(self.id, data, true) {
-            Ok(()) => {
-                conn.wake();
-                Ok(())
-            }
-            Err(e) => Err(match e {
-                Blocked(..) => unreachable!(),
-                UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
-                Disabled => SendDatagramError::Disabled,
-                TooLarge => SendDatagramError::TooLarge,
-                PathNotFound => SendDatagramError::PathNotFound,
-            }),
-        }
-    }
-
-    /// Transmit `data` as an unreliable, unordered application datagram on this path
-    ///
-    /// Unlike [`send_datagram()`], this method will wait for buffer space during congestion
-    /// conditions, which effectively prioritizes old datagrams over new datagrams.
-    ///
-    /// See [`Connection::send_datagram()`] for details.
-    ///
-    /// [`Connection::send_datagram()`]: Path::send_datagram
-    pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
-        SendDatagram::new(&self.conn, self.id, data)
-    }
-
-    /// Compute the maximum size of datagrams that may be passed to [`send_datagram()`] on this path.
-    ///
-    /// See [`Connection::max_datagram_size()`] for details.
-    ///
-    /// [`send_datagram()`]: Self::send_datagram
-    /// [`Connection::max_datagram_size()`]: crate::Connection::max_datagram_size
-    pub fn max_datagram_size(&self) -> Option<usize> {
-        self.conn
-            .state
-            .lock("max_datagram_size")
-            .inner
-            .datagrams()
-            .max_size(Some(self.id))
-    }
-
-    /// Bytes available in the outgoing datagram buffer
-    ///
-    /// When greater than zero, calling [`send_datagram()`](Self::send_datagram) with a datagram of
-    /// at most this size is guaranteed not to cause older datagrams to be dropped.
-    pub fn datagram_send_buffer_space(&self) -> Result<usize, ClosePathError> {
-        self.conn
-            .state
-            .lock("path_datagram_send_buffer_space")
-            .inner
-            .datagrams()
-            .send_path_buffer_space(self.id)
-            .ok_or_else(|| ClosePathError::AlreadyClosed)
     }
 }

@@ -176,7 +176,11 @@ impl<'a> Transmitter<'a> {
                 let mtu = path.current_mtu() as u64;
                 let is_ready = !path.congested && cwnd > in_flight + path.current_mtu() as u64;
                 let data = (self.conn.streams.pending_data(&self.conn.steering, path_id)
-                    + self.conn.datagrams.pending_data(path_id)) as u64;
+                    + self
+                        .conn
+                        .datagrams
+                        .pending_data(&self.conn.steering, path_id))
+                    as u64;
 
                 if !control_frames && data == 0 {
                     // If there are no control frames to prioritize, we only consider paths with pending data.
@@ -914,7 +918,11 @@ impl<'a> Transmitter<'a> {
                 && sendable_frames.other
                 && sendable_frames.path_exclusive
                 && builder.segment_size() == self.conn.path_data(path_id).current_mtu() as usize
-                && self.conn.datagrams.pending_data(path_id) == 0),
+                && self
+                    .conn
+                    .datagrams
+                    .pending_data(&self.conn.steering, path_id)
+                    == 0),
             "SendableFrames was {sendable_frames:?}, but only ACKs have been written"
         );
 
@@ -1236,7 +1244,11 @@ impl<'a> Transmitter<'a> {
             && builder.frame_space_remaining() > frame::Datagram::SIZE_BOUND
             && epoch == Epoch::Data
         {
-            match self.conn.datagrams.write(path_id, builder, &mut stats) {
+            match self
+                .conn
+                .datagrams
+                .write(builder, &self.conn.steering, path_id, &mut stats)
+            {
                 true => {
                     sent_datagrams = true;
                 }
@@ -1614,11 +1626,11 @@ impl<'a> Transmitter<'a> {
                 .can_send_stream_data(&self.conn.steering, path_id)
             || self
                 .conn
-                .datagrams
-                .outgoing
-                .get(path_id)
-                .and_then(|q| q.queue.front())
-                .is_some_and(|x| x.size(true) <= max_size);
+                .steering
+                .carrying_groups(path_id)
+                .filter_map(|gi| self.conn.datagrams.outgoing.get(gi))
+                .filter_map(|q| q.queue.front())
+                .any(|x| x.size(true) <= max_size);
 
         SendableFrames {
             acks: false,

@@ -1310,7 +1310,7 @@ fn zero_rtt() {
 }
 
 #[test]
-fn datagram_send_on_path() {
+fn datagram_send_on_group() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
@@ -1325,6 +1325,12 @@ fn datagram_send_on_path() {
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
     while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // A group pinned to the second path confines its datagrams to that path
+    let group = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(path_id, 0u8)]);
 
     const DATA: &[u8] = b"datagram on second path";
 
@@ -1342,7 +1348,7 @@ fn datagram_send_on_path() {
         .received_packets;
 
     pair.client_datagrams(client_ch)
-        .send_on_path(path_id, DATA.into(), false)
+        .send_on_group(group, DATA.into(), false)
         .unwrap();
     pair.drive();
 
@@ -1370,11 +1376,14 @@ fn datagram_send_on_path() {
             > rx_path_before
     );
 
-    // Sending on a non-existent path must fail
+    // Sending on a group that was never created must fail
     assert_matches!(
-        pair.client_datagrams(client_ch)
-            .send_on_path(PathId(0xFF), b"nope".as_ref().into(), false),
-        Err(SendDatagramError::PathNotFound)
+        pair.client_datagrams(client_ch).send_on_group(
+            GroupId(0xFF),
+            b"nope".as_ref().into(),
+            false
+        ),
+        Err(SendDatagramError::UnknownGroup)
     );
 }
 

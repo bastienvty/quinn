@@ -489,8 +489,9 @@ impl Connection {
     /// Previously queued datagrams which are still unsent may be discarded to make space for this
     /// datagram, in order of oldest to newest.
     ///
-    /// For multipath connections, use [`Path::send_datagram`](crate::Path::send_datagram) to
-    /// target a specific path.
+    /// The datagram is queued on the default steering group, whose candidate set is every path
+    /// of the connection. Use [`SteeringGroup::send_datagram`](crate::SteeringGroup::send_datagram)
+    /// to confine it to a steering group.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
         let conn = &mut *self.0.state.lock("send_datagram");
         if let Some(ref x) = conn.error {
@@ -507,24 +508,24 @@ impl Connection {
                 UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
                 Disabled => SendDatagramError::Disabled,
                 TooLarge => SendDatagramError::TooLarge,
-                PathNotFound => SendDatagramError::PathNotFound,
+                UnknownGroup => SendDatagramError::UnknownGroup,
             }),
         }
     }
 
-    /// Transmit `data` as an unreliable, unordered application datagram on the initial path
+    /// Transmit `data` as an unreliable, unordered application datagram on the default group
     ///
     /// Unlike [`send_datagram()`], this method will wait for buffer space during congestion
     /// conditions, which effectively prioritizes old datagrams over new datagrams.
     ///
     /// See [`send_datagram()`] for details.
     ///
-    /// For multipath connections, use [`Path::send_datagram_wait`](crate::Path::send_datagram_wait)
-    /// to target a specific path.
+    /// Use [`SteeringGroup::send_datagram_wait`](crate::SteeringGroup::send_datagram_wait) to
+    /// confine the datagram to a steering group.
     ///
     /// [`send_datagram()`]: Connection::send_datagram
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
-        SendDatagram::new(&self.0, PathId::INITIAL, data)
+        SendDatagram::new(&self.0, GroupId::DEFAULT, data)
     }
 
     /// Open a new network path to `remote` from `local`
@@ -1176,10 +1177,10 @@ impl Future for ReadDatagram<'_> {
 }
 
 pin_project! {
-    /// Future produced by [`Connection::send_datagram_wait`] or [`Path::send_datagram_wait`](crate::Path::send_datagram_wait)
+    /// Future produced by [`Connection::send_datagram_wait`] or [`SteeringGroup::send_datagram_wait`](crate::SteeringGroup::send_datagram_wait)
     pub struct SendDatagram<'a> {
         conn: &'a ConnectionRef,
-        path_id: PathId,
+        group: GroupId,
         data: Option<Bytes>,
         #[pin]
         notify: Notified<'a>,
@@ -1187,10 +1188,10 @@ pin_project! {
 }
 
 impl<'a> SendDatagram<'a> {
-    pub(crate) fn new(conn: &'a ConnectionRef, path_id: PathId, data: Bytes) -> Self {
+    pub(crate) fn new(conn: &'a ConnectionRef, group: GroupId, data: Bytes) -> Self {
         Self {
             conn,
-            path_id,
+            group,
             data: Some(data),
             notify: conn.shared.datagrams_unblocked.notified(),
         }
@@ -1209,7 +1210,7 @@ impl Future for SendDatagram<'_> {
         match state
             .inner
             .datagrams()
-            .send_on_path(*this.path_id, this.data.take().unwrap(), false)
+            .send_on_group(*this.group, this.data.take().unwrap(), false)
         {
             Ok(()) => {
                 state.wake();
@@ -1231,7 +1232,7 @@ impl Future for SendDatagram<'_> {
                 UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
                 Disabled => SendDatagramError::Disabled,
                 TooLarge => SendDatagramError::TooLarge,
-                PathNotFound => SendDatagramError::PathNotFound,
+                UnknownGroup => SendDatagramError::UnknownGroup,
             })),
         }
     }
@@ -2036,9 +2037,9 @@ pub enum SendDatagramError {
     /// The connection was lost
     #[error("connection lost")]
     ConnectionLost(#[from] ConnectionError),
-    /// The path specified does not exist or is not active yet
-    #[error("path not found")]
-    PathNotFound,
+    /// The steering group specified was never created on this connection
+    #[error("unknown steering group")]
+    UnknownGroup,
 }
 
 /// The maximum amount of datagrams which will be produced in a single `drive_transmit` call

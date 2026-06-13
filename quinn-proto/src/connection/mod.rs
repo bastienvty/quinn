@@ -470,11 +470,6 @@ impl Connection {
                 path.pns_mut(Epoch::Data).dedup.insert(pn);
             }
 
-            // Ensure a datagram outgoing queue exists for the new path
-            if self.datagrams.outgoing.get(path_id).is_none() {
-                self.datagrams.outgoing.insert(path_id, Default::default());
-            }
-
             self.steering.new_path(path_id);
 
             self.timers.set(
@@ -606,6 +601,7 @@ impl Connection {
         Groups {
             steering: &mut self.steering,
             streams: &mut self.streams,
+            datagrams: &mut self.datagrams,
         }
     }
 
@@ -870,16 +866,31 @@ impl Connection {
                             }
                         }
                         PathTimer::BlackHoleDetection => {
-                            let max_datagram_size = self.datagrams().max_size(Some(path_id));
+                            let mut shrank = false;
                             if let Some(path) = self.paths.get_mut(path_id) {
                                 if let Some(active) = path.data.active_mut() {
                                     if active.mtud.confirm_black_hole(now) {
                                         active.congestion.on_mtu_update(active.mtud.current_mtu());
-                                        if let Some(max_datagram_size) = max_datagram_size {
-                                            self.datagrams
-                                                .drop_oversized(path_id, max_datagram_size);
-                                        }
                                         path.stats.black_holes_detected += 1;
+                                        shrank = true;
+                                    }
+                                }
+                            }
+                            if shrank {
+                                // The path's MTU just shrank. For each group carrying on it, drop
+                                // the datagrams that now fit none of the group's carrying paths,
+                                // so a too-big head can't block the group's queue.
+                                let groups: Vec<usize> =
+                                    self.steering.carrying_groups(path_id).collect();
+                                for gi in groups {
+                                    let carrying = self.steering.carrying_set(gi).to_vec();
+                                    let limit = carrying
+                                        .into_iter()
+                                        .filter_map(|p| self.datagrams().max_size(Some(p)))
+                                        .max();
+                                    if let Some(limit) = limit {
+                                        self.datagrams
+                                            .drop_oversized_in_group(GroupId(gi as u32), limit);
                                     }
                                 }
                             }
@@ -983,12 +994,7 @@ impl Connection {
 
     /// Returns connection statistics
     pub fn stats(&mut self) -> ConnectionStats {
-        self.stats.queued_datagrams = self
-            .datagrams
-            .outgoing
-            .values()
-            .map(|q| q.queue.len())
-            .sum();
+        self.stats.queued_datagrams = self.datagrams.outgoing.iter().map(|q| q.queue.len()).sum();
         self.stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
 
         (self.stats.queued_streams, self.stats.queued_streams_bytes) =
@@ -2166,9 +2172,13 @@ impl Connection {
         self.endpoint_events
             .push_back(EndpointEventInner::ClosePath(path_id));
 
-        self.datagrams.outgoing.remove(path_id);
         let emptied = self.steering.remove_path(path_id);
         self.streams.stop_members_of(&emptied);
+        // A group left without any candidate can never transmit again, so drop its queued
+        // datagrams to reclaim their buffer space
+        for group in &emptied {
+            self.datagrams.discard_group(*group);
+        }
         self.paths.remove(path_id);
     }
 
@@ -4138,7 +4148,6 @@ impl Connection {
             trace!(local_max_path_id = %self.local_max_path_id, rem_max_path_id = %self.rem_max_path_id, "negotiated multipath parameters");
 
             self.paths.promote(self.local_max_path_id);
-            self.datagrams.outgoing.promote(self.local_max_path_id);
         }
 
         if let Some(token) = params.stateless_reset_token {

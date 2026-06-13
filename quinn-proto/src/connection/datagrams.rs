@@ -4,7 +4,7 @@ use bytes::Bytes;
 use thiserror::Error;
 use tracing::{debug, trace};
 
-use super::{Connection, PacketBuilder, PathId, PathMap};
+use super::{Connection, GroupId, PacketBuilder, PathId, Steering};
 use crate::{
     FrameStats, TransportError,
     frame::{Datagram, FrameStruct},
@@ -13,7 +13,6 @@ use crate::{
 /// API to control datagram traffic
 pub struct Datagrams<'a> {
     pub(super) conn: &'a mut Connection,
-    // pub(super) groups: &'a mut Groups, // TODO(@bastienvty): steering groups at connection level
 }
 
 impl Datagrams<'_> {
@@ -27,61 +26,57 @@ impl Datagrams<'_> {
     ///
     /// Returns `Err` iff a `len`-byte datagram cannot currently be sent.
     ///
-    /// When multipath is enabled, the datagram is queued on the initial path. Use
-    /// [`send_on_path`](Self::send_on_path) to target a specific path.
+    /// The datagram is queued on [`GroupId::DEFAULT`], whose candidate set is every path of the
+    /// connection. Use [`send_on_group`](Self::send_on_group) to confine it to a steering group.
     pub fn send(&mut self, data: Bytes, drop: bool) -> Result<(), SendDatagramError> {
-        self.send_on_path(PathId::INITIAL, data, drop)
+        self.send_on_group(GroupId::DEFAULT, data, drop)
     }
 
-    /// Queue an unreliable, unordered datagram for transmission on a specific path
+    /// Queue an unreliable, unordered datagram for transmission via a steering group
     ///
-    /// Like [`send`](Self::send), but the datagram will only be sent on the specified `path_id`.
-    /// Returns [`SendDatagramError::PathNotFound`] if the path does not exist.
-    pub fn send_on_path(
+    /// Like [`send`](Self::send), but the datagram is queued on `group` and transmitted on
+    /// whichever of the group's carrying paths can carry it. Returns
+    /// [`SendDatagramError::UnknownGroup`] if the group was never created on this connection.
+    pub fn send_on_group(
         &mut self,
-        path_id: PathId,
+        group: GroupId,
         data: Bytes,
         drop: bool,
     ) -> Result<(), SendDatagramError> {
         if self.conn.config.datagram_receive_buffer_size.is_none() {
             return Err(SendDatagramError::Disabled);
         }
-        if self.conn.datagrams.outgoing.get(path_id).is_none() {
-            return Err(SendDatagramError::PathNotFound);
+        if self.conn.datagrams.outgoing.get(group.0 as usize).is_none() {
+            return Err(SendDatagramError::UnknownGroup);
         }
-        let size = self
-            .conn
-            .path_ref(path_id)
-            .ok_or(SendDatagramError::PathNotFound)?
-            .config
-            .datagram_send_buffer_size;
+        // The carrying path is only known at transmission, so size against the connection's
+        // most generous MTU. A datagram too big for the path that ends up sending it is left
+        // for a larger carrying path, or dropped on an MTU reduction.
+        // TODO(@bastienvty): maybe get the carrying sets and get the value from the path's max?
         let max = self
-            .max_size(Some(path_id))
+            .max_size(None)
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         if data.len() > max {
             return Err(SendDatagramError::TooLarge);
         }
-        let outgoing = self.conn.datagrams.outgoing.get_mut(path_id).unwrap();
+        let limit = self.conn.config.datagram_send_buffer_size;
+        let outgoing = self
+            .conn
+            .datagrams
+            .outgoing
+            .get_mut(group.0 as usize)
+            .unwrap();
         if drop {
-            // TODO(@bastienvty): if this path's queue empties while the connection-wide
-            // total is still over cap (because other paths have data), we fall through
-            // and enqueue anyway, briefly exceeding the cap by one datagram. Fixing this
-            // needs a cross-path drop policy (e.g. oldest-first across all queues).
-            while !outgoing.queue.is_empty()
-                && (outgoing.total > size
-                    || self.conn.datagrams.outgoing_total
-                        > self.conn.config.datagram_send_buffer_size)
-            {
+            // Eviction is within this group's queue, oldest first. A cross-group policy that
+            // reclaims from other groups when this one is already small is future work.
+            while !outgoing.queue.is_empty() && self.conn.datagrams.outgoing_total > limit {
                 let prev = outgoing
                     .pop_front()
                     .expect("datagrams.outgoing_total desynchronized");
                 trace!(len = prev.data.len(), "dropping outgoing datagram");
                 self.conn.datagrams.outgoing_total -= prev.data.len();
             }
-        } else if outgoing.total + data.len() > size
-            || self.conn.datagrams.outgoing_total + data.len()
-                > self.conn.config.datagram_send_buffer_size
-        {
+        } else if self.conn.datagrams.outgoing_total + data.len() > limit {
             self.conn.datagrams.send_blocked = true;
             return Err(SendDatagramError::Blocked(data));
         }
@@ -135,41 +130,21 @@ impl Datagrams<'_> {
             .datagram_send_buffer_size
             .saturating_sub(self.conn.datagrams.outgoing_total)
     }
-
-    /// Bytes available in the outgoing datagram buffer for a specific path
-    ///
-    /// When greater than zero, [`send_on_path`](Self::send_on_path)ing a datagram of at most this
-    /// size on the specified path is guaranteed not to cause older datagrams on that path to be
-    /// dropped. Returns `None` if the path does not exist or is not yet active.
-    pub fn send_path_buffer_space(&self, path_id: PathId) -> Option<usize> {
-        let path = self.conn.path_ref(path_id)?;
-        let queue = self.conn.datagrams.outgoing.get(path_id)?;
-        Some(
-            path.config
-                .datagram_send_buffer_size
-                .saturating_sub(queue.total),
-        )
-    }
 }
 
-/// Per-path outgoing datagram queue
+/// A steering group's outgoing datagram queue
 ///
-/// Tracks both the queue of datagrams and the total byte count for the path,
+/// Tracks both the queue of datagrams and the total byte count for the group,
 /// ensuring consistent bookkeeping when datagrams are enqueued, dequeued, or dropped.
 #[derive(Default)]
 pub(super) struct OutgoingDatagram {
-    /// Queued datagrams awaiting transmission on this path
+    /// Queued datagrams awaiting transmission on one of the group's carrying paths
     pub(super) queue: VecDeque<Datagram>,
     /// Total bytes of datagram payloads in `queue`
     total: usize,
 }
 
 impl OutgoingDatagram {
-    fn push_front(&mut self, datagram: Datagram) {
-        self.total += datagram.data.len();
-        self.queue.push_front(datagram);
-    }
-
     fn push_back(&mut self, datagram: Datagram) {
         self.total += datagram.data.len();
         self.queue.push_back(datagram);
@@ -194,19 +169,33 @@ impl OutgoingDatagram {
 }
 
 /// Internal state tracking incoming and outgoing datagrams
-#[derive(Default)]
 pub(super) struct DatagramState {
     /// Number of bytes of datagrams that have been received by the local transport but not
     /// delivered to the application
     pub(super) recv_buffered: usize,
     /// Datagrams received from the peer, awaiting application consumption
     pub(super) incoming: VecDeque<Datagram>,
-    /// Per-path outgoing datagram queues
-    pub(super) outgoing: PathMap<OutgoingDatagram>,
-    /// Total bytes across all per-path outgoing queues, used for global buffer accounting
+    /// Per-group outgoing datagram queues, indexed by [`GroupId`]
+    ///
+    /// The datagram column of the connection's steering groups, kept index-aligned with group
+    /// creation by [`Self::register_group`]. Entry 0 is always [`GroupId::DEFAULT`].
+    pub(super) outgoing: Vec<OutgoingDatagram>,
+    /// Total bytes across all per-group outgoing queues, used for global buffer accounting
     pub(super) outgoing_total: usize,
     /// Whether a send was blocked due to buffer pressure (triggers [`Event::DatagramsUnblocked`])
     pub(super) send_blocked: bool,
+}
+
+impl Default for DatagramState {
+    fn default() -> Self {
+        Self {
+            recv_buffered: 0,
+            incoming: VecDeque::new(),
+            outgoing: vec![OutgoingDatagram::default()],
+            outgoing_total: 0,
+            send_blocked: false,
+        }
+    }
 }
 
 impl DatagramState {
@@ -239,12 +228,14 @@ impl DatagramState {
         Ok(was_empty)
     }
 
-    /// Discard outgoing datagrams with a payload larger than `max_payload` bytes
+    /// Discard a group's outgoing datagrams with a payload larger than `max_payload` bytes
     ///
-    /// Used to ensure that reductions in MTU don't get us stuck in a state where we have a datagram
-    /// queued but can't send it.
-    pub(super) fn drop_oversized(&mut self, path_id: PathId, max_payload: usize) {
-        let Some(queue) = self.outgoing.get_mut(path_id) else {
+    /// Called when a carrying path's MTU shrinks, with `max_payload` the largest payload any of
+    /// the group's carrying paths can still send. A datagram exceeding it fits no carrying path
+    /// and would otherwise block the group's queue, so it is dropped. `group` is a [`GroupId`]
+    /// index.
+    pub(super) fn drop_oversized_in_group(&mut self, group: GroupId, max_payload: usize) {
+        let Some(queue) = self.outgoing.get_mut(group.0 as usize) else {
             return;
         };
         let before = queue.total;
@@ -263,30 +254,43 @@ impl DatagramState {
         self.outgoing_total -= before - queue.total;
     }
 
+    /// Drop every queued datagram of a group, reclaiming its buffer space
+    ///
+    /// Called when a group loses its last candidate path: its datagrams can never be
+    /// transmitted, so they are discarded like the per-path queue was on path abandonment.
+    pub(super) fn discard_group(&mut self, group: GroupId) {
+        let Some(queue) = self.outgoing.get_mut(group.0 as usize) else {
+            return;
+        };
+        self.outgoing_total -= queue.total;
+        queue.queue.clear();
+        queue.total = 0;
+    }
+
     /// Attempt to write a datagram frame into `buf`, consuming it from `self.outgoing`
     ///
     /// Returns whether a frame was written. At most `max_size` bytes will be written, including
     /// framing.
     pub(super) fn write(
         &mut self,
-        path_id: PathId,
         builder: &mut PacketBuilder,
+        steering: &Steering,
+        path_id: PathId,
         stats: &mut FrameStats,
     ) -> bool {
-        let Some(queue) = self.outgoing.get_mut(path_id) else {
-            return false;
-        };
-        let Some(datagram) = queue.pop_front() else {
-            return false;
-        };
-
-        if builder.frame_space_remaining() < datagram.size(true) {
+        let space = builder.frame_space_remaining();
+        let Some(gi) = steering.carrying_groups(path_id).find(|&gi| {
+            self.outgoing
+                .get(gi)
+                .and_then(|q| q.queue.front())
+                .is_some_and(|d| d.size(true) <= space)
+        }) else {
             // Future work: we could be more clever about cramming small datagrams into
             // mostly-full packets when a larger one is queued first
-            queue.push_front(datagram);
-            return false;
-        }
+            return false; // no carrying group has a fitting head
+        };
 
+        let datagram = self.outgoing[gi].pop_front().unwrap();
         self.outgoing_total -= datagram.data.len();
         builder.write_frame(datagram, stats);
         true
@@ -298,12 +302,21 @@ impl DatagramState {
         Some(x)
     }
 
-    /// Total bytes of datagram payload queued for the given path
-    pub(super) fn pending_data(&self, path_id: PathId) -> usize {
-        self.outgoing
-            .get(path_id)
+    pub(crate) fn register_group(&mut self, group: GroupId) {
+        let index = group.0 as usize;
+        if index >= self.outgoing.len() {
+            self.outgoing
+                .resize_with(index + 1, OutgoingDatagram::default);
+        }
+    }
+
+    /// Total bytes of datagram payload queued for the groups carrying on `path_id`
+    pub(super) fn pending_data(&self, steering: &Steering, path_id: PathId) -> usize {
+        steering
+            .carrying_groups(path_id)
+            .filter_map(|gi| self.outgoing.get(gi))
             .map(|q| q.total)
-            .unwrap_or_default()
+            .sum()
     }
 }
 
@@ -325,7 +338,7 @@ pub enum SendDatagramError {
     /// Send would block
     #[error("datagram send blocked")]
     Blocked(Bytes),
-    /// The path specified by the caller does not exist or is not currently active
-    #[error("path not found")]
-    PathNotFound,
+    /// The steering group specified by the caller was never created on this connection
+    #[error("unknown steering group")]
+    UnknownGroup,
 }

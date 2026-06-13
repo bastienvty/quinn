@@ -1,6 +1,7 @@
+use bytes::Bytes;
 use proto::{GroupError, GroupId, IntoPathId};
 
-use crate::connection::ConnectionRef;
+use crate::connection::{ConnectionRef, SendDatagram, SendDatagramError};
 
 /// A steering group of a connection
 ///
@@ -76,5 +77,41 @@ impl SteeringGroup {
         // The new ranking may move queued data onto a path that was idle until now
         state.wake();
         Ok(())
+    }
+
+    /// Transmit `data` as an unreliable, unordered datagram via this group
+    ///
+    /// The datagram is sent on whichever of the group's carrying paths can carry it.
+    /// Previously queued datagrams which are still unsent may be discarded to make space for
+    /// this one, in order of oldest to newest. See [`Connection::send_datagram`] for details.
+    ///
+    /// [`Connection::send_datagram`]: crate::Connection::send_datagram
+    pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
+        let mut state = self.conn.state.lock("group_send_datagram");
+        if let Some(ref e) = state.error {
+            return Err(SendDatagramError::ConnectionLost(e.clone()));
+        }
+        use proto::SendDatagramError::*;
+        match state.inner.datagrams().send_on_group(self.id, data, true) {
+            Ok(()) => {
+                state.wake();
+                Ok(())
+            }
+            Err(e) => Err(match e {
+                Blocked(..) => unreachable!(),
+                UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
+                Disabled => SendDatagramError::Disabled,
+                TooLarge => SendDatagramError::TooLarge,
+                UnknownGroup => SendDatagramError::UnknownGroup,
+            }),
+        }
+    }
+
+    /// Transmit `data` as an unreliable, unordered datagram via this group
+    ///
+    /// Unlike [`send_datagram`](Self::send_datagram), this waits for buffer space during
+    /// congestion, which effectively prioritizes old datagrams over new datagrams.
+    pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
+        SendDatagram::new(&self.conn, self.id, data)
     }
 }
