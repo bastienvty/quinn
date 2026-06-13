@@ -1387,6 +1387,65 @@ fn datagram_send_on_group() {
     );
 }
 
+/// Two groups carrying on the same path are served round-robin, not drained one at a time
+#[test]
+fn datagram_round_robin_across_groups() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // Open and validate a second path
+    let path_id = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Two groups both pinned to the same path: their carrying sets are identical, so they
+    // compete for the same transmissions and must share the path fairly.
+    let group_a = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(path_id, 0u8)]);
+    let group_b = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(path_id, 0u8)]);
+
+    // Queue three datagrams in each group, tagged by group so the receiver can tell them apart
+    for i in 0..3 {
+        pair.client_datagrams(client_ch)
+            .send_on_group(group_a, Bytes::from(format!("A{i}")), false)
+            .unwrap();
+        pair.client_datagrams(client_ch)
+            .send_on_group(group_b, Bytes::from(format!("B{i}")), false)
+            .unwrap();
+    }
+    pair.drive();
+
+    // Collect the received datagrams in transmission order
+    let mut tags = Vec::new();
+    while let Some(d) = pair.server_datagrams(server_ch).recv() {
+        tags.push(d[0]);
+    }
+
+    assert_eq!(tags.len(), 6, "all datagrams should arrive");
+    // Round-robin interleaves the two groups, so no two consecutive datagrams share a tag.
+    // Without fairness the lower group would drain first, yielding AAA BBB.
+    assert!(
+        tags.windows(2).all(|w| w[0] != w[1]),
+        "datagrams from the two groups should interleave, got {:?}",
+        tags.iter().map(|b| *b as char).collect::<Vec<_>>()
+    );
+    // Each group still contributed all three of its datagrams
+    assert_eq!(tags.iter().filter(|&&t| t == b'A').count(), 3);
+    assert_eq!(tags.iter().filter(|&&t| t == b'B').count(), 3);
+}
+
 #[test]
 fn per_path_idle_timeout() {
     let _guard = subscribe();

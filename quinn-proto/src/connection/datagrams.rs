@@ -184,6 +184,16 @@ pub(super) struct DatagramState {
     pub(super) outgoing_total: usize,
     /// Whether a send was blocked due to buffer pressure (triggers [`Event::DatagramsUnblocked`])
     pub(super) send_blocked: bool,
+    /// The [`GroupId`] index last served by [`Self::write`], for round-robin selection among the
+    /// groups sharing a transmitting path
+    ///
+    /// The next write prefers the lowest carrying group with an index greater than this, wrapping
+    /// to the lowest when none qualifies. Initialized past every index so the first write picks
+    /// the lowest carrying group.
+    // Future work if needed: Per-connection, not per-path: with ~one datagram per packet, another
+    // path can keep resetting it past a group and starve that group's peers on a path. Fairness only.
+    // Per-path cursor fixes it.
+    rr_cursor: u32,
 }
 
 impl Default for DatagramState {
@@ -194,6 +204,7 @@ impl Default for DatagramState {
             outgoing: vec![OutgoingDatagram::default()],
             outgoing_total: 0,
             send_blocked: false,
+            rr_cursor: u32::MAX,
         }
     }
 }
@@ -279,17 +290,36 @@ impl DatagramState {
         stats: &mut FrameStats,
     ) -> bool {
         let space = builder.frame_space_remaining();
-        let Some(gi) = steering.carrying_groups(path_id).find(|&gi| {
-            self.outgoing
+
+        // Round-robin among the groups carrying on this path whose head datagram fits the
+        // remaining frame space, so no single group monopolizes the path. Candidates come in
+        // ascending index order: take the first one past the cursor, else wrap to the lowest.
+        // A datagram too big for this path fits no fitting head here and is left for a sibling
+        // carrying path.
+        // Future work: cram a small datagram from one group behind a too-big head in another,
+        // rather than ending the packet.
+        let mut wrap = None; // lowest fitting group
+        let mut next = None; // first fitting group after last
+        for gi in steering.carrying_groups(path_id) {
+            let fits = self
+                .outgoing
                 .get(gi)
                 .and_then(|q| q.queue.front())
-                .is_some_and(|d| d.size(true) <= space)
-        }) else {
-            // Future work: we could be more clever about cramming small datagrams into
-            // mostly-full packets when a larger one is queued first
+                .is_some_and(|d| d.size(true) <= space);
+            if !fits {
+                continue;
+            }
+            wrap.get_or_insert(gi);
+            if gi as u32 > self.rr_cursor {
+                next = Some(gi);
+                break;
+            }
+        }
+        let Some(gi) = next.or(wrap) else {
             return false; // no carrying group has a fitting head
         };
 
+        self.rr_cursor = gi as u32;
         let datagram = self.outgoing[gi].pop_front().unwrap();
         self.outgoing_total -= datagram.data.len();
         builder.write_frame(datagram, stats);
