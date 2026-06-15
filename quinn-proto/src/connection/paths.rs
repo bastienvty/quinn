@@ -12,7 +12,7 @@ use thiserror::Error;
 use tracing::trace;
 
 use super::{
-    ConnectionError, PathStats, RateSampler, Side, delivery_rate,
+    ArrayRangeSet, ConnectionError, PathStats, RateSampler, Side, delivery_rate,
     mtud::MtuDiscovery,
     pacing::Pacer,
     spaces::{PacketNumberSpace, PacketSpace, SentPacket},
@@ -39,7 +39,6 @@ use crate::connection::cid_state::CidState;
 /// Obtained from [`Connection::path`], which fails while the path is not, or is no
 /// longer, active. A `Path` is proof that the path is active for as long as it is held:
 /// it borrows the connection exclusively, so the path cannot be invalidated under it.
-/// This is what makes its methods infallible.
 ///
 /// [`Connection::path`]: crate::Connection::path
 pub struct Path<'a> {
@@ -1414,6 +1413,44 @@ impl PathStatusType {
     }
 }
 
+/// The set of abandoned paths.
+///
+/// Implementation based on ArrayRangeSet to share more code. The memory space is
+/// proportional to the number of concurrently open paths allowed. So does not grow
+/// unbounded.
+#[derive(Debug, Default)]
+pub(super) struct AbandonedPaths(ArrayRangeSet<ABANDONED_PATH_INLINE_RANGES, u32>);
+
+/// Size of the stack-allocated array in the [`ArrayRangeSet`].
+///
+/// A range is 2 u32's, so this is 16 * (4 + 4) = 128 bytes. A good size for inline data,
+/// with plenty of ranges for common multipath use.
+const ABANDONED_PATH_INLINE_RANGES: usize = 16;
+
+impl AbandonedPaths {
+    /// The number of abandoned paths.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> u32 {
+        self.0.elts_count()
+    }
+
+    /// The largest abandoned path.
+    #[cfg(test)]
+    pub(super) fn max(&self) -> Option<PathId> {
+        self.0.max().map(PathId)
+    }
+
+    /// Whether the path is already abandoned.
+    pub(super) fn contains(&self, val: &PathId) -> bool {
+        self.0.contains(val.0)
+    }
+
+    /// Adds another abandoned path.
+    pub(super) fn insert(&mut self, val: PathId) {
+        self.0.insert_one(val.0);
+    }
+}
+
 /// Application events about paths
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum PathEvent {
@@ -1586,4 +1623,37 @@ pub enum ClosePathError {
     /// This is the last path, which can not be abandoned
     #[error("last path")]
     LastPath,
+}
+
+#[test]
+fn abandoned_paths() {
+    let mut t = AbandonedPaths::default();
+
+    t.insert(PathId(0));
+    t.insert(PathId(1));
+    assert_eq!(t.len(), 2);
+    assert_eq!(t.0.len(), 1); // 2 elements compacted into one range
+    assert!(t.contains(&PathId(0)));
+    assert!(t.contains(&PathId(1)));
+    assert!(!t.contains(&PathId(2)));
+    assert!(!t.contains(&PathId(3)));
+    assert_eq!(t.max(), Some(PathId(1)));
+
+    t.insert(PathId(3));
+    assert_eq!(t.len(), 3);
+    assert_eq!(t.0.len(), 2); // 3 elements compacted into 2 ranges
+    assert!(t.contains(&PathId(0)));
+    assert!(t.contains(&PathId(1)));
+    assert!(!t.contains(&PathId(2)));
+    assert!(t.contains(&PathId(3)));
+    assert_eq!(t.max(), Some(PathId(3)));
+
+    t.insert(PathId(2));
+    assert_eq!(t.len(), 4);
+    assert_eq!(t.0.len(), 1); // 4 elements compacted into 1 range
+    assert!(t.contains(&PathId(0)));
+    assert!(t.contains(&PathId(1)));
+    assert!(t.contains(&PathId(2)));
+    assert!(t.contains(&PathId(3)));
+    assert_eq!(t.max(), Some(PathId(3)));
 }

@@ -1,5 +1,6 @@
 use std::fmt;
-use std::ops::Range;
+use std::iter::Sum;
+use std::ops::{Add, Range, Sub};
 
 use tinyvec::TinyVec;
 
@@ -17,10 +18,16 @@ use tinyvec::TinyVec;
 /// `ArrayRangeSet` is especially useful for tracking ACK ranges where the amount
 /// of ranges is usually very low (since ACK numbers are in consecutive fashion
 /// unless reordering or packet loss occur).
+///
+/// It is generic over:
+/// - `N`: the number of ranges stored inline before spilling to the heap.
+/// - `T`: the element type (e.g. `u64` for ACK ranges, `u32` for path ids).
 #[derive(Default, Eq, PartialEq)]
-pub(crate) struct ArrayRangeSet(TinyVec<[Range<u64>; ARRAY_RANGE_SET_INLINE_CAPACITY]>);
+pub(crate) struct ArrayRangeSet<const N: usize = ARRAY_RANGE_SET_INLINE_CAPACITY, T: Default = u64>(
+    TinyVec<[Range<T>; N]>,
+);
 
-impl fmt::Debug for ArrayRangeSet {
+impl<const N: usize, T: fmt::Debug + Default> fmt::Debug for ArrayRangeSet<N, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.0.iter()).finish()
     }
@@ -29,14 +36,16 @@ impl fmt::Debug for ArrayRangeSet {
 /// The capacity of elements directly stored in [`ArrayRangeSet`]
 ///
 /// An inline capacity of 2 is chosen to keep `SentFrame` below 128 bytes.
+/// Call sites that need a different bound (e.g. abandoned paths) pass an
+/// explicit `N` instead of relying on this default.
 const ARRAY_RANGE_SET_INLINE_CAPACITY: usize = 2;
 
-impl Clone for ArrayRangeSet {
+impl<const N: usize, T: Default + Clone> Clone for ArrayRangeSet<N, T> {
     fn clone(&self) -> Self {
         // tinyvec keeps the heap representation after clones.
         // We rather prefer the inline representation for clones if possible,
         // since clones (e.g. for storage in `SentFrames`) are rarely mutated
-        if self.0.is_inline() || self.0.len() > ARRAY_RANGE_SET_INLINE_CAPACITY {
+        if self.0.is_inline() || self.0.len() > N {
             return Self(self.0.clone());
         }
 
@@ -46,17 +55,24 @@ impl Clone for ArrayRangeSet {
     }
 }
 
-impl ArrayRangeSet {
+impl<const N: usize, T> ArrayRangeSet<N, T>
+where
+    T: Default
+        + Clone
+        + Copy
+        + PartialOrd
+        + Ord
+        + Add<T, Output = T>
+        + Sub<T, Output = T>
+        + Sum
+        + From<u32>,
+{
     pub(crate) fn new() -> Self {
         Default::default()
     }
 
-    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = Range<u64>> + '_ {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = Range<T>> + '_ {
         self.0.iter().cloned()
-    }
-
-    pub(crate) fn elts(&self) -> impl Iterator<Item = u64> + '_ {
-        self.iter().flatten()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -64,7 +80,12 @@ impl ArrayRangeSet {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn contains(&self, x: u64) -> bool {
+    pub(crate) fn elts_count(&self) -> T {
+        self.0.iter().map(|r| r.end - r.start).sum()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn contains(&self, x: T) -> bool {
         for range in self.0.iter() {
             if range.start > x {
                 // We only get here if there was no prior range that contained x
@@ -77,20 +98,29 @@ impl ArrayRangeSet {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn subtract(&mut self, other: &Self) {
-        // TODO: This can potentially be made more efficient, since the we know
-        // individual ranges are not overlapping, and the next range must start
-        // after the last one finished
-        for range in &other.0 {
-            self.remove(range.clone());
-        }
+    pub(crate) fn iter_range(&self, range: Range<T>) -> impl Iterator<Item = Range<T>> + '_ {
+        self.iter().filter_map(move |r| {
+            if r.end > range.start && r.start < range.end {
+                Some(r.start.max(range.start)..r.end.min(range.end))
+            } else {
+                None
+            }
+        })
     }
 
-    pub(crate) fn insert_one(&mut self, x: u64) -> bool {
-        self.insert(x..x + 1)
+    pub(crate) fn insert_one(&mut self, x: T) -> bool {
+        // Encodes the single value `x` as the half-open range `x..x + 1`.
+        //
+        // Precondition: `x` must not be `T::MAX`. Otherwise `x + 1` overflows:
+        // in debug builds this panics, in release it wraps to an empty range
+        // which `insert` then silently drops, losing the value. All current
+        // callers use small path/packet ids that are far from the type maximum.
+        // There is no stable std trait to bound `T` by its maximum, so this is
+        // a documented precondition rather than a runtime check.
+        self.insert(x..x + T::from(1))
     }
 
-    pub(crate) fn insert(&mut self, x: Range<u64>) -> bool {
+    pub(crate) fn insert(&mut self, x: Range<T>) -> bool {
         let mut result = false;
 
         if x.is_empty() {
@@ -152,7 +182,7 @@ impl ArrayRangeSet {
         true
     }
 
-    pub(crate) fn remove(&mut self, x: Range<u64>) -> bool {
+    pub(crate) fn remove(&mut self, x: Range<T>) -> bool {
         let mut result = false;
 
         if x.is_empty() {
@@ -200,7 +230,7 @@ impl ArrayRangeSet {
         self.0.is_empty()
     }
 
-    pub(crate) fn pop_min(&mut self) -> Option<Range<u64>> {
+    pub(crate) fn pop_min(&mut self) -> Option<Range<T>> {
         if !self.0.is_empty() {
             Some(self.0.remove(0))
         } else {
@@ -209,11 +239,26 @@ impl ArrayRangeSet {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn min(&self) -> Option<u64> {
+    pub(crate) fn min(&self) -> Option<T> {
         self.iter().next().map(|x| x.start)
     }
 
-    pub(crate) fn max(&self) -> Option<u64> {
-        self.iter().next_back().map(|x| x.end - 1)
+    pub(crate) fn max(&self) -> Option<T> {
+        self.iter().next_back().map(|x| x.end - T::from(1))
+    }
+}
+
+/// Functions which need `Range<T>` to implement [`IntoIterator`].
+///
+/// `Range<T>` only implements [`IntoIterator`] for types implementing
+/// `std::iter::Step`, but that trait is unstable and cannot be named in a
+/// `where` clause on stable Rust. We therefore provide element-level iteration
+/// only for concrete element types. Currently only the `u64` instantiation
+/// needs it (ACK ranges); the `u32` instantiation used by abandoned paths
+/// counts elements via [`ArrayRangeSet::elts_count`] instead, which is pure
+/// arithmetic and needs no `Step`.
+impl<const N: usize> ArrayRangeSet<N, u64> {
+    pub(crate) fn elts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.iter().flatten()
     }
 }

@@ -58,11 +58,11 @@ mod packet_crypto;
 use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
+use paths::{AbandonedPaths, PathData, PathDataState, PathMap, PathSpace, PathState};
 pub use paths::{
     ClosePathError, MaxPathIdError, Path, PathError, PathEvent, PathId, PathStatusType,
     RttEstimator,
 };
-use paths::{PathData, PathDataState, PathMap, PathSpace, PathState};
 
 pub(crate) mod qlog;
 
@@ -242,7 +242,7 @@ pub struct Connection {
     /// Maximum [`PathId`] advertised by the peer
     rem_max_path_id: PathId,
     /// Path IDs that have been closed or are in the process of being closed, by either side
-    abandoned_paths: Vec<PathId>, // TODO(@bastienvty): ArrayRangeSet?
+    abandoned_paths: AbandonedPaths,
     /// The steering groups pinning traffic to candidate paths
     ///
     /// The registry the per-payload queue columns (streams, datagrams) are keyed by.
@@ -376,7 +376,7 @@ impl Connection {
             packet_scheduler: None,
             local_max_path_id: initial_path_id,
             rem_max_path_id: initial_path_id,
-            abandoned_paths: Vec::new(),
+            abandoned_paths: Default::default(),
             steering: Steering::new(),
         };
         if path_validated {
@@ -591,7 +591,7 @@ impl Connection {
         Ok(Path {
             id: path_id,
             state,
-            space: &mut self.spaces[Epoch::Data], // TODO(@bastienvty): maybe self.highest_epoch?
+            space: &mut self.spaces[Epoch::Data],
         })
     }
 
@@ -1250,7 +1250,7 @@ impl Connection {
             .path_abandons
             .insert(path_id, error_code);
         // TODO(@bastienvty): insert only at drop_path_state and work with liveness state instead
-        self.abandoned_paths.push(path_id);
+        self.abandoned_paths.insert(path_id);
 
         self.timers.set(
             Timer::PerPath(path_id, PathTimer::AbandonConfirm),
@@ -1441,7 +1441,7 @@ impl Connection {
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         // We can use `unwrap()` here because we know the PNS exists since we called `ensure_pns()`
         // above.
-        let mut newly_acked = ArrayRangeSet::new();
+        let mut newly_acked: ArrayRangeSet = ArrayRangeSet::new();
         for range in ack.iter() {
             pns.check_ack(range.clone())?;
             for (pn, _) in pns.sent_packets.iter_range(range) {

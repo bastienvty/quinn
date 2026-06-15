@@ -3,13 +3,13 @@ use std::ops::Range;
 use super::*;
 
 macro_rules! common_set_tests {
-    ($set_name:ident, $set_type:ident) => {
+    ($set_name:ident, $set_type:ty) => {
         mod $set_name {
             use super::*;
 
             #[test]
             fn merge_and_split() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..2));
                 assert!(set.insert(2..4));
                 assert!(!set.insert(1..3));
@@ -24,7 +24,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn double_merge_exact() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..2));
                 assert!(set.insert(4..6));
                 assert_eq!(set.len(), 2);
@@ -35,7 +35,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn single_merge_low() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..2));
                 assert!(set.insert(4..6));
                 assert_eq!(set.len(), 2);
@@ -46,7 +46,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn single_merge_high() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..2));
                 assert!(set.insert(4..6));
                 assert_eq!(set.len(), 2);
@@ -57,7 +57,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn double_merge_wide() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..2));
                 assert!(set.insert(4..6));
                 assert_eq!(set.len(), 2);
@@ -68,7 +68,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn double_remove() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..2));
                 assert!(set.insert(4..6));
                 assert!(set.remove(1..5));
@@ -78,7 +78,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn insert_multiple() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..1));
                 assert!(set.insert(2..3));
                 assert!(set.insert(4..5));
@@ -88,7 +88,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn remove_multiple() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..1));
                 assert!(set.insert(2..3));
                 assert!(set.insert(4..5));
@@ -98,7 +98,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn double_insert() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(set.insert(0..2));
                 assert!(!set.insert(0..2));
                 assert!(set.insert(2..4));
@@ -112,7 +112,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn skip_empty_ranges() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 assert!(!set.insert(2..2));
                 assert_eq!(set.len(), 0);
                 assert!(!set.insert(4..4));
@@ -151,7 +151,7 @@ macro_rules! common_set_tests {
 
             #[test]
             fn min_max() {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 set.insert(1..3);
                 set.insert(4..5);
                 set.insert(6..10);
@@ -160,7 +160,7 @@ macro_rules! common_set_tests {
             }
 
             fn create_initial_sets(max_range: u64) -> ($set_type, RefRangeSet) {
-                let mut set = $set_type::new();
+                let mut set = <$set_type>::new();
                 let mut reference = RefRangeSet::new(max_range as usize);
                 assert_sets_equal(&set, &reference);
 
@@ -189,7 +189,7 @@ macro_rules! common_set_tests {
 }
 
 common_set_tests!(range_set, RangeSet);
-common_set_tests!(array_range_set, ArrayRangeSet);
+common_set_tests!(array_range_set, ArrayRangeSet::<2, u64>);
 
 /// A very simple reference implementation of a RangeSet
 struct RefRangeSet {
