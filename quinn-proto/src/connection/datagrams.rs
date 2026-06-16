@@ -178,7 +178,7 @@ pub(super) struct DatagramState {
     /// Per-group outgoing datagram queues, indexed by [`GroupId`]
     ///
     /// The datagram column of the connection's steering groups, kept index-aligned with group
-    /// creation by [`Self::register_group`]. Entry 0 is always [`GroupId::DEFAULT`].
+    /// creation by [`Self::push_group_queue`]. Entry 0 is always [`GroupId::DEFAULT`].
     pub(super) outgoing: Vec<OutgoingDatagram>,
     /// Total bytes across all per-group outgoing queues, used for global buffer accounting
     pub(super) outgoing_total: usize,
@@ -332,12 +332,16 @@ impl DatagramState {
         Some(x)
     }
 
-    pub(crate) fn register_group(&mut self, group: GroupId) {
-        let index = group.0 as usize;
-        if index >= self.outgoing.len() {
-            self.outgoing
-                .resize_with(index + 1, OutgoingDatagram::default);
-        }
+    /// Append the outgoing datagram queue for a freshly created steering group
+    ///
+    /// Driven by [`Groups::create`], the single registration step, so the column stays
+    /// index-aligned with the steering registry. The new group is always the next index, as
+    /// slots are appended one at a time and never reclaimed.
+    ///
+    /// [`Groups::create`]: crate::Groups::create
+    pub(in crate::connection) fn push_group_queue(&mut self, group: GroupId) {
+        debug_assert_eq!(self.outgoing.len(), group.0 as usize);
+        self.outgoing.push(OutgoingDatagram::default());
     }
 
     /// Total bytes of datagram payload queued for the groups carrying on `path_id`

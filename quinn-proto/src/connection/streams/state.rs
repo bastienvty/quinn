@@ -102,7 +102,7 @@ pub struct StreamsState {
     ///
     /// The stream column of the connection's steering groups: entry `i` queues the
     /// streams of the group at index `i`, whose candidate paths live in the connection's
-    /// [`Steering`]. Kept index-aligned with group creation by [`Self::register_group`],
+    /// [`Steering`]. Kept index-aligned with group creation by [`Self::push_group_queue`],
     /// and since group slots are never reclaimed, a stream's group index stays valid for
     /// the connection's lifetime.
     pending: Vec<PendingStreamsQueue>,
@@ -402,7 +402,11 @@ impl StreamsState {
     }
 
     /// Whether any stream data is queued for a specific path, regardless of control frames
-    pub(crate) fn can_send_stream_data(&self, steering: &Steering, path_id: PathId) -> bool {
+    pub(in crate::connection) fn can_send_stream_data(
+        &self,
+        steering: &Steering,
+        path_id: PathId,
+    ) -> bool {
         // Reset streams are removed from their queue at reset time, so a non-empty queue
         // always holds a stream that can still produce STREAM frames. Eligibility is strict:
         // only a group's carrying set may transmit, mere candidacy is not enough.
@@ -412,7 +416,7 @@ impl StreamsState {
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
-    pub(crate) fn can_send_flow_control(&self, id: StreamId) -> bool {
+    pub(in crate::connection) fn can_send_flow_control(&self, id: StreamId) -> bool {
         self.recv
             .get(&id)
             .and_then(|s| s.as_ref())
@@ -420,7 +424,11 @@ impl StreamsState {
             .is_some_and(|s| s.can_send_flow_control())
     }
 
-    pub(crate) fn pending_data(&self, steering: &Steering, path_id: PathId) -> usize {
+    pub(in crate::connection) fn pending_data(
+        &self,
+        steering: &Steering,
+        path_id: PathId,
+    ) -> usize {
         steering
             .carrying_groups(path_id)
             .filter_map(|gi| self.pending.get(gi))
@@ -997,17 +1005,16 @@ impl StreamsState {
         self.pending[send.group].remove(id);
     }
 
-    /// Make room for the stream queue of a newly created steering group
+    /// Append the stream queue for a freshly created steering group
     ///
-    /// Grown eagerly at group creation so the queues stay index-aligned with the
-    /// connection's steering groups and direct indexing by a stream's group is valid.
-    pub(crate) fn register_group(&mut self, group: GroupId) {
-        let index = group.0 as usize;
-        if index >= self.pending.len() {
-            // We are sure to be at the right index, even if lost track at some point
-            self.pending
-                .resize_with(index + 1, PendingStreamsQueue::new);
-        }
+    /// Driven by [`Groups::create`], the single registration step, so the column stays
+    /// index-aligned with the steering registry. The new group is always the next index, as
+    /// slots are appended one at a time and never reclaimed.
+    ///
+    /// [`Groups::create`]: crate::Groups::create
+    pub(in crate::connection) fn push_group_queue(&mut self, group: GroupId) {
+        debug_assert_eq!(self.pending.len(), group.0 as usize);
+        self.pending.push(PendingStreamsQueue::new());
     }
 
     /// Stop the member streams of groups whose candidate sets were emptied by abandonment
@@ -2267,13 +2274,18 @@ mod tests {
     }
 
     /// Create a group and register its stream queue, like `Streams::create_group`
+    ///
+    /// This module exercises only the stream column, so it grows that one directly rather
+    /// than going through `Groups::register`, which also touches the datagram column.
     fn create_group<const N: usize>(
         steering: &mut Steering,
         state: &mut StreamsState,
         paths: [(PathId, u8); N],
     ) -> GroupId {
         let id = steering.create_group(paths);
-        state.register_group(id);
+        if id != GroupId::DEFAULT {
+            state.push_group_queue(id);
+        }
         id
     }
 

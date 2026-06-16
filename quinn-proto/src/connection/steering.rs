@@ -44,9 +44,9 @@ impl<'a> Groups<'a> {
             .steering
             .create_group(paths.iter().map(|(p, prio)| (PathId(p.as_raw()), *prio)));
 
-        // Keep the per-group stream queues index-aligned with the steering groups
-        self.streams.register_group(id);
-        self.datagrams.register_group(id);
+        if id != GroupId::DEFAULT {
+            self.register(id);
+        }
         id
     }
 
@@ -97,6 +97,16 @@ impl<'a> Groups<'a> {
         self.steering
             .set_group_priority(group, PathId(path.as_raw()), priority)
     }
+
+    /// Grow every payload column for the new group and release its [`GroupId`]
+    ///
+    /// The single place that extends the columns, so they cannot drift out of lockstep with
+    /// the steering registry. The columns each gain exactly one slot, at the new group's
+    /// index.
+    fn register(&mut self, group: GroupId) {
+        self.streams.push_group_queue(group);
+        self.datagrams.push_group_queue(group);
+    }
 }
 
 /// Identifier of a steering group within a connection
@@ -134,7 +144,7 @@ impl Default for GroupId {
 /// tracks every path of the connection at one shared priority, which yields
 /// connection-level failover for traffic that was never restricted. It is immutable:
 /// no membership or priority edit applies to it.
-pub(crate) struct Steering {
+pub(super) struct Steering {
     groups: Vec<SteeringState>,
     events: VecDeque<GroupEvent>,
 }
@@ -158,12 +168,12 @@ impl Steering {
 
     /// Number of groups ever created, bounding the valid group indices
     #[allow(dead_code)]
-    pub(crate) fn group_count(&self) -> usize {
+    pub(super) fn group_count(&self) -> usize {
         self.groups.len()
     }
 
     /// The indices of the groups whose carrying set contains `path_id`
-    pub(crate) fn carrying_groups(&self, path_id: PathId) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn carrying_groups(&self, path_id: PathId) -> impl Iterator<Item = usize> + '_ {
         self.groups
             .iter()
             .enumerate()
@@ -174,11 +184,8 @@ impl Steering {
     /// The carrying set of the group at `index`
     ///
     /// Empty when the group is suspended or `index` names no group.
-    pub(crate) fn carrying_set(&self, index: usize) -> &[PathId] {
-        self.groups
-            .get(index)
-            .map(|g| g.carrying())
-            .unwrap_or(&[])
+    pub(super) fn carrying_set(&self, index: usize) -> &[PathId] {
+        self.groups.get(index).map(|g| g.carrying()).unwrap_or(&[])
     }
 
     /// Yield queued steering-group suspension and resumption transitions
@@ -188,8 +195,10 @@ impl Steering {
 
     /// Create a steering group pinned to `paths`, ranked by the given per-group priorities
     ///
-    /// Returns [`GroupId::DEFAULT`] when `paths` is empty. Group slots are never reclaimed,
-    /// so the returned id stays valid for the connection's lifetime.
+    /// Returns [`GroupCreated::Default`] when `paths` is empty, reusing [`GroupId::DEFAULT`].
+    /// Otherwise appends a new slot and returns a [`NewGroup`] token the caller must register
+    /// with the payload columns. Group slots are never reclaimed, so the new id stays valid
+    /// for the connection's lifetime.
     pub(super) fn create_group(
         &mut self,
         paths: impl IntoIterator<Item = (PathId, u8)>,
@@ -372,9 +381,9 @@ impl Steering {
 ///
 /// Lower priority values are more preferred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Candidate {
-    pub(crate) priority: u8,
-    pub(crate) usable: bool,
+struct Candidate {
+    priority: u8,
+    usable: bool,
 }
 
 /// A steering group's candidate paths and their ranking
@@ -389,7 +398,7 @@ pub(crate) struct Candidate {
 /// them. Liveness changes never touch those queues, so a group whose carrying set dies
 /// simply stops transmitting and resumes unchanged once a candidate recovers.
 #[derive(Debug, Default)]
-pub(super) struct SteeringState {
+struct SteeringState {
     /// The candidate paths and their per-group scheduling state
     candidates: FxHashMap<PathId, Candidate>,
     /// The usable subset of `candidates`, grouped by priority
@@ -404,7 +413,7 @@ impl SteeringState {
     /// The carrying set: usable candidates at the most preferred priority
     ///
     /// Empty when no candidate is usable, in which case the group must not transmit.
-    pub(crate) fn carrying(&self) -> &[PathId] {
+    fn carrying(&self) -> &[PathId] {
         self.tiers
             .first_key_value()
             .map(|(_, paths)| paths.as_slice())
@@ -412,27 +421,27 @@ impl SteeringState {
     }
 
     /// Whether `path_id` may currently transmit the group's data
-    pub(crate) fn carries_on(&self, path_id: PathId) -> bool {
+    fn carries_on(&self, path_id: PathId) -> bool {
         self.carrying().contains(&path_id)
     }
 
     /// Whether the group has no usable candidate and therefore must not transmit
-    pub(crate) fn is_suspended(&self) -> bool {
+    fn is_suspended(&self) -> bool {
         self.tiers.is_empty()
     }
 
     /// Whether `path_id` is a candidate of the group, usable or not
-    pub(crate) fn is_candidate(&self, path_id: PathId) -> bool {
+    fn is_candidate(&self, path_id: PathId) -> bool {
         self.candidates.contains_key(&path_id)
     }
 
     /// Whether `path_id` is a usable candidate of the group
-    pub(crate) fn is_usable(&self, path_id: PathId) -> bool {
+    fn is_usable(&self, path_id: PathId) -> bool {
         self.candidates.get(&path_id).is_some_and(|c| c.usable)
     }
 
     /// Number of candidate paths, usable or not
-    pub(crate) fn candidate_count(&self) -> usize {
+    fn candidate_count(&self) -> usize {
         self.candidates.len()
     }
 
@@ -440,7 +449,7 @@ impl SteeringState {
     ///
     /// Idempotent: any previous entry for the path is dropped first, so the tiers never
     /// hold a duplicate.
-    pub(crate) fn insert_path(&mut self, path_id: PathId, candidate: Candidate) {
+    fn insert_path(&mut self, path_id: PathId, candidate: Candidate) {
         self.remove_path(path_id);
         if candidate.usable {
             self.tiers
@@ -454,7 +463,7 @@ impl SteeringState {
     /// Update a candidate's liveness, moving it in or out of its priority tier
     ///
     /// Does nothing for paths that are not candidates of this group.
-    pub(crate) fn set_usable(&mut self, path_id: PathId, usable: bool) {
+    fn set_usable(&mut self, path_id: PathId, usable: bool) {
         let Some(candidate) = self.candidates.get_mut(&path_id) else {
             return;
         };
@@ -479,7 +488,7 @@ impl SteeringState {
     /// Lower values are more preferred. Does nothing for paths that are not candidates of
     /// this group. For an unusable candidate only the recorded priority changes, taking
     /// effect when the path becomes usable.
-    pub(crate) fn set_priority(&mut self, path_id: PathId, priority: u8) {
+    fn set_priority(&mut self, path_id: PathId, priority: u8) {
         let Some(candidate) = self.candidates.get_mut(&path_id) else {
             return;
         };
@@ -501,7 +510,7 @@ impl SteeringState {
     ///
     /// Member streams are untouched. A group left without candidates stops transmitting
     /// but keeps its queue, the caller decides whether its streams are stopped.
-    pub(crate) fn remove_path(&mut self, path_id: PathId) -> Option<Candidate> {
+    fn remove_path(&mut self, path_id: PathId) -> Option<Candidate> {
         let candidate = self.candidates.remove(&path_id)?;
         if candidate.usable {
             if let btree_map::Entry::Occupied(mut e) = self.tiers.entry(candidate.priority) {

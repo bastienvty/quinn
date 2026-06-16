@@ -85,7 +85,7 @@ mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
 
 mod steering;
-pub(super) use steering::Steering;
+use steering::Steering;
 pub use steering::{GroupError, GroupEvent, GroupId, Groups};
 
 mod streams;
