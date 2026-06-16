@@ -1010,6 +1010,30 @@ impl Connection {
             .map(|(id, path)| (id, PathStats::from(path)))
     }
 
+    /// Statistics for a steering group's carrying paths
+    ///
+    /// One entry per path in the group's carrying set, in the same order as
+    /// [`Groups::paths`]. Empty while the group is suspended. Fails with
+    /// [`GroupError::UnknownGroup`] for a group that was never created on this connection.
+    pub fn group_path_stats(&self, group_id: GroupId) -> Result<Vec<PathStats>, GroupError> {
+        Ok(self.group_path_stats_iter(group_id)?.collect())
+    }
+
+    /// Iterator over the statistics of a steering group's carrying paths
+    ///
+    /// The borrowing, non-allocating counterpart to [`Self::group_path_stats`], yielding the
+    /// same entries in the same order.
+    pub fn group_path_stats_iter(
+        &self,
+        group_id: GroupId,
+    ) -> Result<impl Iterator<Item = PathStats> + '_, GroupError> {
+        let ids = self.steering.get_paths(group_id)?;
+        Ok(ids
+            .iter()
+            .filter_map(|&id| self.paths.get(id))
+            .map(PathStats::from))
+    }
+
     /// Ping the remote endpoint through path 0
     ///
     /// Causes an ACK-eliciting packet to be transmitted.

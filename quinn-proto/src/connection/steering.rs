@@ -63,12 +63,12 @@ impl<'a> Groups<'a> {
     /// be edited.
     pub fn add_path(
         &mut self,
-        group: GroupId,
+        group_id: GroupId,
         path: impl IntoPathId,
         priority: u8,
     ) -> Result<(), GroupError> {
         self.steering
-            .add_group_path(group, PathId(path.as_raw()), priority)
+            .add_group_path(group_id, PathId(path.as_raw()), priority)
     }
 
     /// Remove a candidate path from a steering group
@@ -81,6 +81,30 @@ impl<'a> Groups<'a> {
     pub fn remove_path(&mut self, group: GroupId, path: impl IntoPathId) -> Result<(), GroupError> {
         self.steering
             .remove_group_path(group, PathId(path.as_raw()))
+    }
+
+    /// The group's carrying paths: the candidates currently transmitting its data
+    ///
+    /// These are the group's usable candidates at the most preferred priority. The list is
+    /// empty while the group is suspended. Fails with [`GroupError::UnknownGroup`] for a
+    /// group that was never created on this connection.
+    pub fn paths(&self, group_id: GroupId) -> Result<Vec<PathId>, GroupError> {
+        self.steering.get_paths(group_id).map(|v| v.to_vec())
+    }
+
+    /// Run `f` over the group's carrying paths without allocating
+    ///
+    /// The carrying paths are the group's usable candidates at the most preferred priority,
+    /// as returned by [`Self::paths`]. The iterator is empty while the group is suspended.
+    /// `f` is invoked only when the group exists. Fails with [`GroupError::UnknownGroup`] for
+    /// a group that was never created on this connection.
+    pub fn paths_with<R>(
+        &self,
+        group_id: GroupId,
+        f: impl FnOnce(&mut dyn Iterator<Item = PathId>) -> R,
+    ) -> Result<R, GroupError> {
+        let paths = self.steering.get_paths(group_id)?;
+        Ok(f(&mut paths.iter().copied()))
     }
 
     /// Change the priority of a candidate path within a steering group
@@ -284,6 +308,18 @@ impl Steering {
 
         self.note_transition(group_id, was_suspended, is_suspended);
         Ok(())
+    }
+
+    /// The group's carrying set: its usable candidates at the most preferred priority
+    ///
+    /// Empty when the group is suspended. Unlike the edit operations, this also answers for
+    /// [`GroupId::DEFAULT`], whose carrying set is the connection's usable paths.
+    pub(super) fn get_paths(&self, group_id: GroupId) -> Result<&[PathId], GroupError> {
+        let group = self
+            .groups
+            .get(group_id.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+        Ok(group.carrying())
     }
 
     /// Change the priority of a candidate path within a steering group

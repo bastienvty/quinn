@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use proto::{GroupError, GroupId, IntoPathId};
+use proto::{GroupError, GroupId, IntoPathId, PathId, PathStats};
 
 use crate::connection::{ConnectionRef, SendDatagram, SendDatagramError};
 
@@ -79,6 +79,30 @@ impl SteeringGroup {
         Ok(())
     }
 
+    /// The group's carrying paths: the candidates currently transmitting its data
+    ///
+    /// These are the group's usable candidates at the most preferred priority. The list is
+    /// empty while the group is suspended, for example after a [`GroupEvent::Suspended`].
+    ///
+    /// [`GroupEvent::Suspended`]: proto::GroupEvent::Suspended
+    pub fn paths(&self) -> Result<Vec<PathId>, GroupError> {
+        let mut state = self.conn.state.lock("group_get_paths");
+        state.inner.groups().paths(self.id)
+    }
+
+    /// Run `f` over the group's carrying paths without allocating
+    ///
+    /// The borrowing counterpart to [`Self::paths`]. The connection state mutex is held for
+    /// the duration of `f`, so `f` should be short and must not call back into the
+    /// connection. The iterator is empty while the group is suspended.
+    pub fn paths_with<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Iterator<Item = PathId>) -> R,
+    ) -> Result<R, GroupError> {
+        let mut state = self.conn.state.lock("group_paths_with");
+        state.inner.groups().paths_with(self.id, f)
+    }
+
     /// Transmit `data` as an unreliable, unordered datagram via this group
     ///
     /// The datagram is sent on whichever of the group's carrying paths can carry it.
@@ -113,5 +137,28 @@ impl SteeringGroup {
     /// congestion, which effectively prioritizes old datagrams over new datagrams.
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         SendDatagram::new(&self.conn, self.id, data)
+    }
+
+    /// Statistics for the group's carrying paths
+    ///
+    /// One entry per path in [`Self::paths`], in the same order. The list is empty while the
+    /// group is suspended.
+    pub fn stats(&self) -> Result<Vec<PathStats>, GroupError> {
+        let state = self.conn.state.lock("group_get_stats");
+        state.inner.group_path_stats(self.id)
+    }
+
+    /// Run `f` over the statistics of the group's carrying paths without allocating
+    ///
+    /// The borrowing counterpart to [`Self::stats`], yielding one item per path in
+    /// [`Self::paths`] in the same order. The connection state mutex is held for the duration
+    /// of `f`, so `f` should be short and must not call back into the connection.
+    pub fn stats_with<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Iterator<Item = PathStats>) -> R,
+    ) -> Result<R, GroupError> {
+        let state = self.conn.state.lock("group_stats_with");
+        let mut iter = state.inner.group_path_stats_iter(self.id)?;
+        Ok(f(&mut iter))
     }
 }
