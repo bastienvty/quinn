@@ -165,6 +165,20 @@ impl Path {
         Ok(path.congestion_state().clone_box())
     }
 
+    /// Compute the maximum size of datagrams that may be passed on this path.
+    ///
+    /// See [`Connection::max_datagram_size()`] for details.
+    ///
+    /// [`Connection::max_datagram_size()`]: crate::Connection::max_datagram_size
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn
+            .state
+            .lock("max_datagram_size")
+            .inner
+            .datagrams()
+            .max_size(Some(self.id))
+    }
+
     /// Gracefully close this path
     ///
     /// This path is dropped from the candidate set of every steering group (see
