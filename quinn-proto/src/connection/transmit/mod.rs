@@ -1619,18 +1619,12 @@ impl<'a> Transmitter<'a> {
             })
         });
 
-        let other = !is_backup
-            && self
-                .conn
-                .streams
-                .can_send_stream_data(&self.conn.steering, path_id)
+        let steering = &self.conn.steering;
+        let other = !is_backup && self.conn.streams.can_send_stream_data(steering, path_id)
             || self
                 .conn
-                .steering
-                .carrying_groups(path_id)
-                .filter_map(|gi| self.conn.datagrams.outgoing.get(gi))
-                .filter_map(|q| q.queue.front())
-                .any(|x| x.size(true) <= max_size);
+                .datagrams
+                .has_fitting_datagram(steering, path_id, max_size);
 
         SendableFrames {
             acks: false,

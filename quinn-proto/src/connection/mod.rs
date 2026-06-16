@@ -994,7 +994,7 @@ impl Connection {
 
     /// Returns connection statistics
     pub fn stats(&mut self) -> ConnectionStats {
-        self.stats.queued_datagrams = self.datagrams.outgoing.iter().map(|q| q.queue.len()).sum();
+        self.stats.queued_datagrams = self.datagrams.queued_datagrams();
         self.stats.queued_datagrams_bytes = self.datagrams.outgoing_total;
 
         (self.stats.queued_streams, self.stats.queued_streams_bytes) =

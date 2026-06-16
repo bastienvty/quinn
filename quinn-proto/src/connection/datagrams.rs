@@ -137,9 +137,9 @@ impl Datagrams<'_> {
 /// Tracks both the queue of datagrams and the total byte count for the group,
 /// ensuring consistent bookkeeping when datagrams are enqueued, dequeued, or dropped.
 #[derive(Default)]
-pub(super) struct OutgoingDatagram {
+struct OutgoingDatagram {
     /// Queued datagrams awaiting transmission on one of the group's carrying paths
-    pub(super) queue: VecDeque<Datagram>,
+    queue: VecDeque<Datagram>,
     /// Total bytes of datagram payloads in `queue`
     total: usize,
 }
@@ -179,7 +179,7 @@ pub(super) struct DatagramState {
     ///
     /// The datagram column of the connection's steering groups, kept index-aligned with group
     /// creation by [`Self::push_group_queue`]. Entry 0 is always [`GroupId::DEFAULT`].
-    pub(super) outgoing: Vec<OutgoingDatagram>,
+    outgoing: Vec<OutgoingDatagram>,
     /// Total bytes across all per-group outgoing queues, used for global buffer accounting
     pub(super) outgoing_total: usize,
     /// Whether a send was blocked due to buffer pressure (triggers [`Event::DatagramsUnblocked`])
@@ -351,6 +351,23 @@ impl DatagramState {
             .filter_map(|gi| self.outgoing.get(gi))
             .map(|q| q.total)
             .sum()
+    }
+
+    pub(super) fn has_fitting_datagram(
+        &self,
+        steering: &Steering,
+        path_id: PathId,
+        max_size: usize,
+    ) -> bool {
+        steering
+            .carrying_groups(path_id)
+            .filter_map(|gi| self.outgoing.get(gi))
+            .filter_map(|q| q.queue.front())
+            .any(|x| x.size(true) <= max_size)
+    }
+
+    pub(super) fn queued_datagrams(&self) -> usize {
+        self.outgoing.iter().map(|q| q.queue.len()).sum()
     }
 }
 
