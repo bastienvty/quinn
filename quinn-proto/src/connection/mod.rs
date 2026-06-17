@@ -17,7 +17,10 @@ use crate::{
     cid_queue::CidQueue,
     config::{PathConfig, ServerConfig, TransportConfig},
     crypto::{self, KeyPair, Keys, PacketKey},
-    frame::{self, Ack, ApplicationClose, Close, ConnectionClose, Crypto, MaybeFrame, PathStatus},
+    frame::{
+        self, Ack, ApplicationClose, Close, ConnectionClose, Crypto, FrameStruct, MaybeFrame,
+        PathStatus,
+    },
     packet::{
         Epoch, FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType,
         Packet, PacketNumber, PartialDecode,
@@ -877,22 +880,12 @@ impl Connection {
                                 }
                             }
                             if shrank {
-                                // The path's MTU just shrank. For each group carrying on it, drop
-                                // the datagrams that now fit none of the group's carrying paths,
-                                // so a too-big head can't block the group's queue.
+                                // The path's MTU just shrank. Drop the datagrams that now fit none
+                                // of the carrying paths of the groups carrying on it, so a too-big
+                                // head can't block a group's queue.
                                 let groups: Vec<usize> =
                                     self.steering.carrying_groups(path_id).collect();
-                                for gi in groups {
-                                    let carrying = self.steering.carrying_set(gi).to_vec();
-                                    let limit = carrying
-                                        .into_iter()
-                                        .filter_map(|p| self.datagrams().max_size(Some(p)))
-                                        .max();
-                                    if let Some(limit) = limit {
-                                        self.datagrams
-                                            .drop_oversized_in_group(GroupId(gi as u32), limit);
-                                    }
-                                }
+                                self.drop_oversized_datagrams(&groups);
                             }
                         }
                         PathTimer::Abandon => {
@@ -2196,6 +2189,10 @@ impl Connection {
         self.endpoint_events
             .push_back(EndpointEventInner::ClosePath(path_id));
 
+        // Groups carrying on this path fail over to a lower-priority candidate once it is gone,
+        // possibly one with a smaller MTU. Capture them before the removal so their now-oversized
+        // datagrams can be dropped against the new carrying set below.
+        let failed_over: Vec<usize> = self.steering.carrying_groups(path_id).collect();
         let emptied = self.steering.remove_path(path_id);
         self.streams.stop_members_of(&emptied);
         // A group left without any candidate can never transmit again, so drop its queued
@@ -2203,7 +2200,32 @@ impl Connection {
         for group in &emptied {
             self.datagrams.discard_group(*group);
         }
+        // Failover onto a lower-MTU candidate can leave datagrams the new carrying path cannot
+        // send; drop them so a too-big head cannot block the group's queue.
+        self.drop_oversized_datagrams(&failed_over);
         self.paths.remove(path_id);
+    }
+
+    /// Drop datagrams that no longer fit any carrying path of the given groups
+    ///
+    /// Called after a group's carrying set may have shrunk, whether by a path MTU reduction or a
+    /// failover onto a lower-MTU candidate. For each group, datagrams larger than the most generous
+    /// remaining carrying path are dropped, so a too-big head cannot block the group's queue. A
+    /// group left with no carrying path is untouched, so its datagrams wait for a path to resume,
+    /// matching the suspended-group fallback in datagram admission.
+    fn drop_oversized_datagrams(&mut self, groups: &[usize]) {
+        for &gi in groups {
+            let limit = self
+                .steering
+                .carrying_set(gi)
+                .iter()
+                .filter_map(|&p| self.datagram_max_size(Some(p)))
+                .max();
+            if let Some(limit) = limit {
+                self.datagrams
+                    .drop_oversized_in_group(GroupId(gi as u32), limit);
+            }
+        }
     }
 
     fn on_packet_authenticated(
@@ -4438,6 +4460,30 @@ impl Connection {
             .map(|(_, d)| d.current_mtu())
             .max()
             .unwrap_or(0)
+    }
+
+    /// The maximum datagram payload that may be sent, optionally scoped to a path
+    ///
+    /// `None` for `path_id` sizes against the connection's most generous MTU. Returns `None` when
+    /// the peer does not support datagrams. This is the `&self` core behind [`Datagrams::max_size`].
+    fn datagram_max_size(&self, path_id: Option<PathId>) -> Option<usize> {
+        // We use the conservative overhead bound for any packet number, reducing the budget by at
+        // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
+        // datagrams to suffer avoidable packet loss.
+        let max_size = match path_id {
+            Some(path_id) => self.path_ref(path_id).map_or_else(
+                || self.current_max_mtu() as usize,
+                |data| data.current_mtu() as usize,
+            ),
+            None => self.current_max_mtu() as usize,
+        };
+        let max_size = max_size - self.predict_1rtt_overhead(None) - frame::Datagram::SIZE_BOUND;
+        let limit = self
+            .peer_params
+            .max_datagram_frame_size?
+            .into_inner()
+            .saturating_sub(frame::Datagram::SIZE_BOUND as u64);
+        Some(limit.min(max_size as u64) as usize)
     }
 
     /// Size of non-frame data for a 1-RTT packet

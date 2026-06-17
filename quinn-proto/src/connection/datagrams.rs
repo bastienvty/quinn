@@ -5,10 +5,7 @@ use thiserror::Error;
 use tracing::{debug, trace};
 
 use super::{Connection, GroupId, PacketBuilder, PathId, Steering};
-use crate::{
-    FrameStats, TransportError,
-    frame::{Datagram, FrameStruct},
-};
+use crate::{FrameStats, TransportError, frame::Datagram};
 
 /// API to control datagram traffic
 pub struct Datagrams<'a> {
@@ -97,24 +94,7 @@ impl Datagrams<'_> {
     ///
     /// Not necessarily the maximum size of received datagrams.
     pub fn max_size(&self, path_id: Option<PathId>) -> Option<usize> {
-        // We use the conservative overhead bound for any packet number, reducing the budget by at
-        // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
-        // datagrams to suffer avoidable packet loss.
-        let max_size = match path_id {
-            Some(path_id) => self.conn.path_ref(path_id).map_or_else(
-                || self.conn.current_max_mtu() as usize,
-                |data| data.current_mtu() as usize,
-            ),
-            None => self.conn.current_max_mtu() as usize,
-        };
-        let max_size = max_size - self.conn.predict_1rtt_overhead(None) - Datagram::SIZE_BOUND;
-        let limit = self
-            .conn
-            .peer_params
-            .max_datagram_frame_size?
-            .into_inner()
-            .saturating_sub(Datagram::SIZE_BOUND as u64);
-        Some(limit.min(max_size as u64) as usize)
+        self.conn.datagram_max_size(path_id)
     }
 
     /// The largest datagram payload [`send_on_group`](Self::send_on_group) will currently accept
@@ -319,7 +299,7 @@ impl DatagramState {
         // Future work: cram a small datagram from one group behind a too-big head in another,
         // rather than ending the packet.
         let mut wrap = None; // lowest fitting group
-        let mut next = None; // first fitting group after last
+        let mut next = None; // first fitting group after last used
         for gi in steering.carrying_groups(path_id) {
             let fits = self
                 .outgoing

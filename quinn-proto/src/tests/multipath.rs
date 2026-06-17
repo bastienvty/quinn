@@ -1535,6 +1535,146 @@ fn send_on_group_rejects_datagram_too_large_for_group() {
     );
 }
 
+/// A group fails over from a high-MTU preferred path to a lower-MTU candidate
+///
+/// Datagrams are written on the preferred path, which is then closed. The group's bound must
+/// follow the failover path: the size that fit the preferred path is rejected, while a datagram
+/// sized for the failover path is delivered on it.
+#[test]
+fn datagram_group_failover_to_smaller_mtu() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // MTU discovery off so each path stays at its configured `initial_mtu` for the test.
+    let small = PathConfig {
+        initial_mtu: 1200,
+        mtu_discovery_config: None,
+        ..PathConfig::default()
+    };
+    let large = PathConfig {
+        initial_mtu: 1400,
+        mtu_discovery_config: None,
+        ..PathConfig::default()
+    };
+    let small_path = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, Some(small))
+        .unwrap();
+    let large_path = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, Some(large))
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Prefer the high-MTU path, fail over to the low-MTU one.
+    let group = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(large_path, 0u8), (small_path, 1u8)]);
+
+    // The bound is the preferred path's, larger than the failover path's. A datagram sized to it
+    // is delivered on the preferred path.
+    let big = pair
+        .client_datagrams(client_ch)
+        .max_size_on_group(group)
+        .unwrap();
+    assert_eq!(
+        Some(big),
+        pair.client_datagrams(client_ch).max_size(Some(large_path))
+    );
+    assert!(big > pair.client_datagrams(client_ch).max_size(Some(small_path)).unwrap());
+
+    let rx_large_before = pair
+        .server_conn_mut(server_ch)
+        .path(large_path)
+        .unwrap()
+        .stats()
+        .received_packets;
+    pair.client_datagrams(client_ch)
+        .send_on_group(group, vec![0u8; big].into(), false)
+        .unwrap();
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::DatagramReceived)
+    );
+    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap().len(), big);
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .path(large_path)
+            .unwrap()
+            .stats()
+            .received_packets
+            > rx_large_before
+    );
+
+    // Queue another datagram sized for the preferred path, then close that path before it can be
+    // transmitted: the group fails over to the low-MTU candidate, which cannot carry it.
+    pair.client_datagrams(client_ch)
+        .send_on_group(group, vec![0u8; big].into(), false)
+        .unwrap();
+    pair.client_conn_mut(client_ch)
+        .close_path(Instant::now(), large_path)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // The queued datagram no carrying path can send is dropped on failover, not stranded at the
+    // group's queue head.
+    assert_matches!(pair.server_datagrams(server_ch).recv(), None);
+
+    // The bound now tracks the failover path, so the previously-accepted size is rejected.
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap(),
+        vec![small_path]
+    );
+    let small_max = pair
+        .client_datagrams(client_ch)
+        .max_size_on_group(group)
+        .unwrap();
+    assert_eq!(
+        Some(small_max),
+        pair.client_datagrams(client_ch).max_size(Some(small_path))
+    );
+    assert!(small_max < big);
+    assert_matches!(
+        pair.client_datagrams(client_ch).send_on_group(group, vec![0u8; big].into(), false),
+        Err(SendDatagramError::TooLarge)
+    );
+
+    // A datagram sized for the failover path is delivered on it.
+    let rx_small_before = pair
+        .server_conn_mut(server_ch)
+        .path(small_path)
+        .unwrap()
+        .stats()
+        .received_packets;
+    pair.client_datagrams(client_ch)
+        .send_on_group(group, vec![0u8; small_max].into(), false)
+        .unwrap();
+    pair.drive();
+    assert_eq!(
+        pair.server_datagrams(server_ch).recv().unwrap().len(),
+        small_max
+    );
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .path(small_path)
+            .unwrap()
+            .stats()
+            .received_packets
+            > rx_small_before
+    );
+}
+
 #[test]
 fn per_path_idle_timeout() {
     let _guard = subscribe();
