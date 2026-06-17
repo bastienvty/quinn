@@ -9,7 +9,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque, btree_map},
-    mem,
+    fmt, mem,
 };
 
 use rustc_hash::FxHashMap;
@@ -154,6 +154,15 @@ impl GroupId {
 impl Default for GroupId {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+impl fmt::Display for GroupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::DEFAULT => write!(f, "default"),
+            Self(n) => write!(f, "group {n}"),
+        }
     }
 }
 
