@@ -34,27 +34,29 @@ impl Datagrams<'_> {
 
     /// Queue an unreliable, unordered datagram for transmission via a steering group
     ///
-    /// Like [`send`](Self::send), but the datagram is queued on `group` and transmitted on
+    /// Like [`send`](Self::send), but the datagram is queued on `group_id` and transmitted on
     /// whichever of the group's carrying paths can carry it. Returns
     /// [`SendDatagramError::UnknownGroup`] if the group was never created on this connection.
     pub fn send_on_group(
         &mut self,
-        group: GroupId,
+        group_id: GroupId,
         data: Bytes,
         drop: bool,
     ) -> Result<(), SendDatagramError> {
         if self.conn.config.datagram_receive_buffer_size.is_none() {
             return Err(SendDatagramError::Disabled);
         }
-        if self.conn.datagrams.outgoing.get(group.0 as usize).is_none() {
+        if self
+            .conn
+            .datagrams
+            .outgoing
+            .get(group_id.0 as usize)
+            .is_none()
+        {
             return Err(SendDatagramError::UnknownGroup);
         }
-        // The carrying path is only known at transmission, so size against the connection's
-        // most generous MTU. A datagram too big for the path that ends up sending it is left
-        // for a larger carrying path, or dropped on an MTU reduction.
-        // TODO(@bastienvty): maybe get the carrying sets and get the value from the path's max?
         let max = self
-            .max_size(None)
+            .max_size_on_group(group_id)
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         if data.len() > max {
             return Err(SendDatagramError::TooLarge);
@@ -64,7 +66,7 @@ impl Datagrams<'_> {
             .conn
             .datagrams
             .outgoing
-            .get_mut(group.0 as usize)
+            .get_mut(group_id.0 as usize)
             .unwrap();
         if drop {
             // Eviction is within this group's queue, oldest first. A cross-group policy that
@@ -113,6 +115,25 @@ impl Datagrams<'_> {
             .into_inner()
             .saturating_sub(Datagram::SIZE_BOUND as u64);
         Some(limit.min(max_size as u64) as usize)
+    }
+
+    /// The largest datagram payload [`send_on_group`](Self::send_on_group) will currently accept
+    /// for `group_id`
+    ///
+    /// Sized against the most generous MTU among the group's carrying paths: a datagram no
+    /// carrying path can send would only block the group's queue head, so it is rejected. This
+    /// matches the basis used to evict on an MTU reduction (see `drop_oversized_in_group`). A
+    /// suspended group has an empty carrying set, so the bound falls back to the connection's
+    /// most generous MTU and a datagram queued now waits for a path to resume.
+    ///
+    /// Returns `None` when the peer does not support datagrams or the group was never created.
+    pub fn max_size_on_group(&self, group_id: GroupId) -> Option<usize> {
+        let paths = self.conn.steering.get_paths(group_id).ok()?;
+        paths
+            .iter()
+            .filter_map(|&p| self.max_size(Some(p)))
+            .max()
+            .or_else(|| self.max_size(None))
     }
 
     /// Receive an unreliable, unordered datagram
@@ -243,10 +264,9 @@ impl DatagramState {
     ///
     /// Called when a carrying path's MTU shrinks, with `max_payload` the largest payload any of
     /// the group's carrying paths can still send. A datagram exceeding it fits no carrying path
-    /// and would otherwise block the group's queue, so it is dropped. `group` is a [`GroupId`]
-    /// index.
-    pub(super) fn drop_oversized_in_group(&mut self, group: GroupId, max_payload: usize) {
-        let Some(queue) = self.outgoing.get_mut(group.0 as usize) else {
+    /// and would otherwise block the group's queue, so it is dropped.
+    pub(super) fn drop_oversized_in_group(&mut self, group_id: GroupId, max_payload: usize) {
+        let Some(queue) = self.outgoing.get_mut(group_id.0 as usize) else {
             return;
         };
         let before = queue.total;
@@ -269,8 +289,8 @@ impl DatagramState {
     ///
     /// Called when a group loses its last candidate path: its datagrams can never be
     /// transmitted, so they are discarded like the per-path queue was on path abandonment.
-    pub(super) fn discard_group(&mut self, group: GroupId) {
-        let Some(queue) = self.outgoing.get_mut(group.0 as usize) else {
+    pub(super) fn discard_group(&mut self, group_id: GroupId) {
+        let Some(queue) = self.outgoing.get_mut(group_id.0 as usize) else {
             return;
         };
         self.outgoing_total -= queue.total;
@@ -339,8 +359,8 @@ impl DatagramState {
     /// slots are appended one at a time and never reclaimed.
     ///
     /// [`Groups::create`]: crate::Groups::create
-    pub(in crate::connection) fn push_group_queue(&mut self, group: GroupId) {
-        debug_assert_eq!(self.outgoing.len(), group.0 as usize);
+    pub(in crate::connection) fn push_group_queue(&mut self, group_id: GroupId) {
+        debug_assert_eq!(self.outgoing.len(), group_id.0 as usize);
         self.outgoing.push(OutgoingDatagram::default());
     }
 

@@ -1180,7 +1180,7 @@ pin_project! {
     /// Future produced by [`Connection::send_datagram_wait`] or [`SteeringGroup::send_datagram_wait`](crate::SteeringGroup::send_datagram_wait)
     pub struct SendDatagram<'a> {
         conn: &'a ConnectionRef,
-        group: GroupId,
+        group_id: GroupId,
         data: Option<Bytes>,
         #[pin]
         notify: Notified<'a>,
@@ -1188,10 +1188,10 @@ pin_project! {
 }
 
 impl<'a> SendDatagram<'a> {
-    pub(crate) fn new(conn: &'a ConnectionRef, group: GroupId, data: Bytes) -> Self {
+    pub(crate) fn new(conn: &'a ConnectionRef, group_id: GroupId, data: Bytes) -> Self {
         Self {
             conn,
-            group,
+            group_id,
             data: Some(data),
             notify: conn.shared.datagrams_unblocked.notified(),
         }
@@ -1207,11 +1207,11 @@ impl Future for SendDatagram<'_> {
             return Poll::Ready(Err(SendDatagramError::ConnectionLost(e.clone())));
         }
         use proto::SendDatagramError::*;
-        match state
-            .inner
-            .datagrams()
-            .send_on_group(*this.group, this.data.take().unwrap(), false)
-        {
+        match state.inner.datagrams().send_on_group(
+            *this.group_id,
+            this.data.take().unwrap(),
+            false,
+        ) {
             Ok(()) => {
                 state.wake();
                 Poll::Ready(Ok(()))

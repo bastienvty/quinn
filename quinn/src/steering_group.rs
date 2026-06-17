@@ -79,6 +79,22 @@ impl SteeringGroup {
         Ok(())
     }
 
+    /// The largest datagram payload [`send_datagram`] will currently accept
+    ///
+    /// Sized against the group's carrying paths, so it tracks failover and path MTU changes. A
+    /// suspended group falls back to the connection's most generous MTU. Returns `None` when the
+    /// peer does not support datagrams.
+    ///
+    /// [`send_datagram`]: Self::send_datagram
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn
+            .state
+            .lock("group_max_datagram_size")
+            .inner
+            .datagrams()
+            .max_size_on_group(self.id)
+    }
+
     /// The group's carrying paths: the candidates currently transmitting its data
     ///
     /// These are the group's usable candidates at the most preferred priority. The list is
@@ -133,8 +149,10 @@ impl SteeringGroup {
 
     /// Transmit `data` as an unreliable, unordered datagram via this group
     ///
-    /// Unlike [`send_datagram`](Self::send_datagram), this waits for buffer space during
-    /// congestion, which effectively prioritizes old datagrams over new datagrams.
+    /// Unlike [`send_datagram`], this waits for buffer space during congestion,
+    /// which effectively prioritizes old datagrams over new datagrams.
+    ///
+    /// [`send_datagram`]: Self::send_datagram
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         SendDatagram::new(&self.conn, self.id, data)
     }

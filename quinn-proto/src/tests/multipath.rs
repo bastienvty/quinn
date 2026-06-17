@@ -1446,6 +1446,95 @@ fn datagram_round_robin_across_groups() {
     assert_eq!(tags.iter().filter(|&&t| t == b'B').count(), 3);
 }
 
+/// Open two validated paths with fixed, divergent MTUs and return a group pinned to each
+fn pair_with_divergent_mtu_groups() -> (Pair, ConnectionHandle, ConnectionHandle, GroupId, GroupId) {
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // MTU discovery off so each path stays at its configured `initial_mtu` for the test.
+    let small = PathConfig {
+        initial_mtu: 1200,
+        mtu_discovery_config: None,
+        ..PathConfig::default()
+    };
+    let large = PathConfig {
+        initial_mtu: 1400,
+        mtu_discovery_config: None,
+        ..PathConfig::default()
+    };
+    let small_path = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, Some(small))
+        .unwrap();
+    let large_path = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, Some(large))
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let small_group = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(small_path, 0u8)]);
+    let large_group = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(large_path, 0u8)]);
+    (pair, client_ch, server_ch, small_group, large_group)
+}
+
+/// A group's datagram bound is its carrying path's, the default group's is the connection's, and
+/// an unknown group has none
+#[test]
+fn max_size_on_group_tracks_carrying_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _server_ch, small_group, large_group) =
+        pair_with_divergent_mtu_groups();
+
+    let small_path = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .paths(small_group)
+        .unwrap()[0];
+    let dg = pair.client_datagrams(client_ch);
+    // The group's bound equals its single carrying path's, and the smaller-MTU path is smaller.
+    assert_eq!(dg.max_size_on_group(small_group), dg.max_size(Some(small_path)));
+    assert!(dg.max_size_on_group(small_group) < dg.max_size_on_group(large_group));
+    // The default group spans every path, so it matches the connection-wide bound.
+    assert_eq!(dg.max_size_on_group(GroupId::DEFAULT), dg.max_size(None));
+    // A group that was never created has no bound.
+    assert_eq!(dg.max_size_on_group(GroupId(0xFF)), None);
+}
+
+/// `send_on_group` admits against the group's carrying-path bound, not the connection's
+#[test]
+fn send_on_group_rejects_datagram_too_large_for_group() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _server_ch, small_group, large_group) =
+        pair_with_divergent_mtu_groups();
+
+    // The largest datagram the large-MTU group accepts. The connection can carry it, but the
+    // small-MTU group's only path cannot.
+    let big = pair
+        .client_datagrams(client_ch)
+        .max_size_on_group(large_group)
+        .unwrap();
+    pair.client_datagrams(client_ch)
+        .send_on_group(large_group, vec![0u8; big].into(), true)
+        .unwrap();
+    assert_matches!(
+        pair.client_datagrams(client_ch).send_on_group(
+            small_group,
+            vec![0u8; big].into(),
+            true
+        ),
+        Err(SendDatagramError::TooLarge)
+    );
+}
+
 #[test]
 fn per_path_idle_timeout() {
     let _guard = subscribe();

@@ -300,9 +300,9 @@ impl SendStream {
     /// error code and subsequent writes will fail with [`WriteError::Stopped`].
     ///
     /// Returns `Err` if the stream has already been closed or the group was never created.
-    pub fn set_group(&mut self, group: GroupId) -> Result<(), GroupError> {
+    pub fn set_group(&mut self, group_id: GroupId) -> Result<(), GroupError> {
         let mut conn = self.conn.state.lock("SendStream::set_group");
-        conn.inner.send_stream(self.stream).set_group(group)?;
+        conn.inner.send_stream(self.stream).set_group(group_id)?;
         // The stream's pending data may now be eligible on a path that was idle until now
         conn.wake();
         Ok(())

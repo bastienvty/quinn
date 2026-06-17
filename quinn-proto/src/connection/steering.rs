@@ -114,12 +114,12 @@ impl<'a> Groups<'a> {
     /// [`GroupError::DefaultGroup`] for [`GroupId::DEFAULT`], which is immutable.
     pub fn set_priority(
         &mut self,
-        group: GroupId,
-        path: impl IntoPathId,
+        group_id: GroupId,
+        path_id: impl IntoPathId,
         priority: u8,
     ) -> Result<(), GroupError> {
         self.steering
-            .set_group_priority(group, PathId(path.as_raw()), priority)
+            .set_group_priority(group_id, PathId(path_id.as_raw()), priority)
     }
 
     /// Grow every payload column for the new group and release its [`GroupId`]
@@ -127,9 +127,9 @@ impl<'a> Groups<'a> {
     /// The single place that extends the columns, so they cannot drift out of lockstep with
     /// the steering registry. The columns each gain exactly one slot, at the new group's
     /// index.
-    fn register(&mut self, group: GroupId) {
-        self.streams.push_group_queue(group);
-        self.datagrams.push_group_queue(group);
+    fn register(&mut self, group_id: GroupId) {
+        self.streams.push_group_queue(group_id);
+        self.datagrams.push_group_queue(group_id);
     }
 }
 
@@ -411,13 +411,13 @@ impl Steering {
     }
 
     /// Queue a group event if a group's suspension state flipped across a mutation
-    fn note_transition(&mut self, group: GroupId, was_suspended: bool, is_suspended: bool) {
+    fn note_transition(&mut self, group_id: GroupId, was_suspended: bool, is_suspended: bool) {
         if was_suspended == is_suspended {
             return;
         }
         self.events.push_back(match is_suspended {
-            true => GroupEvent::Suspended { group },
-            false => GroupEvent::Resumed { group },
+            true => GroupEvent::Suspended { id: group_id },
+            false => GroupEvent::Resumed { id: group_id },
         });
     }
 }
@@ -601,7 +601,7 @@ pub enum GroupEvent {
     /// replacement path and adding it to the group.
     Suspended {
         /// The group that can no longer transmit
-        group: GroupId,
+        id: GroupId,
     },
     /// A suspended steering group regained a usable candidate path
     ///
@@ -609,6 +609,6 @@ pub enum GroupEvent {
     /// work is needed.
     Resumed {
         /// The group that can transmit again
-        group: GroupId,
+        id: GroupId,
     },
 }
