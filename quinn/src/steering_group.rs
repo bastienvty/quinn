@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use proto::{GroupError, GroupId, IntoPathId, PathId, PathStats};
+use std::fmt;
 
 use crate::connection::{ConnectionRef, SendDatagram, SendDatagramError};
 
@@ -23,6 +24,20 @@ pub struct SteeringGroup {
     conn: ConnectionRef,
 }
 
+impl PartialEq for SteeringGroup {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for SteeringGroup {}
+
+impl fmt::Display for SteeringGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "group {}", self.id)
+    }
+}
+
 impl SteeringGroup {
     pub(crate) fn new(id: GroupId, conn: ConnectionRef) -> Self {
         Self { id, conn }
@@ -33,6 +48,11 @@ impl SteeringGroup {
     /// [`SendStream::set_group`]: crate::SendStream::set_group
     pub fn id(&self) -> GroupId {
         self.id
+    }
+
+    /// Is this group the DEFAULT group?
+    pub fn is_default(&self) -> bool {
+        matches!(self.id, GroupId::DEFAULT)
     }
 
     /// Add a candidate path to the group, or re-rank an existing one

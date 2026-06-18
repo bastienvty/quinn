@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -65,6 +66,20 @@ pub struct Path {
     /// The unique identifier for this path.
     pub(crate) id: PathId,
     pub(crate) conn: ConnectionRef,
+}
+
+impl PartialEq for Path {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Path {}
+
+impl fmt::Display for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "path {}", self.id)
+    }
 }
 
 impl Path {

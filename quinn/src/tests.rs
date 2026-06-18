@@ -1024,3 +1024,105 @@ async fn open_path() {
     let new_path = conn.open_path(local, remote, None).unwrap().await.unwrap();
     assert_eq!(u32::from(new_path.id), 1);
 }
+
+#[tokio::test]
+async fn failover_on_path_close() {
+    let _guard = subscribe();
+
+    // A two-candidate group needs two additional paths beyond the initial one.
+    let mut transport_config = TransportConfig::default();
+    transport_config
+        .max_additional_paths(2)
+        .packet_scheduler(Arc::new(RoundRobinSchedulerConfig));
+    let endpoint = endpoint_with_config(transport_config);
+
+    let (conn, server_conn) = tokio::try_join!(
+        async {
+            endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost")
+                .unwrap()
+                .await
+                .map_err(AcceptError::from)
+        },
+        async { endpoint.accept().await.unwrap().await }
+    )
+    .unwrap();
+
+    // Open the two group paths. They reuse the initial path's addresses, the multipath path id
+    // keeps them distinct.
+    let local = conn.path(PathId::INITIAL).unwrap().local_address().unwrap();
+    let remote = server_conn
+        .path(PathId::INITIAL)
+        .unwrap()
+        .remote_address()
+        .unwrap();
+    let carrying = conn.open_path(local, remote, None).unwrap().await.unwrap();
+    let backup = conn.open_path(local, remote, None).unwrap().await.unwrap();
+    let carrying_id = carrying.id();
+    let backup_id = backup.id();
+
+    // One group, carrying (priority 0) preferred over backup (priority 1).
+    let group = conn.create_group(&[(carrying_id, 0u8), (backup_id, 1u8)]);
+    assert_eq!(group.paths().unwrap(), vec![carrying_id]);
+
+    // Pin a uni stream to the group before its first bytes, so they ride the priority-0 path.
+    let mut send = conn.open_uni().await.unwrap();
+    send.set_group(group.id()).unwrap();
+
+    const FIRST: &[u8] = b"first";
+    const SECOND: &[u8] = b"second";
+
+    send.write_all(FIRST).await.unwrap();
+    let mut recv = server_conn.accept_uni().await.unwrap();
+    let mut buf = [0u8; FIRST.len()];
+    recv.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, FIRST);
+
+    // The first message rode the priority-0 path, and the backup carried none of it.
+    assert!(
+        conn.path(carrying_id)
+            .unwrap()
+            .stats()
+            .unwrap()
+            .frame_tx
+            .stream
+            > 0,
+        "first message should ride the priority-0 path"
+    );
+    assert_eq!(
+        conn.path(backup_id)
+            .unwrap()
+            .stats()
+            .unwrap()
+            .frame_tx
+            .stream,
+        0,
+        "backup must not carry while the priority-0 path is usable"
+    );
+
+    // The carrying path becomes unusable: abandon it. The group fails the stream over to the backup.
+    carrying.close().await.unwrap();
+
+    // The same stream's remaining bytes now ride the backup path, proven end-to-end by the server
+    // reading them off the connection.
+    send.write_all(SECOND).await.unwrap();
+    let mut buf = [0u8; SECOND.len()];
+    recv.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, SECOND);
+
+    assert_eq!(
+        group.paths().unwrap(),
+        vec![backup_id],
+        "group should fail over to the priority-1 path"
+    );
+    assert!(
+        conn.path(backup_id)
+            .unwrap()
+            .stats()
+            .unwrap()
+            .frame_tx
+            .stream
+            > 0,
+        "after failover the stream should ride the priority-1 path"
+    );
+}

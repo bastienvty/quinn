@@ -1717,3 +1717,153 @@ fn per_path_idle_timeout() {
         "expected PathEvent::IdleTimeout for the idle path"
     );
 }
+
+/// A steering group fails a member stream over to its lower-priority path when the carrying path
+/// goes silently dead.
+///
+/// Two paths back one group: `carrying` at priority 0 and `backup` at priority 1. A unidirectional
+/// stream is pinned to the group, so its data rides the priority-0 path. The carrying path is then
+/// left to fall silent until its per-path idle timer fires (`PathEvent::IdleTimeout`), while the
+/// backup path, given a long idle timeout, stays usable and the connection itself stays up. The
+/// group should drop the dead path from its carrying set, leaving the backup, and the stream's
+/// remaining bytes should ride the backup path.
+///
+/// Ignored: liveness-driven failover is not wired yet. `PathTimer::Idle` only emits
+/// `PathEvent::IdleTimeout`; nothing calls `steering.on_path_usable_changed(path, false)` or
+/// abandons the path, so the carrying set never loses the dead path and the stream never moves.
+/// Remove `#[ignore]` once a path going unusable updates the steering carrying set.
+#[ignore = "failover on path liveness loss is not wired: idle/loss never marks a steering candidate unusable"]
+#[test]
+fn stream_group_failover_on_path_idle() {
+    let _guard = subscribe();
+    const CARRYING_IDLE: u64 = 10;
+
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // The priority-0 carrying path idles out quickly; the priority-1 backup is given a long idle
+    // timeout so it survives to take over.
+    let carrying = pair
+        .client_conn_mut(client_ch)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                max_idle_timeout: Some(Duration::from_millis(CARRYING_IDLE)),
+                ..PathConfig::default()
+            }),
+        )
+        .unwrap();
+    let backup = pair
+        .client_conn_mut(client_ch)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                max_idle_timeout: Some(Duration::from_secs(60)),
+                ..PathConfig::default()
+            }),
+        )
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // One group, carrying preferred over backup. Pin a uni stream to it.
+    let group = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(carrying, 0u8), (backup, 1u8)]);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    {
+        let mut send = pair.client_send(client_ch, stream);
+        send.set_group(group).unwrap();
+        send.write(b"first").unwrap();
+    }
+    pair.drive();
+
+    // The group carries on the priority-0 path, so the stream's first bytes ride it.
+    assert_eq!(
+        pair.client_conn_mut(client_ch).groups().paths(group).unwrap(),
+        vec![carrying],
+    );
+    let carrying_stream = pair
+        .client_conn_mut(client_ch)
+        .path(carrying)
+        .unwrap()
+        .stats()
+        .frame_tx
+        .stream;
+    assert!(
+        carrying_stream > 0,
+        "first write should ride the priority-0 path"
+    );
+    let backup_stream = pair
+        .client_conn_mut(client_ch)
+        .path(backup)
+        .unwrap()
+        .stats()
+        .frame_tx
+        .stream;
+    assert_eq!(
+        backup_stream, 0,
+        "backup must not carry while the priority-0 path is usable"
+    );
+
+    // Let the carrying path fall silent until its per-path idle timer fires. The backup path and
+    // the connection itself stay up throughout.
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+    let end = pair.time + Duration::from_millis(20 * CARRYING_IDLE);
+    let mut carrying_idle = false;
+    while pair.time < end && !carrying_idle {
+        if !pair.step() {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time;
+            }
+        }
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            if matches!(event, Event::Path(PathEvent::IdleTimeout { id }) if id == carrying) {
+                carrying_idle = true;
+            }
+        }
+        assert!(!pair.client_conn_mut(client_ch).is_closed());
+        assert!(!pair.server_conn_mut(server_ch).is_closed());
+    }
+    assert!(carrying_idle, "expected the priority-0 path to idle out");
+
+    // The dead path should drop out of the group's carrying set, leaving the backup.
+    assert_eq!(
+        pair.client_conn_mut(client_ch).groups().paths(group).unwrap(),
+        vec![backup],
+        "group should fail over to the priority-1 path"
+    );
+
+    // New bytes on the same stream should now ride the backup path.
+    let backup_before = pair
+        .client_conn_mut(client_ch)
+        .path(backup)
+        .unwrap()
+        .stats()
+        .frame_tx
+        .stream;
+    {
+        let mut send = pair.client_send(client_ch, stream);
+        send.write(b"second").unwrap();
+    }
+    pair.drive();
+    let backup_after = pair
+        .client_conn_mut(client_ch)
+        .path(backup)
+        .unwrap()
+        .stats()
+        .frame_tx
+        .stream;
+    assert!(
+        backup_after > backup_before,
+        "after failover the stream should ride the priority-1 path"
+    );
+}

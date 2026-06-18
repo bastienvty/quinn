@@ -161,7 +161,7 @@ impl fmt::Display for GroupId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::DEFAULT => write!(f, "default"),
-            Self(n) => write!(f, "group {n}"),
+            Self(n) => write!(f, "{n}"),
         }
     }
 }
