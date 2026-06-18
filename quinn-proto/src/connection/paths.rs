@@ -122,6 +122,21 @@ impl<'a> Path<'a> {
         self.state.stats
     }
 
+    /// Resets path-specific settings.
+    ///
+    /// This will force-reset several subsystems related to a specific network path.
+    /// Currently this is the congestion controller, round-trip estimator, and the MTU
+    /// discovery.
+    ///
+    /// This is useful when it is known the underlying network path has changed and the old
+    /// state of these subsystems is no longer valid or optimal. In this case it might be
+    /// faster or reduce loss to settle on optimal values by restarting from the initial
+    /// configuration in the [`TransportConfig`].
+    pub fn reset(&mut self, now: Instant) {
+        let id = self.id;
+        self.data_mut().reset(now, id);
+    }
+
     // The unwraps are safe: `Connection::path` only constructs `Path` for active paths
     fn data(&self) -> &PathData {
         self.state.data.active().unwrap()

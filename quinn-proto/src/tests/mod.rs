@@ -2474,6 +2474,29 @@ fn connect_detects_mtu() {
 }
 
 #[test]
+fn path_reset_restores_initial_subsystems() {
+    let _guard = subscribe();
+
+    let mut pair = Pair::default();
+    pair.mtu = 1500;
+    let (client_ch, _server_ch) = pair.connect();
+    pair.drive();
+
+    // MTU discovery has raised the path MTU well above the 1200-byte initial value.
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1452);
+
+    // Resetting the path discards the discovered state and restarts its subsystems from the
+    // initial configuration, so the MTU drops back to the initial value.
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .path(PATH_ID)
+        .unwrap()
+        .reset(now);
+
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1200);
+}
+
+#[test]
 fn migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size() {
     let _guard = subscribe();
 

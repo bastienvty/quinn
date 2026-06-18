@@ -1304,33 +1304,15 @@ impl Connection {
             .unwrap_or_default()
     }
 
-    /// Resets path-specific settings.
-    ///
-    /// This will force-reset several subsystems related to a specific network path.
-    /// Currently this is the congestion controller, round-trip estimator, and the MTU
-    /// discovery.
-    ///
-    /// This is useful when it is known the underlying network path has changed and the old
-    /// state of these subsystems is no longer valid or optimal. In this case it might be
-    /// faster or reduce loss to settle on optimal values by restarting from the initial
-    /// configuration in the [`TransportConfig`].
-    pub fn path_changed(&mut self, now: Instant, path_id: PathId) {
-        if let Some(data) = self
-            .paths
-            .get_mut(path_id)
-            .and_then(|path| path.data.active_mut())
-        {
-            data.reset(now, path_id);
-        }
-    }
-
     /// Apply a new [`PathConfig`] to an existing path and restart its path-specific subsystems
     ///
     /// Replaces the [`PathConfig`] currently associated with `path_id` and resets the
     /// congestion controller, round-trip estimator, and MTU discovery using the new values.
-    /// Future calls to [`Self::path_changed`] will also use this configuration.
+    /// Future calls to [`Path::reset`] will also use this configuration.
     ///
     /// Has no effect if `path_id` refers to an unknown path or one that is not yet active.
+    ///
+    /// [`Path::reset`]: crate::Path::reset
     pub fn reconfigure_path(&mut self, now: Instant, path_id: PathId, config: PathConfig) {
         if let Some(data) = self
             .paths
