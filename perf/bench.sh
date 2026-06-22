@@ -11,14 +11,16 @@ err_line=0; err_cmd=""
 trap 'err_line=$LINENO; err_cmd=$BASH_COMMAND' ERR
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
-BRANCHES="main,mpquic,opti"
+BRANCHES="main,noq,mpquic,failover"
 BINARY_OVERRIDES=""
+SRC_REF_OVERRIDES=""
 DURATION=15
 TOOLS="stat,record,callgrind"
 WORKLOADS="default,1m"
 OUTPUT_DIR=""
 PORT=4433
 CALLGRIND_DURATION=10
+CALLGRIND_REQUESTS=""
 
 # ── Colors ────────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'
@@ -33,12 +35,21 @@ Options:
   -b, --branches            Comma-separated branch names (default: main,mpquic,opti)
   -B, --binaries            Custom binary paths as name=path pairs, comma-separated
                             (default: bin/perf_<name> for each branch)
+  -S, --src-refs            Git ref per branch for --auto source-line annotation, as
+                            name=ref pairs, comma-separated (default: the branch name).
+                            Needed when a bench name differs from its git ref, e.g.
+                            mpquic=cysec-mpquic,failover=feat/path-failover
   -d, --duration            Test duration in seconds (default: 15)
   -t, --tools               Comma-separated: stat,record,callgrind (default: stat,record,callgrind)
   -w, --workloads           Comma-separated: default,1m (default: default,1m)
   -o, --output              Output directory (default: perf/results/runs/<timestamp>)
   -p, --port                Server port (default: 4433)
       --callgrind-duration  Callgrind duration in seconds (default: 10, ~50x slower)
+      --callgrind-requests  Stop the callgrind run after N completed requests instead
+                            of after --callgrind-duration. Fixed work per run makes
+                            Ir/Request comparable across runs/branches (removes the
+                            request-count skew from time-bounded runs). Recommended for
+                            before/after comparisons.
   -h, --help                Show this help
 
 Workloads:
@@ -71,12 +82,14 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -b|--branches)         BRANCHES="$2"; shift 2 ;;
         -B|--binaries)         BINARY_OVERRIDES="$2"; shift 2 ;;
+        -S|--src-refs)         SRC_REF_OVERRIDES="$2"; shift 2 ;;
         -d|--duration)         DURATION="$2"; shift 2 ;;
         -t|--tools)            TOOLS="$2"; shift 2 ;;
         -w|--workloads)        WORKLOADS="$2"; shift 2 ;;
         -o|--output)           OUTPUT_DIR="$2"; shift 2 ;;
         -p|--port)             PORT="$2"; shift 2 ;;
         --callgrind-duration)  CALLGRIND_DURATION="$2"; shift 2 ;;
+        --callgrind-requests)  CALLGRIND_REQUESTS="$2"; shift 2 ;;
         -h|--help)             usage ;;
         *) echo -e "${RED}Unknown option: $1${RESET}"; usage ;;
     esac
@@ -104,6 +117,20 @@ if [[ -n "$BINARY_OVERRIDES" ]]; then
         name="${ov%%=*}"
         path="${ov#*=}"
         BINARY_MAP["$name"]="$path"
+    done
+fi
+
+# Build source-ref map: bench branch name -> git ref to snapshot for --auto source
+# annotation. Defaults to the branch name; override when the name differs from the
+# ref the binary was built from (e.g. mpquic=cysec-mpquic).
+declare -A SRC_REF_MAP
+for b in "${BRANCH_LIST[@]}"; do
+    SRC_REF_MAP["$b"]="$b"
+done
+if [[ -n "$SRC_REF_OVERRIDES" ]]; then
+    IFS=',' read -ra SREFS <<< "$SRC_REF_OVERRIDES"
+    for ov in "${SREFS[@]}"; do
+        SRC_REF_MAP["${ov%%=*}"]="${ov#*=}"
     done
 fi
 
@@ -566,8 +593,15 @@ run_profile() {
     # ── 4. callgrind ──────────────────────────────────────────────────────
     if tool_enabled callgrind; then
         local cg_args
-        cg_args="$(workload_client_args "$workload" "$CALLGRIND_DURATION")"
-        log "  callgrind (${CALLGRIND_DURATION}s, ~50x slower)..."
+        if [[ -n "$CALLGRIND_REQUESTS" ]]; then
+            # Bound by completed requests, not time. Use a generous duration cap (300s)
+            # so the request count is what actually ends the run.
+            cg_args="$(workload_client_args "$workload" 300) --requests $CALLGRIND_REQUESTS"
+            log "  callgrind (${CALLGRIND_REQUESTS} requests, ~50x slower)..."
+        else
+            cg_args="$(workload_client_args "$workload" "$CALLGRIND_DURATION")"
+            log "  callgrind (${CALLGRIND_DURATION}s, ~50x slower)..."
+        fi
         start_server "$bin"
         # shellcheck disable=SC2086
         valgrind --tool=callgrind --callgrind-out-file="${prefix}_callgrind.out" \
@@ -580,28 +614,45 @@ run_profile() {
         cg_ir="$(echo "$cg_data" | cut -d',' -f1)"
         ok "Ir: ${cg_ir:-N/A}"
 
-        log "  callgrind_annotate..."
-        # Use a per-branch source snapshot so annotations map to the correct source.
-        # The callgrind output contains absolute paths rooted at REPO_ROOT; we export
-        # the branch's source tree into a temp dir and rewrite those paths in a copy
-        # of the callgrind output so callgrind_annotate picks up the right files.
-        # local cg_out="${prefix}_callgrind.out"
-        # local src_snapshot=""
-        # if git rev-parse --verify "$branch" &>/dev/null; then
-        #     src_snapshot="$(mktemp -d)"
-        #     git -C "$REPO_ROOT" archive "$branch" | tar -x -C "$src_snapshot"
-        #     local cg_out_patched
-        #     cg_out_patched="$(mktemp)"
-        #     sed "s|${REPO_ROOT}|${src_snapshot}|g" "$cg_out" > "$cg_out_patched"
-        #     callgrind_annotate "$cg_out_patched" > "${prefix}_callgrind_annotate.txt" 2>/dev/null || true
-        #     rm -f "$cg_out_patched"
-        #     rm -rf "$src_snapshot"
-        # else
-        #     callgrind_annotate "$cg_out" > "${prefix}_callgrind_annotate.txt" 2>/dev/null || true
-        # fi
+        # Flat, per-function, self-cost (exclusive) annotation. Good for "which
+        # function executes the most instructions", but it cannot see inside a
+        # function: code the compiler inlined (e.g. a scan inlined into a hot loop)
+        # is lumped into the enclosing function's self-cost.
+        log "  callgrind_annotate (flat, self-cost)..."
         callgrind_annotate "${prefix}_callgrind.out" > "${prefix}_callgrind_annotate.txt" 2>/dev/null || true
         if [[ -s "${prefix}_callgrind_annotate.txt" ]]; then
             ok "Annotate: ${prefix}_callgrind_annotate.txt"
+        fi
+
+        # Source-line annotation (--auto) splits each hot function's cost across its
+        # individual source lines, which is the only way to attribute cost to inlined
+        # code. --inclusive rolls callee costs up into the calling line, so a line
+        # that calls into a map/queue shows the full lookup cost, not just the call.
+        #
+        # The .out records workspace source as absolute paths under REPO_ROOT, so
+        # --auto resolves them against the working tree — line-accurate only for the
+        # branch currently checked out. To annotate another branch's binary, snapshot
+        # that branch's source (git archive) and rewrite the paths to point at it.
+        # Map a bench branch to its git ref with -S/--src-refs; defaults to the
+        # branch name itself.
+        log "  callgrind_annotate (--auto, source-line, inclusive)..."
+        local ref="${SRC_REF_MAP[$branch]:-$branch}"
+        local auto_out="${prefix}_callgrind_annotate_auto.txt"
+        if git -C "$REPO_ROOT" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null 2>&1; then
+            local snap patched
+            snap="$(mktemp -d)"
+            patched="$(mktemp)"
+            git -C "$REPO_ROOT" archive "$ref" | tar -x -C "$snap"
+            sed "s|${REPO_ROOT}|${snap}|g" "${prefix}_callgrind.out" > "$patched"
+            callgrind_annotate --inclusive=yes --auto=yes "$patched" > "$auto_out" 2>/dev/null || true
+            rm -f "$patched"; rm -rf "$snap"
+            [[ -s "$auto_out" ]] && ok "Source-line annotate (ref: $ref): $auto_out"
+        else
+            callgrind_annotate --inclusive=yes --auto=yes "${prefix}_callgrind.out" > "$auto_out" 2>/dev/null || true
+            if [[ -s "$auto_out" ]]; then
+                warn "Source ref '$ref' not found; --auto lines reflect the working tree (accurate only for the checked-out branch). Map it with -S $branch=<ref>."
+                ok "Source-line annotate (working tree): $auto_out"
+            fi
         fi
     fi
 }

@@ -7,6 +7,10 @@
 .vscode
 .zed
 .worktrees
+.analysis
 
 cargo-test-*
 tarpaulin-report.html
+
+perf/bin
+perf/results

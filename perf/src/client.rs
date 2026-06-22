@@ -2,7 +2,10 @@
 use std::path::PathBuf;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -11,7 +14,7 @@ use bytes::Bytes;
 use clap::Parser;
 use quinn::{TokioRuntime, crypto::rustls::QuicClientConfig};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tracing::{debug, error, info};
 
 use crate::{
@@ -55,6 +58,14 @@ pub struct Opt {
     /// The time to run in seconds
     #[clap(long, default_value = "60")]
     duration: u64,
+    /// Stop after this many requests complete (0 = run until --duration)
+    ///
+    /// Bounds the run by a fixed amount of work instead of wall-clock time, so
+    /// per-request metrics (e.g. callgrind Ir/request) are comparable across runs.
+    /// With concurrency > 1 the final count may slightly overshoot. --duration still
+    /// applies as a safety cap.
+    #[clap(long, default_value = "0")]
+    requests: u64,
     /// The interval in seconds at which stats are reported
     #[clap(long, default_value = "1")]
     interval: u64,
@@ -142,6 +153,10 @@ pub async fn run(opt: Opt) -> Result<()> {
 
     info!("established");
 
+    // Counts completed requests and signals once `--requests` is reached.
+    let completed = Arc::new(AtomicU64::new(0));
+    let target_reached = Arc::new(Notify::new());
+
     let drive_fut = async {
         tokio::try_join!(
             drive_uni(
@@ -149,14 +164,20 @@ pub async fn run(opt: Opt) -> Result<()> {
                 stream_stats.clone(),
                 opt.uni_requests,
                 opt.upload_size,
-                opt.download_size
+                opt.download_size,
+                opt.requests,
+                completed.clone(),
+                target_reached.clone(),
             ),
             drive_bi(
                 connection.clone(),
                 stream_stats.clone(),
                 opt.bi_requests,
                 opt.upload_size,
-                opt.download_size
+                opt.download_size,
+                opt.requests,
+                completed.clone(),
+                target_reached.clone(),
             )
         )
     };
@@ -180,9 +201,22 @@ pub async fn run(opt: Opt) -> Result<()> {
         }
     };
 
+    // Resolves once `--requests` completions are reached; never resolves when 0.
+    let target_fut = async {
+        if opt.requests == 0 {
+            std::future::pending::<()>().await;
+        } else {
+            target_reached.notified().await;
+        }
+    };
+
     tokio::select! {
         _ = drive_fut => {}
         _ = stats_fut => {}
+        _ = target_fut => {
+            info!("request target reached, shutting down");
+            connection.close(0u32.into(), b"done");
+        }
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down");
             connection.close(0u32.into(), b"interrupted");
@@ -247,12 +281,16 @@ async fn drain_stream(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_uni(
     connection: quinn::Connection,
     stream_stats: OpenStreamStats,
     concurrency: u64,
     upload: u64,
     download: u64,
+    target: u64,
+    completed: Arc<AtomicU64>,
+    target_reached: Arc<Notify>,
 ) -> Result<()> {
     if concurrency == 0 {
         return Ok(());
@@ -267,13 +305,24 @@ async fn drive_uni(
 
         debug!("sending request on {}", send.id());
         let connection = connection.clone();
+        let completed = completed.clone();
+        let target_reached = target_reached.clone();
         tokio::spawn(async move {
             if let Err(e) = request_uni(send, connection, upload, download, stream_stats).await {
                 error!("sending request failed: {:#}", e);
+            } else {
+                count_completion(target, &completed, &target_reached);
             }
 
             drop(permit);
         });
+    }
+}
+
+/// Records one completed request and signals once `target` (if non-zero) is reached.
+fn count_completion(target: u64, completed: &AtomicU64, target_reached: &Notify) {
+    if target != 0 && completed.fetch_add(1, Ordering::Relaxed) + 1 >= target {
+        target_reached.notify_one();
     }
 }
 
@@ -323,12 +372,16 @@ async fn request(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_bi(
     connection: quinn::Connection,
     stream_stats: OpenStreamStats,
     concurrency: u64,
     upload: u64,
     download: u64,
+    target: u64,
+    completed: Arc<AtomicU64>,
+    target_reached: Arc<Notify>,
 ) -> Result<()> {
     if concurrency == 0 {
         return Ok(());
@@ -342,9 +395,13 @@ async fn drive_bi(
         let stream_stats = stream_stats.clone();
 
         debug!("sending request on {}", send.id());
+        let completed = completed.clone();
+        let target_reached = target_reached.clone();
         tokio::spawn(async move {
             if let Err(e) = request_bi(send, recv, upload, download, stream_stats).await {
                 error!("request failed: {:#}", e);
+            } else {
+                count_completion(target, &completed, &target_reached);
             }
 
             drop(permit);
