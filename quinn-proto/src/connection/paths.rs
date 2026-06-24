@@ -546,9 +546,14 @@ pub(super) enum Liveness {
     /// No longer passing traffic
     ///
     /// Retained so it can recover, but failover routes away from it until it does.
-    Failed,
+    Failed { cause: FailCause },
     /// Closed and no longer part of the connection, pending removal
     Abandoned,
+}
+
+pub(super) enum FailCause {
+    LocalLinkDown,
+    RemoteUnreachable,
 }
 
 /// Description of a particular network path
@@ -802,6 +807,41 @@ impl PathData {
 
     pub(super) fn abandon(&mut self) {
         self.liveness = Liveness::Abandoned;
+    }
+
+    /// Fail the path over because its local link went down, keeping its identity for recovery
+    ///
+    /// A path that has not been validated, or is already abandoned, is left alone. Any other path
+    /// moves to [`Liveness::Failed`] with [`FailCause::LocalLinkDown`], replacing a prior failure
+    /// cause so recovery waits for the link rather than for the network. Returns whether the path
+    /// should now be parked, so the caller can route selection away from it and quiet its timers.
+    pub(super) fn local_link_down(&mut self) -> bool {
+        if matches!(self.liveness, Liveness::Validating | Liveness::Abandoned) {
+            return false;
+        }
+        self.liveness = Liveness::Failed {
+            cause: FailCause::LocalLinkDown,
+        };
+        true
+    }
+
+    /// Recover a locally-downed path once its link is back, returning it to service directly
+    ///
+    /// Only reverses [`FailCause::LocalLinkDown`]. The path was validated before it went down, so
+    /// it returns straight to [`Liveness::Usable`] with no re-validation. A path failed for any
+    /// other reason is left for the usual detection to recover, since a local link event says
+    /// nothing about the network beyond the first hop. Returns whether the path was revived.
+    pub(super) fn local_link_up(&mut self) -> bool {
+        if matches!(
+            self.liveness,
+            Liveness::Failed {
+                cause: FailCause::LocalLinkDown
+            }
+        ) {
+            self.liveness = Liveness::Usable;
+            return true;
+        }
+        false
     }
 }
 

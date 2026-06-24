@@ -124,6 +124,28 @@ impl Path {
         Ok(())
     }
 
+    /// Report that the local interface backing this path went down or came back up
+    ///
+    /// Call this from a local link-state source, for example an `rtnetlink` watcher, naming the
+    /// path that runs over the affected interface. With `up` set to `false` the path fails over to
+    /// other paths without being abandoned and stops being probed. With `up` set to `true` a path
+    /// this previously downed returns to service directly. See
+    /// [`Connection::set_path_link_up`] for the full semantics.
+    ///
+    /// [`Connection::set_path_link_up`]: proto::Connection::set_path_link_up
+    pub fn set_link_up(&self, up: bool) -> Result<(), PathError> {
+        let mut state = self.conn.state.lock("set_path_link_up");
+        if state.error.is_some() {
+            return Ok(());
+        }
+        // Surface a clear error if the path no longer exists.
+        let _ = state.inner.path(self.id)?;
+        let now = state.runtime.now();
+        state.inner.set_path_link_up(now, self.id, up);
+        state.wake();
+        Ok(())
+    }
+
     /// The DSCP value of this path, if any
     ///
     /// This is the value used for outgoing packets on this path. It is `None` if the

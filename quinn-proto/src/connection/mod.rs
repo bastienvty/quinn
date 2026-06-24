@@ -1326,6 +1326,39 @@ impl Connection {
         }
     }
 
+    /// Report that the local interface backing `path_id` went down or came back up
+    ///
+    /// Driven by the application from a local link event, for example an `rtnetlink` watcher. The
+    /// application tracks which path runs over which interface, so it names the path directly rather
+    /// than an address, which may already be gone by the time the interface drops.
+    ///
+    /// With `up` set to `false` the path fails over without being abandoned: selection routes
+    /// traffic to other paths while this path keeps its identity and validation, and its keepalive
+    /// and idle timers are quieted so a downed link is neither probed nor allowed to time the path
+    /// out. With `up` set to `true` a path this signal previously downed returns to service
+    /// directly, with no re-validation. A path that failed for any other reason, or is not yet
+    /// validated, is left untouched, since a local link event says nothing about the network beyond
+    /// the first hop.
+    pub fn set_path_link_up(&mut self, now: Instant, path_id: PathId, up: bool) {
+        if let Some(path) = self.path_mut(path_id) {
+            if up {
+                if path.local_link_up() {
+                    self.steering.on_path_usable_changed(path_id, true);
+                    self.reset_keep_alive(now, path_id);
+                    self.reset_path_idle_timeout(now, path_id);
+                }
+            } else if path.local_link_down() {
+                self.steering.on_path_usable_changed(path_id, false);
+                // Quiet the keepalive (no point probing a dead link) and the per-path idle timer (the
+                // path is retained for recovery, not idle). Loss detection is left running so data in
+                // flight is still recovered through the normal machinery.
+                self.timers
+                    .stop(Timer::PerPath(path_id, PathTimer::KeepAlive));
+                self.timers.stop(Timer::PerPath(path_id, PathTimer::Idle));
+            }
+        }
+    }
+
     /// Modify the number of remotely initiated streams that may be concurrently open
     ///
     /// No streams may be opened by the peer unless fewer than `count` are already open. Large
