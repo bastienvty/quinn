@@ -525,12 +525,19 @@ impl fmt::Debug for PathDataState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailCause {
+    LocalLinkDown,
+    RemoteUnreachable,
+}
+
 /// How usable a path is, from initial address validation through to abandonment
 ///
 /// This layers two concerns. [`Self::Validating`] reflects QUIC address validation and the
 /// anti-amplification limit it imposes. The remaining states track path health for failover
 /// once the path is usable.
-pub(super) enum Liveness {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Liveness {
     /// The peer's address is not yet validated
     ///
     /// Held under the 3x anti-amplification limit until a sent PATH_CHALLENGE is answered by a
@@ -551,9 +558,18 @@ pub(super) enum Liveness {
     Abandoned,
 }
 
-pub(super) enum FailCause {
-    LocalLinkDown,
-    RemoteUnreachable,
+impl Liveness {
+    fn validating(&self) -> bool {
+        matches!(self, Self::Validating)
+    }
+
+    fn eligible(&self) -> bool {
+        matches!(self, Self::Usable | Self::Degraded)
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
 }
 
 /// Description of a particular network path
@@ -802,7 +818,7 @@ impl PathData {
     }
 
     pub(super) fn is_validated(&self) -> bool {
-        !matches!(self.liveness, Liveness::Validating) && self.is_usable()
+        !self.liveness.validating() && self.is_usable()
     }
 
     pub(super) fn abandon(&mut self) {
@@ -825,11 +841,28 @@ impl PathData {
     /// cause so recovery waits for the link rather than for the network. Returns whether the path
     /// should now be parked, so the caller can route selection away from it and quiet its timers.
     pub(super) fn local_link_down(&mut self) -> bool {
-        if matches!(self.liveness, Liveness::Validating | Liveness::Abandoned) {
+        if !self.is_validated() {
             return false;
         }
         self.liveness = Liveness::Failed {
             cause: FailCause::LocalLinkDown,
+        };
+        true
+    }
+
+    /// Fail the path over because its idle timer fired, keeping its identity for recovery
+    ///
+    /// Only a path that is still eligible to carry traffic is failed. An unvalidated, already
+    /// failed, or abandoned path is left alone. The path moves to [`Liveness::Failed`] with
+    /// [`FailCause::RemoteUnreachable`], the same network-side cause a probe-miss would set, so a
+    /// later fresh acknowledgement is allowed to recover it. Returns whether the path just became
+    /// ineligible, so the caller can route selection away from it.
+    pub(super) fn idle_timeout(&mut self) -> bool {
+        if !self.liveness.eligible() {
+            return false;
+        }
+        self.liveness = Liveness::Failed {
+            cause: FailCause::RemoteUnreachable,
         };
         true
     }

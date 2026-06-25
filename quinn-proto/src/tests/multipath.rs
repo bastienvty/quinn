@@ -1447,7 +1447,8 @@ fn datagram_round_robin_across_groups() {
 }
 
 /// Open two validated paths with fixed, divergent MTUs and return a group pinned to each
-fn pair_with_divergent_mtu_groups() -> (Pair, ConnectionHandle, ConnectionHandle, GroupId, GroupId) {
+fn pair_with_divergent_mtu_groups() -> (Pair, ConnectionHandle, ConnectionHandle, GroupId, GroupId)
+{
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
@@ -1501,7 +1502,10 @@ fn max_size_on_group_tracks_carrying_path() {
         .unwrap()[0];
     let dg = pair.client_datagrams(client_ch);
     // The group's bound equals its single carrying path's, and the smaller-MTU path is smaller.
-    assert_eq!(dg.max_size_on_group(small_group), dg.max_size(Some(small_path)));
+    assert_eq!(
+        dg.max_size_on_group(small_group),
+        dg.max_size(Some(small_path))
+    );
     assert!(dg.max_size_on_group(small_group) < dg.max_size_on_group(large_group));
     // The default group spans every path, so it matches the connection-wide bound.
     assert_eq!(dg.max_size_on_group(GroupId::DEFAULT), dg.max_size(None));
@@ -1526,11 +1530,8 @@ fn send_on_group_rejects_datagram_too_large_for_group() {
         .send_on_group(large_group, vec![0u8; big].into(), true)
         .unwrap();
     assert_matches!(
-        pair.client_datagrams(client_ch).send_on_group(
-            small_group,
-            vec![0u8; big].into(),
-            true
-        ),
+        pair.client_datagrams(client_ch)
+            .send_on_group(small_group, vec![0u8; big].into(), true),
         Err(SendDatagramError::TooLarge)
     );
 }
@@ -1586,7 +1587,12 @@ fn datagram_group_failover_to_smaller_mtu() {
         Some(big),
         pair.client_datagrams(client_ch).max_size(Some(large_path))
     );
-    assert!(big > pair.client_datagrams(client_ch).max_size(Some(small_path)).unwrap());
+    assert!(
+        big > pair
+            .client_datagrams(client_ch)
+            .max_size(Some(small_path))
+            .unwrap()
+    );
 
     let rx_large_before = pair
         .server_conn_mut(server_ch)
@@ -1646,7 +1652,8 @@ fn datagram_group_failover_to_smaller_mtu() {
     );
     assert!(small_max < big);
     assert_matches!(
-        pair.client_datagrams(client_ch).send_on_group(group, vec![0u8; big].into(), false),
+        pair.client_datagrams(client_ch)
+            .send_on_group(group, vec![0u8; big].into(), false),
         Err(SendDatagramError::TooLarge)
     );
 
@@ -1727,16 +1734,15 @@ fn per_path_idle_timeout() {
 /// backup path, given a long idle timeout, stays usable and the connection itself stays up. The
 /// group should drop the dead path from its carrying set, leaving the backup, and the stream's
 /// remaining bytes should ride the backup path.
-///
-/// Ignored: liveness-driven failover is not wired yet. `PathTimer::Idle` only emits
-/// `PathEvent::IdleTimeout`; nothing calls `steering.on_path_usable_changed(path, false)` or
-/// abandons the path, so the carrying set never loses the dead path and the stream never moves.
-/// Remove `#[ignore]` once a path going unusable updates the steering carrying set.
-#[ignore = "failover on path liveness loss is not wired: idle/loss never marks a steering candidate unusable"]
 #[test]
 fn stream_group_failover_on_path_idle() {
     let _guard = subscribe();
-    const CARRYING_IDLE: u64 = 10;
+    // The carrying path's idle timeout must clear the connection-settling window of the setup
+    // drives below. `pair.drive()` advances simulated time through the handshake and path-
+    // validation timer wakeups, so an idle deadline that falls inside that window would fail the
+    // path over before the group is ever built on it. It still stays far below the backup's idle
+    // timeout so it is the path that dies.
+    const CARRYING_IDLE: u64 = 100;
 
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
     let client_addr = pair.client.addr;
@@ -1787,7 +1793,10 @@ fn stream_group_failover_on_path_idle() {
 
     // The group carries on the priority-0 path, so the stream's first bytes ride it.
     assert_eq!(
-        pair.client_conn_mut(client_ch).groups().paths(group).unwrap(),
+        pair.client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap(),
         vec![carrying],
     );
     let carrying_stream = pair
@@ -1837,7 +1846,10 @@ fn stream_group_failover_on_path_idle() {
 
     // The dead path should drop out of the group's carrying set, leaving the backup.
     assert_eq!(
-        pair.client_conn_mut(client_ch).groups().paths(group).unwrap(),
+        pair.client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap(),
         vec![backup],
         "group should fail over to the priority-1 path"
     );

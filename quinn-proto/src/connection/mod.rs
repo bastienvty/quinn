@@ -913,6 +913,9 @@ impl Connection {
                             trace!("path {path_id} idle timeout");
                             self.events
                                 .push_back(Event::Path(PathEvent::IdleTimeout { id: path_id }));
+                            if self.path_data_mut(path_id).idle_timeout() {
+                                self.steering.on_path_usable_changed(path_id, false);
+                            }
                         }
                     }
                 }
