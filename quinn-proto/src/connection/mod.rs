@@ -1348,13 +1348,10 @@ impl Connection {
                     self.reset_path_idle_timeout(now, path_id);
                 }
             } else if path.local_link_down() {
+                let lost_mtu_probe = path.mtud.in_flight_mtu_probe();
                 self.steering.on_path_usable_changed(path_id, false);
-                // Quiet the keepalive (no point probing a dead link) and the per-path idle timer (the
-                // path is retained for recovery, not idle). Loss detection is left running so data in
-                // flight is still recovered through the normal machinery.
-                self.timers
-                    .stop(Timer::PerPath(path_id, PathTimer::KeepAlive));
-                self.timers.stop(Timer::PerPath(path_id, PathTimer::Idle));
+                self.timers.stop_per_path(path_id);
+                self.declare_lost_packets(now, path_id, lost_mtu_probe);
             }
         }
     }
@@ -1996,6 +1993,47 @@ impl Connection {
         );
     }
 
+    fn declare_lost_packets(&mut self, now: Instant, path_id: PathId, lost_mtu_probe: Option<u64>) {
+        let mut size_of_lost_packets = 0u64;
+        let lost_packets: Vec<_> = self
+            .paths
+            .get(path_id)
+            .unwrap()
+            .pns(Epoch::Data)
+            .sent_packets
+            .iter()
+            .filter(|(pn, _)| Some(*pn) != lost_mtu_probe)
+            .map(|(pn, info)| {
+                size_of_lost_packets += info.size as u64;
+                pn
+            })
+            .collect();
+
+        if !lost_packets.is_empty() {
+            trace!(
+                ?path_id,
+                count = lost_packets.len(),
+                lost_bytes = size_of_lost_packets,
+                "packets lost on path abandon"
+            );
+
+            // TODO(@bastienvty): using `now` is an inaccuracy here, but there is no meaningful time-threshold
+            // (`qlog::PacketLostTrigger`) for a packet lost due to path abandonment yet for qlog-0.15.2.
+            // However, an `Unknown` trigger was added in later qlog drafts:
+            // https://github.com/cloudflare/quiche/commit/339a782aa44fd430bd513d2d67b3f29533946b10
+            self.handle_lost_packets(
+                now,
+                Epoch::Data,
+                path_id,
+                lost_packets,
+                now,
+                lost_mtu_probe,
+                size_of_lost_packets,
+                false,
+            );
+        }
+    }
+
     /// Returns the earliest time packets should be declared lost for all live spaces on
     /// a path.
     ///
@@ -2154,45 +2192,8 @@ impl Connection {
                 None => return,
             };
             let lost_mtu_probe = data.mtud.in_flight_mtu_probe();
+            self.declare_lost_packets(now, path_id, lost_mtu_probe);
 
-            let mut size_of_lost_packets = 0u64;
-            let lost_packets: Vec<_> = self
-                .paths
-                .get(path_id)
-                .unwrap()
-                .pns(Epoch::Data)
-                .sent_packets
-                .iter()
-                .filter(|(pn, _)| Some(*pn) != lost_mtu_probe)
-                .map(|(pn, info)| {
-                    size_of_lost_packets += info.size as u64;
-                    pn
-                })
-                .collect();
-
-            if !lost_packets.is_empty() {
-                trace!(
-                    ?path_id,
-                    count = lost_packets.len(),
-                    lost_bytes = size_of_lost_packets,
-                    "packets lost on path abandon"
-                );
-
-                // TODO(@bastienvty): using `now` is an inaccuracy here, but there is no meaningful time-threshold
-                // (`qlog::PacketLostTrigger`) for a packet lost due to path abandonment yet for qlog-0.15.2.
-                // However, an `Unknown` trigger was added in later qlog drafts:
-                // https://github.com/cloudflare/quiche/commit/339a782aa44fd430bd513d2d67b3f29533946b10
-                self.handle_lost_packets(
-                    now,
-                    Epoch::Data,
-                    path_id,
-                    lost_packets,
-                    now,
-                    lost_mtu_probe,
-                    size_of_lost_packets,
-                    false,
-                );
-            }
             self.events.push_back(Event::Path(PathEvent::Abandoned {
                 id: path_id,
                 path_stats,

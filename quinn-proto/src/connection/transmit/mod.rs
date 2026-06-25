@@ -105,6 +105,7 @@ impl<'a> Transmitter<'a> {
         for (path_id, path) in self.conn.active_paths() {
             if self.conn.abandoned_paths.contains(&path_id)
                 || Some(path_id) > self.conn.negotiated_max_path_id()
+                || !path.is_usable()
             {
                 continue;
             }

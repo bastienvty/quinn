@@ -802,11 +802,20 @@ impl PathData {
     }
 
     pub(super) fn is_validated(&self) -> bool {
-        !matches!(self.liveness, Liveness::Validating | Liveness::Abandoned)
+        !matches!(self.liveness, Liveness::Validating) && self.is_usable()
     }
 
     pub(super) fn abandon(&mut self) {
         self.liveness = Liveness::Abandoned;
+    }
+
+    pub(super) fn is_usable(&self) -> bool {
+        !matches!(
+            self.liveness,
+            Liveness::Failed {
+                cause: FailCause::LocalLinkDown
+            } | Liveness::Abandoned
+        )
     }
 
     /// Fail the path over because its local link went down, keeping its identity for recovery
