@@ -1861,11 +1861,10 @@ fn per_path_pto_failure() {
 #[test]
 fn stream_group_failover_on_path_idle() {
     let _guard = subscribe();
-    // The carrying path's idle timeout must clear the connection-settling window of the setup
-    // drives below. `pair.drive()` advances simulated time through the handshake and path-
-    // validation timer wakeups, so an idle deadline that falls inside that window would fail the
-    // path over before the group is ever built on it. It still stays far below the backup's idle
-    // timeout so it is the path that dies.
+    // The `pair.drive()` after writing "first" fast-forwards simulated time by up to `max_ack_delay`
+    // (25ms), the delay the peer holds the stream-data ACK before sending it. The carrying path's
+    // idle timeout must exceed that, or it idles out during setup, before the group is built on it.
+    // It still stays far below the backup's idle timeout so it is the path that dies.
     const CARRYING_IDLE: u64 = 100;
 
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
@@ -2001,5 +2000,182 @@ fn stream_group_failover_on_path_idle() {
     assert!(
         backup_after > backup_before,
         "after failover the stream should ride the priority-1 path"
+    );
+}
+
+/// A steering group fails its member stream over to the backup when the carrying path stops being
+/// acknowledged, detected by consecutive PTOs while application data is outstanding.
+#[test]
+fn stream_group_failover_on_path_pto() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // Default config: no idle timeout, no keep-alive, so only repeated PTOs can fail a path.
+    let carrying = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    let backup = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let group = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(carrying, 0u8), (backup, 1u8)]);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    {
+        let mut send = pair.client_send(client_ch, stream);
+        send.set_group(group).unwrap();
+        send.write(b"first").unwrap();
+    }
+    pair.drive();
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap(),
+        vec![carrying],
+    );
+
+    // Blackhole only the carrying path, both directions, by the connection IDs each peer stamps on
+    // its packets. The backup keeps flowing.
+    let dcids = [
+        pair.client_conn_mut(client_ch)
+            .active_rem_cid(carrying)
+            .unwrap(),
+        pair.server_conn_mut(server_ch)
+            .active_rem_cid(carrying)
+            .unwrap(),
+    ];
+
+    // More data on the pinned stream keeps ack-eliciting bytes outstanding on the carrying path, so
+    // its PTO keeps firing with nothing to acknowledge it.
+    {
+        let mut send = pair.client_send(client_ch, stream);
+        send.write(b"second").unwrap();
+    }
+
+    let end = pair.time + Duration::from_secs(5);
+    while pair.time < end
+        && pair
+            .client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap()
+            == vec![carrying]
+    {
+        if !pair.blackhole_path_step(&dcids) {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time;
+            }
+        }
+        assert!(!pair.client_conn_mut(client_ch).is_closed());
+    }
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap(),
+        vec![backup],
+        "group should fail over to the priority-1 path after consecutive PTOs",
+    );
+}
+
+/// A keep-alive turns an otherwise idle carrying path into a probed one, so the group still fails
+/// over when that path goes unreachable even though no application data is outstanding.
+#[test]
+fn stream_group_failover_on_keep_alive_pto() {
+    let _guard = subscribe();
+    // The keep-alive must be longer than the PTO at the failure threshold
+    // (~base * 2^threshold), otherwise each probe resets the PTO timer before it can fire and the
+    // count never climbs.
+    const KEEP_ALIVE: u64 = 200;
+
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // The carrying path is kept warm by a keep-alive; the backup is left alone.
+    let carrying = pair
+        .client_conn_mut(client_ch)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                keep_alive_interval: Some(Duration::from_millis(KEEP_ALIVE)),
+                ..PathConfig::default()
+            }),
+        )
+        .unwrap();
+    let backup = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let group = pair
+        .client_conn_mut(client_ch)
+        .groups()
+        .create(&[(carrying, 0u8), (backup, 1u8)]);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    {
+        let mut send = pair.client_send(client_ch, stream);
+        send.set_group(group).unwrap();
+        send.write(b"first").unwrap();
+    }
+    pair.drive();
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap(),
+        vec![carrying],
+    );
+
+    let dcids = [
+        pair.client_conn_mut(client_ch)
+            .active_rem_cid(carrying)
+            .unwrap(),
+        pair.server_conn_mut(server_ch)
+            .active_rem_cid(carrying)
+            .unwrap(),
+    ];
+
+    // No further application data: the keep-alive is the only probe, and once the path is
+    // blackholed its unanswered keep-alives drive the PTO count to failure.
+    let end = pair.time + Duration::from_secs(5);
+    while pair.time < end
+        && pair
+            .client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap()
+            == vec![carrying]
+    {
+        if !pair.blackhole_path_step(&dcids) {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time;
+            }
+        }
+        assert!(!pair.client_conn_mut(client_ch).is_closed());
+    }
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap(),
+        vec![backup],
+        "keep-alive probes should fail the path over once it goes unreachable",
     );
 }
