@@ -913,7 +913,7 @@ impl Connection {
                             trace!("path {path_id} idle timeout");
                             self.events
                                 .push_back(Event::Path(PathEvent::IdleTimeout { id: path_id }));
-                            if self.path_data_mut(path_id).idle_timeout() {
+                            if self.path_data_mut(path_id).fail_unreachable() {
                                 self.steering.on_path_usable_changed(path_id, false);
                             }
                         }
@@ -1632,6 +1632,8 @@ impl Connection {
             path_data.pto_count = 0;
         }
 
+        let recover = peer_validated && path_data.recover_unreachable();
+
         // Explicit congestion notification
         if path_data.sending_ecn {
             if let Some(ecn) = ack.ecn {
@@ -1656,6 +1658,10 @@ impl Connection {
             }
         }
 
+        if recover {
+            self.steering.on_path_usable_changed(path_id, true);
+            self.reset_path_idle_timeout(now, path_id);
+        }
         self.set_loss_detection_timer(now, path_id);
         Ok(())
     }
@@ -1808,9 +1814,17 @@ impl Connection {
         };
         let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
         pns.loss_probes = pns.loss_probes.saturating_add(count);
-        let path_data = self.path_data_mut(path_id);
-        path_data.pto_count = path_data.pto_count.saturating_add(1);
+        self.check_pto_failure(path_id);
         self.set_loss_detection_timer(now, path_id);
+    }
+
+    fn check_pto_failure(&mut self, path_id: PathId) {
+        let path = self.path_data_mut(path_id);
+        path.pto_count = path.pto_count.saturating_add(1);
+        let over_threshold = path.pto_count >= path.config.pto_failure_threshold;
+        if over_threshold && path.fail_unreachable() {
+            self.steering.on_path_usable_changed(path_id, false);
+        }
     }
 
     fn handle_lost_packets(

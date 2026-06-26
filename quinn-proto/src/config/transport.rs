@@ -508,6 +508,7 @@ pub struct PathConfig {
     pub(crate) pad_to_mtu: bool,
     pub(crate) max_idle_timeout: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
+    pub(crate) pto_failure_threshold: u32,
     pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
 }
 
@@ -607,6 +608,19 @@ impl PathConfig {
         self
     }
 
+    /// Consecutive probe timeouts before a path is treated as failed
+    ///
+    /// A path that misses this many acknowledgements in a row is considered unreachable and failed,
+    /// triggering failover to another path if one is needed. A later acknowledgement restores it.
+    /// The count advances only while the path is being probed, by traffic or a keep-alive, so a
+    /// quiet path is never failed.
+    ///
+    /// Defaults to 3. Only meaningful on a multipath connection.
+    pub fn pto_failure_threshold(&mut self, value: u32) -> &mut Self {
+        self.pto_failure_threshold = value;
+        self
+    }
+
     /// How to construct the `congestion::Controller` used on this path.
     ///
     /// Typically the refcounted configuration of a `congestion::Controller`,
@@ -637,6 +651,7 @@ impl Default for PathConfig {
             pad_to_mtu: false,
             max_idle_timeout: None,
             keep_alive_interval: None,
+            pto_failure_threshold: 3,
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
         }
     }
@@ -652,6 +667,7 @@ impl fmt::Debug for PathConfig {
             pad_to_mtu,
             max_idle_timeout,
             keep_alive_interval,
+            pto_failure_threshold,
             congestion_controller_factory: _,
         } = self;
         let mut s = fmt.debug_struct("PathConfig");
@@ -663,7 +679,8 @@ impl fmt::Debug for PathConfig {
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
             .field("max_idle_timeout", max_idle_timeout)
-            .field("keep_alive_interval", keep_alive_interval);
+            .field("keep_alive_interval", keep_alive_interval)
+            .field("pto_failure_threshold", pto_failure_threshold);
 
         s.finish_non_exhaustive()
     }

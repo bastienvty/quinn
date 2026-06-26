@@ -854,14 +854,14 @@ impl PathData {
         true
     }
 
-    /// Fail the path over because its idle timer fired, keeping its identity for recovery
+    /// Fail the path because the peer has gone unreachable, keeping its identity for recovery
     ///
-    /// Only a path that is still eligible to carry traffic is failed. An unvalidated, already
-    /// failed, or abandoned path is left alone. The path moves to [`Liveness::Failed`] with
-    /// [`FailCause::RemoteUnreachable`], the same network-side cause a probe-miss would set, so a
-    /// later fresh acknowledgement is allowed to recover it. Returns whether the path just became
-    /// ineligible, so the caller can route selection away from it.
-    pub(super) fn idle_timeout(&mut self) -> bool {
+    /// Both the idle timeout and repeated probe misses land here: the path moves to
+    /// [`Liveness::Failed`] with [`FailCause::RemoteUnreachable`], so a later acknowledgement can
+    /// recover it through [`Self::recover_unreachable`]. Only a path still eligible to carry
+    /// traffic is failed, leaving an unvalidated, already failed, or abandoned path alone. Returns
+    /// whether the path just became ineligible, so the caller can route selection away from it.
+    pub(super) fn fail_unreachable(&mut self) -> bool {
         if !self.liveness.eligible() {
             return false;
         }
@@ -869,6 +869,24 @@ impl PathData {
             cause: FailCause::RemoteUnreachable,
         };
         true
+    }
+
+    /// Recover a path failed as unreachable once an acknowledgement proves the peer is back
+    ///
+    /// Only reverses [`FailCause::RemoteUnreachable`], returning the path to [`Liveness::Usable`].
+    /// A path failed for any other reason is left alone. Returns whether the path just became
+    /// eligible again.
+    pub(super) fn recover_unreachable(&mut self) -> bool {
+        if matches!(
+            self.liveness,
+            Liveness::Failed {
+                cause: FailCause::RemoteUnreachable
+            }
+        ) {
+            self.liveness = Liveness::Usable;
+            return true;
+        }
+        false
     }
 
     /// Recover a locally-downed path once its link is back, returning it to service directly
