@@ -1685,22 +1685,32 @@ fn datagram_group_failover_to_smaller_mtu() {
 #[test]
 fn per_path_idle_timeout() {
     let _guard = subscribe();
-    const PATH_IDLE: u64 = 10;
-    // Per-path idle timeout on the server's default path. The connection idle timeout is left at its
-    // long default and no keep-alive is configured, so the path goes silent and reports idle while
-    // the connection itself stays up.
-    let server = ServerConfig {
-        transport: Arc::new(TransportConfig {
-            path_config: PathConfig {
+    const PATH_IDLE: u64 = 100;
+
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // One path has a per-path idle timeout; the other has none. Only the configured one may idle.
+    let idle_path = pair
+        .client_conn_mut(client_ch)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
                 max_idle_timeout: Some(Duration::from_millis(PATH_IDLE)),
                 ..PathConfig::default()
-            },
-            ..TransportConfig::default()
-        }),
-        ..server_config()
-    };
-    let mut pair = Pair::new(Default::default(), server);
-    let (client_ch, server_ch) = pair.connect();
+            }),
+        )
+        .unwrap();
+    // A sibling path with no idle timeout, which must never report idle.
+    pair.client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
 
     let end = pair.time + Duration::from_millis(20 * PATH_IDLE);
     let mut saw_idle = false;
@@ -1710,18 +1720,132 @@ fn per_path_idle_timeout() {
                 pair.time = time;
             }
         }
-        while let Some(event) = pair.server_conn_mut(server_ch).poll() {
-            if matches!(event, Event::Path(PathEvent::IdleTimeout { .. })) {
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            if let Event::Path(PathEvent::IdleTimeout { id } | PathEvent::Unreachable { id }) =
+                event
+            {
+                assert_eq!(id, idle_path, "only the path with an idle timeout may idle");
                 saw_idle = true;
             }
         }
         // The per-path idle timer must not bring the connection down.
         assert!(!pair.client_conn_mut(client_ch).is_closed());
+    }
+    assert!(saw_idle, "expected the configured path to idle out");
+}
+
+#[test]
+fn per_path_keep_alive() {
+    let _guard = subscribe();
+    const IDLE: u64 = 100;
+
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // The warm path is kept answered by a keep-alive shorter than its idle timeout.
+    pair.client_conn_mut(client_ch)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                keep_alive_interval: Some(Duration::from_millis(IDLE / 2)),
+                max_idle_timeout: Some(Duration::from_millis(IDLE)),
+                ..PathConfig::default()
+            }),
+        )
+        .unwrap();
+    // Same idle timeout, but no keep-alive, so this one must idle out.
+    let idle_path = pair
+        .client_conn_mut(client_ch)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                max_idle_timeout: Some(Duration::from_millis(IDLE)),
+                ..PathConfig::default()
+            }),
+        )
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Run the full window so the warm path is observed throughout: any idle must be the idle_path.
+    let end = pair.time + Duration::from_millis(20 * IDLE);
+    let mut idle_path_idled = false;
+    while pair.time < end {
+        if !pair.step() {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time;
+            }
+        }
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            if let Event::Path(PathEvent::IdleTimeout { id } | PathEvent::Unreachable { id }) =
+                event
+            {
+                assert_eq!(id, idle_path, "the kept-alive path must not idle");
+                idle_path_idled = true;
+            }
+        }
+        assert!(!pair.client_conn_mut(client_ch).is_closed());
         assert!(!pair.server_conn_mut(server_ch).is_closed());
     }
     assert!(
-        saw_idle,
-        "expected PathEvent::IdleTimeout for the idle path"
+        idle_path_idled,
+        "the path without a keep-alive should still idle out"
+    );
+}
+
+/// A path that stops being acknowledged is failed after the configured number of consecutive PTOs.
+#[test]
+fn per_path_pto_failure() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    let path = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Put ack-eliciting data on the path, then blackhole only it so nothing acknowledges the probes
+    // and its PTO keeps firing.
+    pair.client_conn_mut(client_ch).path(path).unwrap().ping();
+    let dcids = [
+        pair.client_conn_mut(client_ch)
+            .active_rem_cid(path)
+            .unwrap(),
+        pair.server_conn_mut(server_ch)
+            .active_rem_cid(path)
+            .unwrap(),
+    ];
+
+    let end = pair.time + Duration::from_secs(5);
+    let mut saw_unreachable = false;
+    while pair.time < end && !saw_unreachable {
+        if !pair.blackhole_path_step(&dcids) {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time;
+            }
+        }
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            if matches!(event, Event::Path(PathEvent::Unreachable { id }) if id == path) {
+                saw_unreachable = true;
+            }
+        }
+        // The dead path must not bring the connection down.
+        assert!(!pair.client_conn_mut(client_ch).is_closed());
+    }
+    assert!(
+        saw_unreachable,
+        "expected PathEvent::Unreachable after consecutive PTOs"
     );
 }
 

@@ -913,9 +913,7 @@ impl Connection {
                             trace!("path {path_id} idle timeout");
                             self.events
                                 .push_back(Event::Path(PathEvent::IdleTimeout { id: path_id }));
-                            if self.path_data_mut(path_id).fail_unreachable() {
-                                self.steering.on_path_usable_changed(path_id, false);
-                            }
+                            self.fail_path_unreachable(path_id);
                         }
                     }
                 }
@@ -1822,8 +1820,18 @@ impl Connection {
         let path = self.path_data_mut(path_id);
         path.pto_count = path.pto_count.saturating_add(1);
         let over_threshold = path.pto_count >= path.config.pto_failure_threshold;
-        if over_threshold && path.fail_unreachable() {
+        // Only an established connection fails a path over: PTOs during the handshake are expected
+        // (anti-amplification, retransmits) and do not mean the path is unreachable.
+        if over_threshold && self.state.is_established() {
+            self.fail_path_unreachable(path_id);
+        }
+    }
+
+    fn fail_path_unreachable(&mut self, path_id: PathId) {
+        if self.path_data_mut(path_id).fail_unreachable() {
             self.steering.on_path_usable_changed(path_id, false);
+            self.events
+                .push_back(Event::Path(PathEvent::Unreachable { id: path_id }));
         }
     }
 
@@ -4494,6 +4502,14 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn path_mtu(&self) -> u16 {
         self.path_data(PathId(0)).current_mtu()
+    }
+
+    /// The destination connection ID this endpoint stamps on packets sent over a path
+    ///
+    /// Tests use it to blackhole a single path while its siblings survive.
+    #[cfg(test)]
+    pub(crate) fn active_rem_cid(&self, path_id: PathId) -> Option<ConnectionId> {
+        self.paths.get(path_id).and_then(|p| p.rem_cid.active())
     }
 
     /// Terminate the connection instantly, without sending a close packet

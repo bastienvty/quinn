@@ -23,7 +23,7 @@ use tracing::{info_span, trace};
 
 use super::crypto::rustls::{QuicClientConfig, QuicServerConfig, configured_provider};
 use super::*;
-use crate::{Duration, Instant, PathId};
+use crate::{ConnectionId, Duration, Instant, PathId};
 
 pub(super) const DEFAULT_MTU: usize = 1452;
 
@@ -126,6 +126,39 @@ impl Pair {
                     self.time = self.time.max(t);
                     trace!("advancing to {:?} for server", self.time - self.epoch);
                 }
+                true
+            }
+            Some(_) => unreachable!(),
+            None => false,
+        }
+    }
+
+    /// Like [`Self::step`] but drops 1-RTT packets destined for any of `dcids`, on both sides
+    ///
+    /// Fails a single path while its siblings keep flowing: pass the destination connection IDs the
+    /// peers stamp on that path's packets (see `Connection::active_rem_cid`).
+    pub(super) fn blackhole_path_step(&mut self, dcids: &[ConnectionId]) -> bool {
+        self.drive_client();
+        self.server
+            .inbound
+            .retain(|(_, _, buf)| !short_header_dcid_matches(buf, dcids));
+        self.drive_server();
+        self.client
+            .inbound
+            .retain(|(_, _, buf)| !short_header_dcid_matches(buf, dcids));
+        if self.client.is_idle() && self.server.is_idle() {
+            return false;
+        }
+
+        let client_t = self.client.next_wakeup();
+        let server_t = self.server.next_wakeup();
+        match min_opt(client_t, server_t) {
+            Some(t) if Some(t) == client_t => {
+                self.time = self.time.max(t);
+                true
+            }
+            Some(t) if Some(t) == server_t => {
+                self.time = self.time.max(t);
                 true
             }
             Some(_) => unreachable!(),
@@ -716,6 +749,20 @@ pub(super) fn min_opt<T: Ord>(x: Option<T>, y: Option<T>) -> Option<T> {
 
 /// The maximum of datagrams TestEndpoint will produce via `poll_transmit`
 const MAX_DATAGRAMS: NonZeroUsize = NonZeroUsize::new(10).expect("known");
+
+/// Whether a 1-RTT (short header) packet's destination connection ID is one of `dcids`
+///
+/// Long-header packets carry no fixed-length destination CID at a known offset, so they are never
+/// matched. The destination CID of a short-header packet starts at byte 1 with the receiver's CID
+/// length.
+fn short_header_dcid_matches(buf: &[u8], dcids: &[ConnectionId]) -> bool {
+    if buf.is_empty() || buf[0] & packet::LONG_HEADER_FORM != 0 {
+        return false;
+    }
+    dcids
+        .iter()
+        .any(|cid| buf.len() >= 1 + cid.len() && buf[1..1 + cid.len()] == cid[..])
+}
 
 fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
     let mut buffer = Bytes::copy_from_slice(buffer);

@@ -603,6 +603,11 @@ impl PathConfig {
     /// `None` to disable, which is the default. Only one side of a connection needs keep-alive
     /// enabled for it to be preserved. To be effective the interval must be shorter than the idle
     /// timeout negotiated by both peers (see [`TransportConfig::max_idle_timeout`]).
+    ///
+    /// For a kept-alive path to still be failed over on loss, the interval must also be longer than
+    /// the PTO at [`Self::pto_failure_threshold`] (roughly `PTO * 2^threshold`). A shorter interval
+    /// keeps re-arming the PTO timer before it can expire, so the consecutive-PTO count never
+    /// reaches the threshold and only the idle timeout can fail the path.
     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
         self.keep_alive_interval = value;
         self

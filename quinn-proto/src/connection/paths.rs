@@ -1656,6 +1656,14 @@ pub enum PathEvent {
         /// The path that went idle
         id: PathId,
     },
+    /// A path was failed because the peer became unreachable on it
+    ///
+    /// Raised once the path goes quiet under probing, from an idle timeout or repeated PTOs, so
+    /// selection routes away from it. A later acknowledgement recovers the path silently.
+    Unreachable {
+        /// The path that became unreachable
+        id: PathId,
+    },
 }
 
 /// Errors that might trigger a path being closed
