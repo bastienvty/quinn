@@ -22,6 +22,7 @@ use crate::{
     VarInt,
     cid_queue::CidQueue,
     coding, congestion,
+    connection::timer::{PathTimer, Timer, TimerTable},
     frame::{PathStatus, Status},
     packet::Epoch,
     token::ResetToken,
@@ -45,6 +46,7 @@ pub struct Path<'a> {
     pub(super) id: PathId,
     pub(super) state: &'a mut PathState,
     pub(super) space: &'a mut PacketSpace,
+    pub(super) timers: &'a mut TimerTable,
 }
 
 impl<'a> Path<'a> {
@@ -56,16 +58,28 @@ impl<'a> Path<'a> {
     /// Sets the current [`PathStatusType`] of the path, returning the previous status
     ///
     /// Should never be called if multipath is not enabled.
-    pub fn set_status(&mut self, status: PathStatusType) -> PathStatusType {
+    pub fn set_status(&mut self, now: Instant, status: PathStatusType) -> PathStatusType {
+        use PathStatusType::*;
         let prev_status = self.data_mut().path_status.set_local_status(status);
         self.space.pending.path_status_updates.insert(self.id);
-        // TODO(@bastienvty): work with effective status rather
-        // match (prev_status, status) {
-        //     (PathStatusType::Available, PathStatusType::Backup) => {
-        //         self.timers.stop_per_path(path_id);
-        //     }
-        //     _ => {}
-        // }
+        match (prev_status, status) {
+            (Available, Backup) => {
+                self.timers.stop(Timer::PerPath(self.id, PathTimer::Idle));
+                self.timers
+                    .stop(Timer::PerPath(self.id, PathTimer::KeepAlive));
+            }
+            (Backup, Available) => {
+                self.timers.set_or_stop(
+                    Timer::PerPath(self.id, PathTimer::KeepAlive),
+                    self.data().config.keep_alive_interval.map(|ka| now + ka),
+                );
+                self.timers.set_or_stop(
+                    Timer::PerPath(self.id, PathTimer::Idle),
+                    self.data().config.max_idle_timeout.map(|it| now + it),
+                );
+            }
+            _ => {}
+        }
         prev_status
     }
 

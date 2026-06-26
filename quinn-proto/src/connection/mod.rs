@@ -595,6 +595,7 @@ impl Connection {
             id: path_id,
             state,
             space: &mut self.spaces[Epoch::Data],
+            timers: &mut self.timers,
         })
     }
 

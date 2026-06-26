@@ -100,8 +100,9 @@ impl Path {
     /// Returns the previous status on success.
     pub fn set_status(&self, status: PathStatusType) -> Result<PathStatusType, PathError> {
         let mut state = self.conn.state.lock("set_path_status");
+        let now = state.runtime.now();
         let mut path = state.inner.path(self.id)?;
-        let status = path.set_status(status);
+        let status = path.set_status(now, status);
         state.wake();
         Ok(status)
     }

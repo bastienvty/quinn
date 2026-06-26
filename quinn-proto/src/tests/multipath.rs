@@ -147,11 +147,12 @@ fn path_status() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
     let mut prev_status = client_conn
         .path(PathId::INITIAL)
         .unwrap()
-        .set_status(PathStatusType::Backup);
+        .set_status(now, PathStatusType::Backup);
     assert_eq!(prev_status, PathStatusType::Available);
     assert!(
         client_conn
@@ -163,6 +164,7 @@ fn path_status() {
 
     pair.drive();
 
+    let now = pair.time;
     let server_conn = pair.server_conn_mut(server_ch);
     assert_matches!(
         server_conn.poll().unwrap(),
@@ -177,14 +179,16 @@ fn path_status() {
             .unwrap(),
         PathStatusType::Backup
     );
+
     prev_status = server_conn
         .path(PathId::INITIAL)
         .unwrap()
-        .set_status(PathStatusType::Available);
+        .set_status(now, PathStatusType::Available);
     assert_eq!(prev_status, PathStatusType::Available);
 
     pair.drive();
 
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
     assert_matches!(
         client_conn.poll().unwrap(),
@@ -199,10 +203,11 @@ fn path_status() {
             .unwrap(),
         PathStatusType::Available
     );
+
     prev_status = client_conn
         .path(PathId::INITIAL)
         .unwrap()
-        .set_status(PathStatusType::Available);
+        .set_status(now, PathStatusType::Available);
     assert_eq!(prev_status, PathStatusType::Backup);
 
     pair.drive();
@@ -976,11 +981,12 @@ fn paths_available_backup() {
     pair.drive();
 
     // Set path status to backup on path INITIAL and path_one
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
     client_conn
         .path(PathId::INITIAL)
         .unwrap()
-        .set_status(PathStatusType::Backup);
+        .set_status(now, PathStatusType::Backup);
     // client_conn
     //     .set_path_status(path_one, PathStatusType::Backup)
     //     .unwrap();
@@ -1846,6 +1852,142 @@ fn per_path_pto_failure() {
     assert!(
         saw_unreachable,
         "expected PathEvent::Unreachable after consecutive PTOs"
+    );
+}
+
+#[test]
+fn cold_backup_path_is_not_probed() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // Configured to be probed and idle-tracked, but then demoted to backup, which makes it cold.
+    let cold = pair
+        .client_conn_mut(client_ch)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                keep_alive_interval: Some(Duration::from_millis(50)),
+                max_idle_timeout: Some(Duration::from_millis(100)),
+                ..PathConfig::default()
+            }),
+        )
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .path(cold)
+        .unwrap()
+        .set_status(now, PathStatusType::Backup);
+
+    // Over many keep-alive and idle intervals the cold path stays untouched.
+    let end = now + Duration::from_secs(1);
+    while pair.time < end {
+        if !pair.step() {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time.min(end);
+            }
+        }
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            assert!(
+                !matches!(event, Event::Path(PathEvent::IdleTimeout { id } | PathEvent::Unreachable { id }) if id == cold),
+                "a cold (backup) path must not be idle-tracked or failed, got {event:?}"
+            );
+        }
+    }
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path(cold)
+            .unwrap()
+            .stats()
+            .frame_tx
+            .ping,
+        0,
+        "a cold (backup) path must not be probed by keep-alive"
+    );
+
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .path(cold)
+        .unwrap()
+        .set_status(now, PathStatusType::Available);
+
+    // The path is available again, so its keep-alive should resume and probe it.
+    let end = now + Duration::from_secs(1);
+    while pair.time < end {
+        if !pair.step() {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time.min(end);
+            }
+        }
+    }
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .path(cold)
+            .unwrap()
+            .stats()
+            .frame_tx
+            .ping
+            > 0,
+        "a previous-but-not-anymore cold path should have resumed its keep-alive timeouts"
+    );
+}
+
+#[test]
+fn warm_standby_path_is_kept_alive() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    let carrying = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    let warm = pair
+        .client_conn_mut(client_ch)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                keep_alive_interval: Some(Duration::from_millis(50)),
+                ..PathConfig::default()
+            }),
+        )
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // The warm path is the priority-1 candidate, so it never carries while `carrying` is up.
+    pair.client_conn_mut(client_ch)
+        .groups()
+        .create(&[(carrying, 0u8), (warm, 1u8)]);
+
+    let end = pair.time + Duration::from_secs(1);
+    while pair.time < end {
+        if !pair.step() {
+            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                pair.time = time;
+            }
+        }
+    }
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .path(warm)
+            .unwrap()
+            .stats()
+            .frame_tx
+            .ping
+            > 0,
+        "a warm lower-priority standby should be kept alive by its keep-alive"
     );
 }
 
