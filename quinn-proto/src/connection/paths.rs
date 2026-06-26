@@ -834,6 +834,10 @@ impl PathData {
         )
     }
 
+    pub(super) fn is_abandoned(&self) -> bool {
+        matches!(self.liveness, Liveness::Abandoned)
+    }
+
     /// Fail the path over because its local link went down, keeping its identity for recovery
     ///
     /// A path that has not been validated, or is already abandoned, is left alone. Any other path
@@ -884,6 +888,10 @@ impl PathData {
             return true;
         }
         false
+    }
+
+    pub(super) fn is_backup(&self, side: Side) -> bool {
+        self.path_status.effective_status(side) == PathStatusType::Backup
     }
 }
 

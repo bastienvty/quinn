@@ -1261,21 +1261,32 @@ impl Connection {
             return Err(ClosePathError::AlreadyClosed);
         }
 
-        if self.active_paths().count() == 1 && self.path_ref(path_id).is_some() {
+        let count = self.active_paths().count() == 1;
+        let Some(path) = self.path_mut(path_id) else {
+            return Ok(());
+        };
+
+        if count {
             return Err(ClosePathError::LastPath);
         }
 
+        if path.is_abandoned() {
+            return Err(ClosePathError::AlreadyClosed);
+        }
+
+        path.abandon();
         self.spaces[Epoch::Data]
             .pending
             .path_abandons
             .insert(path_id, error_code);
-        // TODO(@bastienvty): insert only at drop_path_state and work with liveness state instead
-        self.abandoned_paths.insert(path_id);
 
         self.timers.set(
             Timer::PerPath(path_id, PathTimer::AbandonConfirm),
             now + 3 * self.pto_max_path(Epoch::Data),
         );
+        self.timers
+            .stop(Timer::PerPath(path_id, PathTimer::KeepAlive));
+        self.timers.stop(Timer::PerPath(path_id, PathTimer::Idle));
 
         Ok(())
     }
@@ -2203,6 +2214,7 @@ impl Connection {
             }));
         }
 
+        self.abandoned_paths.insert(path_id);
         self.timers.stop_per_path(path_id);
 
         self.endpoint_events
@@ -2334,7 +2346,7 @@ impl Connection {
             return;
         }
         let deadline = self.path_ref(path_id).and_then(|p| {
-            if p.path_status.effective_status(self.side()) == PathStatusType::Backup {
+            if !p.is_validated() || p.is_backup(self.side()) {
                 return None;
             }
             p.config.max_idle_timeout
@@ -2358,11 +2370,16 @@ impl Connection {
                 .map(|interval| now + interval),
         );
 
+        let interval = self.path_ref(path_id).and_then(|p| {
+            if !p.is_validated() || p.is_backup(self.side()) {
+                return None;
+            }
+            p.config.keep_alive_interval
+        });
+
         self.timers.set_or_stop(
             Timer::PerPath(path_id, PathTimer::KeepAlive),
-            self.path_ref(path_id)
-                .and_then(|p| p.config.keep_alive_interval)
-                .map(|interval| now + interval),
+            interval.map(|it| now + it),
         );
     }
 
@@ -3754,7 +3771,6 @@ impl Connection {
                     );
                     self.timers
                         .stop(Timer::PerPath(id, PathTimer::AbandonConfirm));
-                    self.path_mut(id).map(|path| path.abandon());
                 }
                 Frame::PathStatus(status) => {
                     let status_type = status.to_type();
