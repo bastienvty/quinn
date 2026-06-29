@@ -8,7 +8,7 @@ use std::{
 };
 
 use proto::{
-    ClosePathError, ConnectionError, PathError, PathId, PathStats, PathStatusType,
+    ClosePathError, ConnectionError, PathConfig, PathError, PathId, PathStats, PathStatusType,
     TransportErrorCode, congestion::Controller,
 };
 use tokio::sync::oneshot;
@@ -112,6 +112,21 @@ impl Path {
         let mut state = self.conn.state.lock("remote_path_status");
         let path = state.inner.path(self.id)?;
         Ok(path.remote_status())
+    }
+
+    /// Apply a new [`PathConfig`] to this path and restart its path-specific subsystems
+    ///
+    /// Replaces the [`PathConfig`] currently in effect for this path and resets its congestion
+    /// controller, round-trip estimator, and MTU discovery using the new values. See
+    /// [`Connection::reconfigure_path`] for the full semantics.
+    ///
+    /// [`Connection::reconfigure_path`]: proto::Connection::reconfigure_path
+    pub fn reconfigure(&self, config: PathConfig) -> Result<(), PathError> {
+        let mut state = self.conn.state.lock("reconfigure_path");
+        let now = state.runtime.now();
+        state.inner.path(self.id)?;
+        state.inner.reconfigure_path(now, self.id, config);
+        Ok(())
     }
 
     /// Request that a PING frame be sent on this path

@@ -488,6 +488,15 @@ impl Connection {
             .filter_map(|(id, p)| Some((id, p.data.active()?)))
     }
 
+    /// Active paths that can currently carry traffic
+    ///
+    /// Narrows [`Self::active_paths`] to paths that are still usable, excluding those whose local
+    /// link went down or that have been abandoned. Use this when selecting a path to send on, so a
+    /// parked link is never chosen.
+    fn usable_paths(&self) -> impl Iterator<Item = (PathId, &PathData)> {
+        self.active_paths().filter(|(_, p)| p.is_usable())
+    }
+
     /// Returns the next time at which `handle_timeout` should be called
     ///
     /// The value returned may change after:
@@ -778,13 +787,16 @@ impl Connection {
                         self.prev_crypto = None;
                     }
                     ConnTimer::KeepAlive => {
+                        // A keep-alive only keeps the connection alive if it can actually leave on
+                        // the chosen path, so a parked link is skipped. Among usable paths an
+                        // Available one is preferred over a Backup, falling back to any usable path.
                         let path_id = self
-                            .active_paths()
+                            .usable_paths()
                             .find(|(_, p)| {
                                 p.path_status.effective_status(self.side())
                                     == PathStatusType::Available
                             })
-                            .or_else(|| self.active_paths().next())
+                            .or_else(|| self.usable_paths().next())
                             .map(|(id, _)| id)
                             .unwrap_or(PathId::INITIAL);
                         trace!("sending connection keep-alive on path {path_id}");
@@ -914,7 +926,7 @@ impl Connection {
                             trace!("path {path_id} idle timeout");
                             self.events
                                 .push_back(Event::Path(PathEvent::IdleTimeout { id: path_id }));
-                            self.fail_path_unreachable(path_id);
+                            self.fail_path_unreachable(now, path_id);
                         }
                     }
                 }
@@ -1658,6 +1670,7 @@ impl Connection {
         }
 
         if recover {
+            tracing::debug!("Path {path_id} has been recovered");
             self.steering.on_path_usable_changed(path_id, true);
             self.reset_path_idle_timeout(now, path_id);
         }
@@ -1813,26 +1826,29 @@ impl Connection {
         };
         let pns = self.paths.get_mut(path_id).unwrap().pns_mut(epoch);
         pns.loss_probes = pns.loss_probes.saturating_add(count);
-        self.check_pto_failure(path_id);
+        self.check_pto_failure(now, path_id);
         self.set_loss_detection_timer(now, path_id);
     }
 
-    fn check_pto_failure(&mut self, path_id: PathId) {
+    fn check_pto_failure(&mut self, now: Instant, path_id: PathId) {
         let path = self.path_data_mut(path_id);
         path.pto_count = path.pto_count.saturating_add(1);
         let over_threshold = path.pto_count >= path.config.pto_failure_threshold;
         // Only an established connection fails a path over: PTOs during the handshake are expected
         // (anti-amplification, retransmits) and do not mean the path is unreachable.
         if over_threshold && self.state.is_established() {
-            self.fail_path_unreachable(path_id);
+            self.fail_path_unreachable(now, path_id);
         }
     }
 
-    fn fail_path_unreachable(&mut self, path_id: PathId) {
-        if self.path_data_mut(path_id).fail_unreachable() {
+    fn fail_path_unreachable(&mut self, now: Instant, path_id: PathId) {
+        let path = self.path_data_mut(path_id);
+        if path.fail_unreachable() {
+            let lost_mtu_probe = path.mtud.in_flight_mtu_probe();
             self.steering.on_path_usable_changed(path_id, false);
             self.events
                 .push_back(Event::Path(PathEvent::Unreachable { id: path_id }));
+            self.declare_lost_packets(now, path_id, lost_mtu_probe);
         }
     }
 

@@ -102,10 +102,9 @@ impl<'a> Transmitter<'a> {
         if !self.conn.multipath_enabled() {
             return Some(PathId::INITIAL);
         }
-        for (path_id, path) in self.conn.active_paths() {
+        for (path_id, path) in self.conn.usable_paths() {
             if self.conn.abandoned_paths.contains(&path_id)
                 || Some(path_id) > self.conn.negotiated_max_path_id()
-                || !path.is_usable()
             {
                 continue;
             }
