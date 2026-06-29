@@ -15,10 +15,23 @@ fn multipath_pair(
     client_max_add_paths: PathId,
     server_max_add_paths: PathId,
 ) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    multipath_pair_with(
+        client_max_add_paths,
+        server_max_add_paths,
+        Arc::new(MinRTTSchedulerConfig),
+    )
+}
+
+/// Like [`multipath_pair`] but with an explicit packet scheduler on both endpoints
+fn multipath_pair_with(
+    client_max_add_paths: PathId,
+    server_max_add_paths: PathId,
+    scheduler: Arc<dyn crate::scheduler::PacketSchedulerFactory + Send + Sync>,
+) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let server_cfg = Arc::new(ServerConfig {
         transport: Arc::new(TransportConfig {
             max_additional_paths: Some(server_max_add_paths),
-            packet_scheduler: Some(Arc::new(MinRTTSchedulerConfig)),
+            packet_scheduler: Some(scheduler.clone()),
             ..TransportConfig::default()
         }),
         ..server_config()
@@ -30,7 +43,7 @@ fn multipath_pair(
     let client_cfg = ClientConfig {
         transport: Arc::new(TransportConfig {
             max_additional_paths: Some(client_max_add_paths),
-            packet_scheduler: Some(Arc::new(MinRTTSchedulerConfig)),
+            packet_scheduler: Some(scheduler),
             ..TransportConfig::default()
         }),
         ..client_config()
@@ -1852,6 +1865,98 @@ fn per_path_pto_failure() {
     assert!(
         saw_unreachable,
         "expected PathEvent::Unreachable after consecutive PTOs"
+    );
+}
+
+/// Data in flight on a path that fails over is retransmitted on a surviving path.
+///
+/// Regression for a stall where failing a path as unreachable (via PTO, the way a sender learns a
+/// remote interface went down) left that path's in-flight packets stranded forever: they were never
+/// declared lost, so they were never retransmitted, the peer's stream stayed gapped, and the sender
+/// eventually wedged behind the dead path. The stream must instead drain to completion on the
+/// survivor. Uses round-robin so data is genuinely put on the path that is then blackholed.
+#[test]
+fn pto_failover_retransmits_stranded_data() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair_with(
+        MAX_ADD_PATHS,
+        MAX_ADD_PATHS,
+        Arc::new(RoundRobinSchedulerConfig),
+    );
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // Two usable paths, round-robined: INITIAL plus a freshly opened one.
+    let path = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // A payload large enough to span many packets across both paths (fits the default stream and
+    // connection flow-control windows, so it is all accepted up front).
+    const LEN: usize = 128 * 1024;
+    let payload = vec![0x5a_u8; LEN];
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let mut off = 0;
+    while off < LEN {
+        off += pair.client_send(client_ch, s).write(&payload[off..]).unwrap();
+    }
+    pair.client_send(client_ch, s).finish().unwrap();
+
+    // Blackhole the opened path in both directions: it carries data, then fails over via PTO.
+    let dcids = [
+        pair.client_conn_mut(client_ch)
+            .active_rem_cid(path)
+            .unwrap(),
+        pair.server_conn_mut(server_ch)
+            .active_rem_cid(path)
+            .unwrap(),
+    ];
+
+    let mut received = 0usize;
+    let mut accepted = false;
+    let mut saw_unreachable = false;
+    let deadline = pair.time + Duration::from_secs(20);
+    while received < LEN && pair.time < deadline {
+        if !pair.blackhole_path_step(&dcids) {
+            match min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                Some(t) => pair.time = t.min(deadline),
+                None => break,
+            }
+        }
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            if matches!(event, Event::Path(PathEvent::Unreachable { id }) if id == path) {
+                saw_unreachable = true;
+            }
+        }
+        while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+        if !accepted {
+            if let Some(id) = pair.server_streams(server_ch).accept(Dir::Uni) {
+                assert_eq!(id, s);
+                accepted = true;
+            }
+        }
+        if accepted {
+            let mut recv = pair.server_recv(server_ch, s);
+            let mut chunks = recv.read(true).expect("stream is readable");
+            while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                received += chunk.bytes.len();
+            }
+            let _ = chunks.finalize();
+        }
+    }
+
+    assert!(
+        saw_unreachable,
+        "the blackholed path should have failed over via PTO"
+    );
+    assert_eq!(
+        received, LEN,
+        "data stranded on the failed path must be retransmitted on the surviving path"
     );
 }
 
