@@ -1902,7 +1902,10 @@ fn pto_failover_retransmits_stranded_data() {
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     let mut off = 0;
     while off < LEN {
-        off += pair.client_send(client_ch, s).write(&payload[off..]).unwrap();
+        off += pair
+            .client_send(client_ch, s)
+            .write(&payload[off..])
+            .unwrap();
     }
     pair.client_send(client_ch, s).finish().unwrap();
 
@@ -1957,6 +1960,79 @@ fn pto_failover_retransmits_stranded_data() {
     assert_eq!(
         received, LEN,
         "data stranded on the failed path must be retransmitted on the surviving path"
+    );
+}
+
+/// A path whose return direction fails is not failed over while its forward direction still
+/// delivers, because its acknowledgements spill onto a healthy path.
+///
+/// The client sends a stream that keeps reaching the server over the opened path, but the server's
+/// acknowledgements for that path are blackholed on the way back. With path-exclusive ACKs the
+/// client never learns those packets arrived, so it PTO-fails a path that is actually carrying data
+/// forward. Spilling the stranded ACKs onto a healthy path keeps the forward-good path in service.
+// Ignored until the ACK-spill feature lands: this is the red test for it. The behavior is an
+// optimization, not a correctness requirement (see the failover declare-lost fix, which keeps data
+// flowing regardless), so it is kept failing-but-ignored rather than blocking the suite.
+#[ignore = "pending cross-path ACK spill for a path whose return direction failed"]
+#[test]
+fn return_path_failure_spills_acks_to_healthy_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair_with(
+        MAX_ADD_PATHS,
+        MAX_ADD_PATHS,
+        Arc::new(RoundRobinSchedulerConfig),
+    );
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    // Two usable paths, round-robined: INITIAL plus a freshly opened one.
+    let path = pair
+        .client_conn_mut(client_ch)
+        .open_path(Instant::now(), client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    const LEN: usize = 128 * 1024;
+    let payload = vec![0x5a_u8; LEN];
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let mut off = 0;
+    while off < LEN {
+        off += pair
+            .client_send(client_ch, s)
+            .write(&payload[off..])
+            .unwrap();
+    }
+    pair.client_send(client_ch, s).finish().unwrap();
+
+    // Break only the opened path's return direction: the server's ACKs for it never get back, but
+    // the client's data on it keeps arriving. These are the CIDs the server stamps on that path.
+    let return_dcids = [pair
+        .server_conn_mut(server_ch)
+        .active_rem_cid(path)
+        .unwrap()];
+
+    let mut saw_unreachable = false;
+    let deadline = pair.time + Duration::from_secs(10);
+    while pair.time < deadline {
+        if !pair.blackhole_path_step(&return_dcids) {
+            match min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                Some(t) => pair.time = t.min(deadline),
+                None => break,
+            }
+        }
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            if matches!(event, Event::Path(PathEvent::Unreachable { id }) if id == path) {
+                saw_unreachable = true;
+            }
+        }
+        while pair.server_conn_mut(server_ch).poll().is_some() {}
+    }
+
+    assert!(
+        !saw_unreachable,
+        "a path whose forward direction still delivers must not be failed: its ACKs should spill onto a healthy path"
     );
 }
 
