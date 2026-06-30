@@ -637,7 +637,7 @@ impl TestSuite {
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         conn.ping();
-        path.ping();
+        path.ping()?;
 
         Ok("Key update sent on all paths successfully".to_string())
     }
