@@ -928,6 +928,12 @@ impl Connection {
                                 .push_back(Event::Path(PathEvent::IdleTimeout { id: path_id }));
                             self.fail_path_unreachable(now, path_id);
                         }
+                        PathTimer::MtuProbe => {
+                            trace!("requesting a new MTU probe");
+                            if let Some(path) = self.paths.get_mut(path_id) {
+                                path.pns_mut(Epoch::Data).mtu_probe = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1348,6 +1354,7 @@ impl Connection {
             data.reset(now, path_id);
             self.reset_keep_alive(now, path_id);
             self.reset_path_idle_timeout(now, path_id);
+            self.reset_mtu_probe_timeout(now, path_id);
         }
     }
 
@@ -1371,6 +1378,7 @@ impl Connection {
                     self.steering.on_path_usable_changed(path_id, true);
                     self.reset_keep_alive(now, path_id);
                     self.reset_path_idle_timeout(now, path_id);
+                    self.reset_mtu_probe_timeout(now, path_id);
                 }
             } else if path.local_link_down() {
                 let lost_mtu_probe = path.mtud.in_flight_mtu_probe();
@@ -1557,6 +1565,7 @@ impl Connection {
                 path_data
                     .congestion
                     .on_mtu_update(path_data.mtud.current_mtu());
+                self.reset_mtu_probe_timeout(now, path_id);
             }
             self.sync_black_hole_timer(path_id);
 
@@ -1937,6 +1946,7 @@ impl Connection {
             path.remove_in_flight(&info);
             path.data.active_mut().unwrap().mtud.on_probe_lost();
             path.stats.lost_plpmtud_probes += 1;
+            self.reset_mtu_probe_timeout(now, path_id);
         }
     }
 
@@ -2420,6 +2430,20 @@ impl Connection {
             Timer::PerPath(path_id, PathTimer::KeepAlive),
             interval.map(|it| now + it),
         );
+    }
+
+    fn reset_mtu_probe_timeout(&mut self, now: Instant, path_id: PathId) {
+        if !self.state.is_established() {
+            return;
+        }
+        let deadline = self.path_ref(path_id).and_then(|p| {
+            if !p.is_validated() || p.is_backup(self.side()) {
+                return None;
+            }
+            p.mtud.next_probe_at(now)
+        });
+        self.timers
+            .set_or_stop(Timer::PerPath(path_id, PathTimer::MtuProbe), deadline);
     }
 
     /// Reset the CID retirement timer for a specific path
@@ -3177,6 +3201,7 @@ impl Connection {
                 self.events.push_back(Event::Connected);
                 self.state.move_to_established();
                 trace!("established");
+                self.reset_mtu_probe_timeout(now, path_id);
 
                 // Generate CIDs for all additional paths (beyond the initial path 0)
                 if let Some(neg_max_path_id) = self.negotiated_max_path_id() {
@@ -3479,7 +3504,7 @@ impl Connection {
                 }
                 Frame::PathResponse(response) => {
                     // Should always be `Some` as we ensured the path exists at `handle_packet`
-                    let mut newly_usable = false;
+                    let mut validated = false;
                     if let Some(path) = self.paths.get_mut(path_id) {
                         let data = match path.data.active_mut() {
                             Some(data) => data,
@@ -3493,7 +3518,7 @@ impl Connection {
                             self.timers
                                 .stop(Timer::PerPath(path_id, PathTimer::PathValidation));
                             data.challenge = None;
-                            newly_usable = data.validate();
+                            validated = data.validate();
                             if let Some((_, ref mut prev_path)) = path.prev {
                                 prev_path.challenge = None;
                                 prev_path.challenge_pending = false;
@@ -3511,8 +3536,9 @@ impl Connection {
                             );
                         }
                     }
-                    if newly_usable {
+                    if validated {
                         self.steering.on_path_usable_changed(path_id, true);
+                        self.reset_mtu_probe_timeout(now, path_id);
                     }
                 }
                 Frame::MaxData(frame::MaxData(bytes)) => {
@@ -4637,9 +4663,7 @@ impl Connection {
 
     fn sync_black_hole_timer(&mut self, path_id: PathId) {
         let timeout = self
-            .paths
-            .get(path_id)
-            .and_then(|p| p.data.active())
+            .path_ref(path_id)
             .and_then(|p| p.mtud.black_hole_detection_timeout());
         self.timers.set_or_stop(
             Timer::PerPath(path_id, PathTimer::BlackHoleDetection),

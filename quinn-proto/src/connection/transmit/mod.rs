@@ -119,11 +119,7 @@ impl<'a> Transmitter<'a> {
             // as the peer will never sends an ACK on that path that reveals the loss.
             if let Some(path) = self.conn.paths.get(path_id) {
                 let pns = path.pns(Epoch::Data);
-                if pns.immediate_ack_pending
-                    || pns.pending_acks.can_send()
-                    || pns.ping_pending
-                    || pns.loss_probes > 0
-                {
+                if pns.pending() {
                     return Some(path_id);
                 }
             }
@@ -535,7 +531,12 @@ impl<'a> Transmitter<'a> {
 
         // Send MTU probe if necessary
         if builder.is_empty() {
-            let next_pn = self.conn.paths.get(path_id)?.pns(epoch).peek();
+            let pns = self.conn.paths.get_mut(path_id)?.pns_mut(epoch);
+            std::mem::take(&mut pns.mtu_probe);
+            let next_pn = pns.peek();
+            // TODO(@bastienvty): false positive mtu_probe that triggers a path sending where it has nothing to send
+            // when it goes from Searching to Complete
+            // If transmit return None, redo a pass for the scheduler without the path that was selected before
             let probe_size = self
                 .conn
                 .path_data_mut(path_id)

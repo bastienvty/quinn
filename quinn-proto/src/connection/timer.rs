@@ -55,10 +55,12 @@ pub(crate) enum PathTimer {
     KeepAlive = 8,
     /// When to report the path idle after no activity
     Idle = 9,
+    /// When to send a PMTUD probe
+    MtuProbe = 10,
 }
 
 impl PathTimer {
-    pub(super) const VALUES: [Self; 10] = [
+    pub(super) const VALUES: [Self; 11] = [
         Self::LossDetection,
         Self::Pacing,
         Self::PathValidation,
@@ -69,6 +71,7 @@ impl PathTimer {
         Self::AbandonConfirm,
         Self::KeepAlive,
         Self::Idle,
+        Self::MtuProbe,
     ];
 }
 

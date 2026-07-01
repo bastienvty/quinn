@@ -113,6 +113,8 @@ pub(super) struct PacketNumberSpace {
     ///
     /// [`Connection::immediate_ack`]: super::Connection::immediate_ack
     pub(super) immediate_ack_pending: bool,
+    /// Whether a DPLPMTUD probe has been requested on this path
+    pub(super) mtu_probe: bool,
 
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
     pn_filter: Option<PacketNumberFilter>,
@@ -144,6 +146,7 @@ impl PacketNumberSpace {
             loss_probes: 0,
             ping_pending: false,
             immediate_ack_pending: false,
+            mtu_probe: false,
 
             pn_filter,
         }
@@ -175,6 +178,7 @@ impl PacketNumberSpace {
             loss_probes: 0,
             ping_pending: false,
             immediate_ack_pending: false,
+            mtu_probe: false,
 
             pn_filter,
         }
@@ -341,6 +345,14 @@ impl PacketNumberSpace {
         // should be small, since otherwise congestion control wouldn't be effective. Therefore,
         // this shouldn't need to visit many packets before finishing one way or another.
         self.sent_packets.values().any(|x| x.size != 0)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.pending_acks.can_send()
+            || self.ping_pending
+            || self.immediate_ack_pending
+            || self.loss_probes > 0
+            || self.mtu_probe
     }
 }
 
