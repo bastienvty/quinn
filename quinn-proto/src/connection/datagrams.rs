@@ -52,10 +52,10 @@ impl Datagrams<'_> {
         {
             return Err(SendDatagramError::UnknownGroup);
         }
-        let max = self
-            .max_size_on_group(group_id)
+        let min = self
+            .min_size_on_group(group_id)
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
-        if data.len() > max {
+        if data.len() > min {
             return Err(SendDatagramError::TooLarge);
         }
         let limit = self.conn.config.datagram_send_buffer_size;
@@ -100,19 +100,20 @@ impl Datagrams<'_> {
     /// The largest datagram payload [`send_on_group`](Self::send_on_group) will currently accept
     /// for `group_id`
     ///
-    /// Sized against the most generous MTU among the group's carrying paths: a datagram no
-    /// carrying path can send would only block the group's queue head, so it is rejected. This
-    /// matches the basis used to evict on an MTU reduction (see `drop_oversized_in_group`). A
-    /// suspended group has an empty carrying set, so the bound falls back to the connection's
-    /// most generous MTU and a datagram queued now waits for a path to resume.
+    /// Sized against the *smallest* MTU among the group's whole candidate set, not just the path
+    /// currently carrying. A datagram must fit any path the group can fail over to, and datagrams
+    /// are atomic (they cannot be fragmented), so a value the group could not honor after a
+    /// failover would force the peer to reject or drop it. Bounding to the minimum keeps every
+    /// accepted datagram sendable on every candidate, so failover never makes a queued datagram
+    /// too large. A group with no candidate whose MTU is known falls back to the connection's
+    /// most generous MTU.
     ///
     /// Returns `None` when the peer does not support datagrams or the group was never created.
-    pub fn max_size_on_group(&self, group_id: GroupId) -> Option<usize> {
-        let paths = self.conn.steering.get_paths(group_id).ok()?;
+    pub fn min_size_on_group(&self, group_id: GroupId) -> Option<usize> {
+        let paths = self.conn.steering.get_all_paths(group_id).ok()?;
         paths
-            .iter()
-            .filter_map(|&p| self.max_size(Some(p)))
-            .max()
+            .filter_map(|p| self.max_size(Some(p)))
+            .min()
             .or_else(|| self.max_size(None))
     }
 
@@ -251,7 +252,7 @@ impl DatagramState {
         };
         let before = queue.total;
         queue.retain(|datagram| {
-            if datagram.data.len() < max_payload {
+            if datagram.data.len() <= max_payload {
                 true
             } else {
                 trace!(

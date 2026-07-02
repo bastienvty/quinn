@@ -331,6 +331,23 @@ impl Steering {
         Ok(group.carrying())
     }
 
+    /// Every candidate path of the group, usable or not, carrying or not
+    ///
+    /// Unlike [`Self::get_paths`] (the carrying set), this includes lower-priority failover
+    /// targets that are not currently carrying. Used to bound a group's datagram size to the
+    /// smallest path it could ever fail over to. Order is unspecified. Fails with
+    /// [`GroupError::UnknownGroup`] for a group that was never created.
+    pub(super) fn get_all_paths(
+        &self,
+        group_id: GroupId,
+    ) -> Result<impl Iterator<Item = PathId> + '_, GroupError> {
+        let group = self
+            .groups
+            .get(group_id.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+        Ok(group.candidates.keys().copied())
+    }
+
     /// Change the priority of a candidate path within a steering group
     ///
     /// The default group is immutable and rejected like any other edit.
