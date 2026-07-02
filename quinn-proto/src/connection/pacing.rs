@@ -12,6 +12,7 @@ use tracing::warn;
 /// The bucket refills at a rate slightly faster
 /// than one congestion window per RTT, as recommended in
 /// <https://tools.ietf.org/html/draft-ietf-quic-recovery-34#section-7.7>
+#[derive(Clone)]
 pub(super) struct Pacer {
     capacity: u64,
     last_window: u64,
@@ -110,6 +111,25 @@ impl Pacer {
         // divisions come before multiplications to prevent overflow
         // this is the time at which the pacing window becomes empty
         Some(self.prev + (unscaled_delay / 5) * 4)
+    }
+
+    /// Return when `bytes_to_send` could pass the pacer, without consuming state
+    ///
+    /// Read-only counterpart of [`Self::delay`]. Computes the instant `delay` would
+    /// return for the same arguments while leaving token accounting untouched, so it
+    /// is safe to call from a shared borrow. `None` means a packet may go out now.
+    pub(super) fn ready_at(
+        &self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        window: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        // TODO(@bastienvty): seems kind of cheap to clone here but there
+        // may be a better solution?
+        let mut snapshot = self.clone();
+        snapshot.delay(smoothed_rtt, bytes_to_send, mtu, window, now)
     }
 }
 

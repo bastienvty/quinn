@@ -69,6 +69,9 @@ pub use paths::{
 
 pub(crate) mod qlog;
 
+mod scheduler_view;
+pub use scheduler_view::{DatagramQueueView, PathView, PathsView, PendingStreamView};
+
 mod send_buffer;
 
 mod spaces;

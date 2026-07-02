@@ -378,6 +378,22 @@ impl DatagramState {
             .sum()
     }
 
+    /// Whether any datagram payload is queued for the groups carrying on `path_id`
+    pub(super) fn has_pending(&self, steering: &Steering, path_id: PathId) -> bool {
+        steering
+            .carrying_groups(path_id)
+            .filter_map(|gi| self.outgoing.get(gi))
+            .any(|q| q.total > 0)
+    }
+
+    /// Queue length and queued payload bytes for the groups carrying on `path_id`
+    pub(super) fn queue_stats(&self, steering: &Steering, path_id: PathId) -> (usize, usize) {
+        steering
+            .carrying_groups(path_id)
+            .filter_map(|gi| self.outgoing.get(gi))
+            .fold((0, 0), |(n, b), q| (n + q.queue.len(), b + q.total))
+    }
+
     pub(super) fn has_fitting_datagram(
         &self,
         steering: &Steering,
