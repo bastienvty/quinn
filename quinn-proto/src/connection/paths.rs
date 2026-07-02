@@ -63,10 +63,8 @@ impl<'a> Path<'a> {
         let prev_status = self.data_mut().path_status.set_local_status(status);
         self.space.pending.path_status_updates.insert(self.id);
         match (prev_status, status) {
-            (Available, Backup) => self.timers.set_backup(self.id),
+            (Available, Backup) => self.timers.stop_traffic(self.id),
             (Backup, Available) => {
-                self.timers.set_available(self.id);
-
                 self.timers.set_or_stop(
                     (self.id, TrafficTimer::KeepAlive),
                     self.data().config.keep_alive_interval.map(|ka| now + ka),

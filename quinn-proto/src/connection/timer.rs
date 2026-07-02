@@ -187,20 +187,16 @@ impl<T: TimerKind> TimerSet<T> {
 #[derive(Debug, Default)]
 struct PathTimerTable {
     base: TimerSet<BaseTimer>,
-    traffic: Option<TimerSet<TrafficTimer>>,
+    traffic: TimerSet<TrafficTimer>,
 }
 
 impl PathTimerTable {
     fn min(&self) -> Option<Instant> {
-        self.base
-            .min()
-            .into_iter()
-            .chain(self.traffic.as_ref().and_then(|t| t.min()))
-            .min()
+        self.base.min().into_iter().chain(self.traffic.min()).min()
     }
 
-    fn is_prunable(&self) -> bool {
-        self.traffic.is_none() && self.base.is_empty()
+    fn is_empty(&self) -> bool {
+        self.traffic.is_empty() && self.base.is_empty()
     }
 }
 
@@ -238,12 +234,15 @@ impl TimerTable {
                 }
             }
             Timer::PerPath(path_id, PathTimer::Traffic(timer)) => {
-                if let Some(t) = self
-                    .path_timers
-                    .get_mut(&path_id)
-                    .and_then(|e| e.traffic.as_mut())
-                {
-                    t.set(timer, time);
+                match self.path_timers.get_mut(&path_id) {
+                    Some(entry) => {
+                        entry.traffic.set(timer, time);
+                    }
+                    None => {
+                        let mut entry = PathTimerTable::default();
+                        entry.traffic.set(timer, time);
+                        self.path_timers.insert(path_id, entry);
+                    }
                 }
             }
         }
@@ -267,12 +266,8 @@ impl TimerTable {
                 }
             }
             Timer::PerPath(path_id, PathTimer::Traffic(timer)) => {
-                if let Some(t) = self
-                    .path_timers
-                    .get_mut(&path_id)
-                    .and_then(|e| e.traffic.as_mut())
-                {
-                    t.stop(timer);
+                if let Some(entry) = self.path_timers.get_mut(&path_id) {
+                    entry.traffic.stop(timer);
                 }
             }
         }
@@ -281,6 +276,12 @@ impl TimerTable {
     /// Stops all per-path timers
     pub(super) fn stop_per_path(&mut self, path_id: PathId) {
         self.path_timers.remove(&path_id);
+    }
+
+    pub(super) fn stop_traffic(&mut self, path_id: PathId) {
+        if let Some(entry) = self.path_timers.get_mut(&path_id) {
+            entry.traffic.clear();
+        }
     }
 
     /// Get the next queued timeout
@@ -309,38 +310,17 @@ impl TimerTable {
                 break;
             }
 
-            if let Some(t) = entry.traffic.as_mut() {
-                if let Some((timer, at)) = t.expire_before(now) {
-                    res = Some((Timer::PerPath(*path_id, PathTimer::Traffic(timer)), at));
-                    break;
-                }
+            if let Some((timer, at)) = entry.traffic.expire_before(now) {
+                res = Some((Timer::PerPath(*path_id, PathTimer::Traffic(timer)), at));
+                break;
             }
         }
 
         // Only clean up the entry whose last timer was just consumed
         if res.is_some() {
-            self.path_timers.retain(|_id, entry| !entry.is_prunable());
+            self.path_timers.retain(|_id, entry| !entry.is_empty());
         }
         res
-    }
-
-    pub(super) fn set_available(&mut self, path_id: PathId) {
-        match self.path_timers.get_mut(&path_id) {
-            Some(entry) => {
-                entry.traffic.get_or_insert_with(|| TimerSet::default());
-            }
-            None => {
-                let mut entry = PathTimerTable::default();
-                entry.traffic = Some(TimerSet::default());
-                self.path_timers.insert(path_id, entry);
-            }
-        }
-    }
-
-    pub(super) fn set_backup(&mut self, path_id: PathId) {
-        if let Some(entry) = self.path_timers.get_mut(&path_id) {
-            entry.traffic = None;
-        }
     }
 
     pub(super) fn clear(&mut self) {
@@ -361,10 +341,8 @@ impl TimerTable {
                 values.push((Timer::PerPath(path_id, PathTimer::Base(timer)), at));
             }
 
-            if let Some(traffic) = &entry.traffic {
-                for (timer, at) in traffic.iter() {
-                    values.push((Timer::PerPath(path_id, PathTimer::Traffic(timer)), at));
-                }
+            for (timer, at) in entry.traffic.iter() {
+                values.push((Timer::PerPath(path_id, PathTimer::Traffic(timer)), at));
             }
         }
 

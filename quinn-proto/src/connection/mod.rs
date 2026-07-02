@@ -1308,9 +1308,7 @@ impl Connection {
             (path_id, BaseTimer::AbandonConfirm),
             now + 3 * self.pto_max_path(Epoch::Data),
         );
-        self.timers.stop((path_id, TrafficTimer::KeepAlive));
-        self.timers.stop((path_id, TrafficTimer::Idle));
-        // TODO(@bastienvty): stop all traffic timers
+        self.timers.stop_traffic(path_id);
 
         Ok(())
     }
@@ -2397,7 +2395,7 @@ impl Connection {
             return;
         }
         let deadline = self.path_ref(path_id).and_then(|p| {
-            if !p.is_validated() {
+            if !p.is_validated() || p.is_backup(self.side()) {
                 return None;
             }
             p.config.max_idle_timeout
@@ -2420,7 +2418,7 @@ impl Connection {
         );
 
         let interval = self.path_ref(path_id).and_then(|p| {
-            if !p.is_validated() {
+            if !p.is_validated() || p.is_backup(self.side()) {
                 return None;
             }
             p.config.keep_alive_interval
@@ -2437,7 +2435,7 @@ impl Connection {
             return;
         }
         let deadline = self.path_ref(path_id).and_then(|p| {
-            if !p.is_validated() {
+            if !p.is_validated() || p.is_backup(self.side()) {
                 return None;
             }
             p.mtud.next_probe_at(now)
@@ -4661,7 +4659,7 @@ impl Connection {
 
     fn sync_black_hole_timer(&mut self, path_id: PathId) {
         let timeout = self.path_ref(path_id).and_then(|p| {
-            if !p.is_validated() {
+            if !p.is_validated() || p.is_backup(self.side()) {
                 return None;
             }
             p.mtud.black_hole_detection_timeout()
