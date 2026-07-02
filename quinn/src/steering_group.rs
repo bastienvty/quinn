@@ -101,19 +101,20 @@ impl SteeringGroup {
 
     /// The largest datagram payload [`send_datagram`] will currently accept
     ///
-    /// Sized against the smallest MTU among the group's whole candidate set, backups included, so
-    /// an accepted datagram still fits after the group fails over to a smaller path. A group with
-    /// no candidate falls back to the connection's most generous MTU. Returns `None` when the peer
+    /// A failover group is bounded to the smallest MTU among its whole candidate set, backups
+    /// included, so an accepted datagram still fits after the group fails over to a smaller path. A
+    /// single-tier group is bounded to the largest of its carrying paths instead. A group with no
+    /// relevant path falls back to the connection's most generous MTU. Returns `None` when the peer
     /// does not support datagrams.
     ///
     /// [`send_datagram`]: Self::send_datagram
-    pub fn min_datagram_size(&self) -> Option<usize> {
+    pub fn max_datagram_size(&self) -> Option<usize> {
         self.conn
             .state
-            .lock("group_min_datagram_size")
+            .lock("group_max_datagram_size")
             .inner
             .datagrams()
-            .min_size_on_group(self.id)
+            .max_size_on_group(self.id)
     }
 
     /// The group's carrying paths: the candidates currently transmitting its data

@@ -1506,9 +1506,10 @@ fn pair_with_divergent_mtu_groups() -> (Pair, ConnectionHandle, ConnectionHandle
     (pair, client_ch, server_ch, small_group, large_group)
 }
 
-/// A group's datagram bound is its smallest candidate, and an unknown group has none
+/// A single-tier group's datagram bound is its carrying path's, the default group's is the
+/// connection's, and an unknown group has none
 #[test]
-fn min_size_on_group_tracks_carrying_path() {
+fn max_size_on_group_tracks_carrying_path() {
     let _guard = subscribe();
     let (mut pair, client_ch, _server_ch, small_group, large_group) =
         pair_with_divergent_mtu_groups();
@@ -1519,17 +1520,17 @@ fn min_size_on_group_tracks_carrying_path() {
         .paths(small_group)
         .unwrap()[0];
     let dg = pair.client_datagrams(client_ch);
-    // Each single-path group's bound equals its one path's, and the smaller-MTU path is smaller.
+    // The group's bound equals its single carrying path's, and the smaller-MTU path is smaller.
     assert_eq!(
-        dg.min_size_on_group(small_group),
+        dg.max_size_on_group(small_group),
         dg.max_size(Some(small_path))
     );
-    assert!(dg.min_size_on_group(small_group) < dg.min_size_on_group(large_group));
-    // The default group spans every path, so its bound is the smallest of them, never larger than
-    // any individual path's.
-    assert!(dg.min_size_on_group(GroupId::DEFAULT) <= dg.min_size_on_group(small_group));
+    assert!(dg.max_size_on_group(small_group) < dg.max_size_on_group(large_group));
+    // The default group is single-tier and spans every path, so it matches the connection-wide
+    // bound.
+    assert_eq!(dg.max_size_on_group(GroupId::DEFAULT), dg.max_size(None));
     // A group that was never created has no bound.
-    assert_eq!(dg.min_size_on_group(GroupId(0xFF)), None);
+    assert_eq!(dg.max_size_on_group(GroupId(0xFF)), None);
 }
 
 /// A failover group sizes datagrams to its *smallest* candidate, not the carrying one
@@ -1539,7 +1540,7 @@ fn min_size_on_group_tracks_carrying_path() {
 /// once failover moves it to the smaller path. Datagrams are atomic, so a value tied to the
 /// carrying path would become too large the instant it fails over.
 #[test]
-fn min_size_on_group_bounds_to_smallest_candidate() {
+fn max_size_on_group_bounds_to_smallest_candidate() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
     let client_addr = pair.client.addr;
@@ -1576,17 +1577,20 @@ fn min_size_on_group_bounds_to_smallest_candidate() {
 
     // The carrying path is the large one, but the bound must track the small backup.
     assert_eq!(
-        pair.client_conn_mut(client_ch).groups().paths(group).unwrap(),
+        pair.client_conn_mut(client_ch)
+            .groups()
+            .paths(group)
+            .unwrap(),
         vec![large_path],
         "the large path should be the carrying path"
     );
     let dg = pair.client_datagrams(client_ch);
     assert_eq!(
-        dg.min_size_on_group(group),
+        dg.max_size_on_group(group),
         dg.max_size(Some(small_path)),
         "bound should be the smallest candidate (the backup), not the carrying path"
     );
-    assert!(dg.min_size_on_group(group).unwrap() < dg.max_size(Some(large_path)).unwrap());
+    assert!(dg.max_size_on_group(group).unwrap() < dg.max_size(Some(large_path)).unwrap());
 }
 
 /// `send_on_group` admits against the group's carrying-path bound, not the connection's
@@ -1600,7 +1604,7 @@ fn send_on_group_rejects_datagram_too_large_for_group() {
     // small-MTU group's only path cannot.
     let big = pair
         .client_datagrams(client_ch)
-        .min_size_on_group(large_group)
+        .max_size_on_group(large_group)
         .unwrap();
     pair.client_datagrams(client_ch)
         .send_on_group(large_group, vec![0u8; big].into(), true)
@@ -1657,7 +1661,7 @@ fn datagram_group_failover_to_smaller_mtu() {
     // The bound is the smallest candidate (the backup), even though the large path is carrying.
     let max = pair
         .client_datagrams(client_ch)
-        .min_size_on_group(group)
+        .max_size_on_group(group)
         .unwrap();
     assert_eq!(
         Some(max),
@@ -2332,7 +2336,7 @@ fn warm_standby_path_is_kept_alive() {
 /// remaining bytes should ride the backup path.
 ///
 // TODO(mtu-probe): currently fails because MTU probing preempts stream data. `mtu_probe` lives in
-// `pending()` → `priority_path`, so when the per-path `MtuProbe` timer fires on the carrying/backup
+// `pending()` -> `priority_path`, so when the per-path `MtuProbe` timer fires on the carrying/backup
 // paths during setup they are selected ahead of the packet scheduler. At the search-completion
 // boundary `mtud.poll_transmit` returns `None` (the flag was set, but the search just finished), so
 // the selected path yields nothing and `poll_transmit` returns `None` for the whole connection.

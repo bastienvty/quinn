@@ -348,6 +348,20 @@ impl Steering {
         Ok(group.candidates.keys().copied())
     }
 
+    /// Whether the group fails over between priority tiers rather than carrying all paths at once
+    ///
+    /// Decides the basis a group's datagram size is bounded against: a failover group must fit the
+    /// smallest tier it could switch to, a single-tier group can use the largest of its carrying
+    /// paths. [`GroupId::DEFAULT`], whose paths are all one tier, is never a failover group. Fails
+    /// with [`GroupError::UnknownGroup`] for a group that was never created.
+    pub(super) fn is_failover_group(&self, group_id: GroupId) -> Result<bool, GroupError> {
+        let group = self
+            .groups
+            .get(group_id.0 as usize)
+            .ok_or(GroupError::UnknownGroup)?;
+        Ok(group.is_failover())
+    }
+
     /// Change the priority of a candidate path within a steering group
     ///
     /// The default group is immutable and rejected like any other edit.
@@ -505,6 +519,20 @@ impl SteeringState {
     /// Number of candidate paths, usable or not
     fn candidate_count(&self) -> usize {
         self.candidates.len()
+    }
+
+    /// Whether the group's candidates span more than one priority tier
+    ///
+    /// A multi-tier group fails over: only its most preferred tier carries, and a lower tier takes
+    /// over once that one dies. A single-tier group instead carries all of its usable candidates at
+    /// once and never switches onto a not-yet-carrying path. Priority is read from every candidate,
+    /// usable or not, so a backup that is currently down still marks the group as failing over.
+    fn is_failover(&self) -> bool {
+        let mut priorities = self.candidates.values().map(|c| c.priority);
+        let Some(first) = priorities.next() else {
+            return false;
+        };
+        priorities.any(|p| p != first)
     }
 
     /// Add or replace a candidate path

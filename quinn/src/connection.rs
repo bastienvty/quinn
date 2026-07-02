@@ -665,7 +665,7 @@ impl Connection {
             .lock("max_datagram_size")
             .inner
             .datagrams()
-            .max_size(None)
+            .max_size_on_group(GroupId::DEFAULT)
     }
 
     /// Bytes available in the outgoing datagram buffer
