@@ -51,11 +51,19 @@ pub(crate) enum ConnTimer {
     KeyDiscard = 2,
     /// When to send a `PING` frame to keep the connection alive
     KeepAlive = 3,
+    /// When the packet scheduler deferred sending
+    Scheduler = 4,
 }
 
 impl TimerKind for ConnTimer {
-    type Slots = [Option<Instant>; 4];
-    const VALUES: &'static [Self] = &[Self::Idle, Self::Close, Self::KeyDiscard, Self::KeepAlive];
+    type Slots = [Option<Instant>; 5];
+    const VALUES: &'static [Self] = &[
+        Self::Idle,
+        Self::Close,
+        Self::KeyDiscard,
+        Self::KeepAlive,
+        Self::Scheduler,
+    ];
     fn index(self) -> usize {
         self as usize
     }

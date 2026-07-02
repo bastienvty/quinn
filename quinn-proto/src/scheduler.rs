@@ -1,6 +1,6 @@
 //! Logic for selecting which path to use for packet transmission
 
-use std::{fmt::Debug, sync::Arc};
+use std::{fmt::Debug, sync::Arc, time::Instant};
 
 use crate::{PathId, RttEstimator};
 
@@ -17,6 +17,17 @@ pub use min_rtt::{MinRTTScheduler, MinRTTSchedulerConfig};
 pub use pats::{PatsScheduler, PatsSchedulerConfig};
 pub use random::{RandomScheduler, RandomSchedulerConfig};
 pub use round_robin::{RoundRobinScheduler, RoundRobinSchedulerConfig};
+
+/// Outcome of a scheduling decision
+#[derive(Debug)]
+pub enum ScheduleDecision {
+    /// Build a batch on this path now
+    Use(PathId),
+    /// No candidate may send yet, one becomes sendable at this instant
+    Defer(Instant),
+    /// Nothing is sendable until an external event such as an ACK or new data
+    Blocked,
+}
 
 /// Per-path metrics for scheduling decisions
 #[derive(Debug, Clone, Copy)]

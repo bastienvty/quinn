@@ -805,6 +805,7 @@ impl Connection {
                         trace!("sending connection keep-alive on path {path_id}");
                         self.ping_on_path(path_id);
                     }
+                    ConnTimer::Scheduler => tracing::trace!("scheduler defer timer expired"),
                 },
                 Timer::PerPath(path_id, timer) => {
                     let span = trace_span!("per-path timer fired", %path_id, ?timer);
