@@ -1793,7 +1793,7 @@ impl Connection {
         );
     }
 
-    /// Handle a [`PathTimer::LossDetection`] timeout.
+    /// Handle a [`BaseTimer::LossDetection`] timeout.
     ///
     /// This timer expires for two reasons:
     /// - An ACK-eliciting packet we sent should be considered lost.
@@ -1960,7 +1960,7 @@ impl Connection {
     /// There are two cases in which we detect lost packets:
     ///
     /// - We received an ACK packet.
-    /// - The [`PathTimer::LossDetection`] timer expired. So there is an un-acknowledged packet
+    /// - The [`BaseTimer::LossDetection`] timer expired. So there is an un-acknowledged packet
     ///   that was followed by an acknowleged packet. The loss timer for this
     ///   un-acknowledged packet expired and we need to detect that packet as lost.
     ///
@@ -2178,7 +2178,7 @@ impl Connection {
                 && self.spaces[Epoch::Handshake].crypto.is_none())
     }
 
-    /// Resets the the [`PathTimer::LossDetection`] timer to the next instant it may be needed
+    /// Resets the the [`BaseTimer::LossDetection`] timer to the next instant it may be needed
     ///
     /// The timer must fire if either:
     /// - An ack-eliciting packet we sent needs to be declared lost.
@@ -2404,7 +2404,7 @@ impl Connection {
             .set_or_stop((path_id, TrafficTimer::Idle), deadline.map(|m| now + m));
     }
 
-    /// Resets both the [`ConnTimer::KeepAlive`] and [`PathTimer::KeepAlive`] timers
+    /// Resets both the [`ConnTimer::KeepAlive`] and [`TrafficTimer::KeepAlive`] timers
     fn reset_keep_alive(&mut self, now: Instant, path_id: PathId) {
         if !self.state.is_established() {
             return;

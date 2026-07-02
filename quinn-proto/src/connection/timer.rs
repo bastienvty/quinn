@@ -126,7 +126,7 @@ impl TimerKind for TrafficTimer {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct TimerSet<T: TimerKind> {
     slots: T::Slots,
 }
@@ -184,7 +184,7 @@ impl<T: TimerKind> TimerSet<T> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct PathTimerTable {
     base: TimerSet<BaseTimer>,
     traffic: TimerSet<TrafficTimer>,
@@ -206,7 +206,7 @@ impl PathTimerTable {
 // TODO(@bastienvty): consider sorting timers by expiry or caching the nearest timeout in an
 // Option to avoid iterating all timers on every peek. Both `peek` and `expire_before` currently
 // perform a linear scan in the number of paths.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct TimerTable {
     generic: TimerSet<ConnTimer>,
     path_timers: SmallMap<PathId, PathTimerTable, STACK_TIMERS>,
@@ -519,10 +519,17 @@ pub mod bench_helpers {
         }
         for p in 0..num_paths {
             let path_id = PathId(p as u32);
-            for (i, timer) in PathTimer::VALUES.iter().enumerate() {
+            for (i, timer) in BaseTimer::VALUES.iter().enumerate() {
                 table.set(
-                    Timer::PerPath(path_id, *timer),
+                    (path_id, *timer),
                     base + Duration::from_millis((p as u64 * 100) + (i as u64 + 1) * 10),
+                );
+            }
+            let offset = BaseTimer::VALUES.len();
+            for (i, timer) in TrafficTimer::VALUES.iter().enumerate() {
+                table.set(
+                    (path_id, *timer),
+                    base + Duration::from_millis((p as u64 * 100) + ((offset + i) as u64 + 1) * 10),
                 );
             }
         }
@@ -536,10 +543,15 @@ pub mod bench_helpers {
 
     /// Calls [`TimerTable::set`]
     pub fn set(table: &mut BenchTimerTable, path: u32, timer_idx: usize, time: Instant) {
-        table.0.set(
-            Timer::PerPath(PathId(path), PathTimer::VALUES[timer_idx]),
-            time,
-        );
+        let path_id = PathId(path);
+        let base_len = BaseTimer::VALUES.len();
+        if timer_idx < base_len {
+            table.0.set((path_id, BaseTimer::VALUES[timer_idx]), time);
+        } else {
+            table
+                .0
+                .set((path_id, TrafficTimer::VALUES[timer_idx - base_len]), time);
+        }
     }
 
     /// Calls [`TimerTable::expire_before`]

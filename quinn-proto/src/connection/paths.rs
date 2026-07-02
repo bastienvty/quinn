@@ -77,6 +77,10 @@ impl<'a> Path<'a> {
                     (self.id, TrafficTimer::MtuProbe),
                     self.data().mtud.next_probe_at(now),
                 );
+                self.timers.set_or_stop(
+                    (self.id, TrafficTimer::BlackHoleDetection),
+                    self.data().mtud.black_hole_detection_timeout(),
+                );
             }
             _ => {}
         }
