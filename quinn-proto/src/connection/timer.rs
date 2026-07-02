@@ -23,6 +23,24 @@ pub(crate) enum Timer {
     PerPath(PathId, PathTimer),
 }
 
+impl From<ConnTimer> for Timer {
+    fn from(t: ConnTimer) -> Self {
+        Self::Conn(t)
+    }
+}
+
+impl From<(PathId, BaseTimer)> for Timer {
+    fn from((id, t): (PathId, BaseTimer)) -> Self {
+        Self::PerPath(id, PathTimer::Base(t))
+    }
+}
+
+impl From<(PathId, TrafficTimer)> for Timer {
+    fn from((id, t): (PathId, TrafficTimer)) -> Self {
+        Self::PerPath(id, PathTimer::Traffic(t))
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum ConnTimer {
     /// When to close the connection after no activity
@@ -148,12 +166,6 @@ impl<T: TimerKind> TimerSet<T> {
         self.slots.as_ref().iter().flatten().min().copied()
     }
 
-    fn iter(&self) -> impl Iterator<Item = (T, Instant)> + '_ {
-        T::VALUES
-            .iter()
-            .filter_map(move |&t| self.slots.as_ref()[t.index()].map(|at| (t, at)))
-    }
-
     fn is_empty(&self) -> bool {
         self.slots.as_ref().iter().all(Option::is_none)
     }
@@ -162,6 +174,13 @@ impl<T: TimerKind> TimerSet<T> {
         for &timer in T::VALUES {
             self.slots.as_mut()[timer.index()] = None;
         }
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (T, Instant)> + '_ {
+        T::VALUES
+            .iter()
+            .filter_map(move |&t| self.slots.as_ref()[t.index()].map(|at| (t, at)))
     }
 }
 
@@ -201,8 +220,8 @@ impl TimerTable {
     /// Sets the timer unconditionally.
     ///
     /// If the timer is already set, this will change the timer's value.
-    pub(super) fn set(&mut self, timer: Timer, time: Instant) {
-        match timer {
+    pub(super) fn set(&mut self, timer: impl Into<Timer>, time: Instant) {
+        match timer.into() {
             Timer::Conn(timer) => {
                 self.generic.set(timer, time);
             }
@@ -230,15 +249,15 @@ impl TimerTable {
         }
     }
 
-    pub(super) fn set_or_stop(&mut self, timer: Timer, time: Option<Instant>) {
+    pub(super) fn set_or_stop(&mut self, timer: impl Into<Timer>, time: Option<Instant>) {
         match time {
             Some(time) => self.set(timer, time),
             None => self.stop(timer),
         }
     }
 
-    pub(super) fn stop(&mut self, timer: Timer) {
-        match timer {
+    pub(super) fn stop(&mut self, timer: impl Into<Timer>) {
+        match timer.into() {
             Timer::Conn(timer) => {
                 self.generic.stop(timer);
             }

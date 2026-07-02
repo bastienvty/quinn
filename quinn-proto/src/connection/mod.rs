@@ -106,7 +106,7 @@ pub use streams::{
 pub mod timer;
 #[cfg(not(feature = "bench"))]
 mod timer;
-use timer::{ConnTimer, PathTimer, Timer, TimerTable};
+use timer::{BaseTimer, ConnTimer, Timer, TimerTable, TrafficTimer};
 
 mod transmit;
 pub use transmit::Transmitter;
@@ -476,7 +476,7 @@ impl Connection {
             self.steering.new_path(path_id);
 
             self.timers.set(
-                Timer::PerPath(path_id, PathTimer::PathValidation),
+                (path_id, BaseTimer::PathValidation),
                 now + 3 * self.pto(Epoch::Data, path_id),
             );
         }
@@ -807,133 +807,140 @@ impl Connection {
                     let span = trace_span!("per-path timer fired", %path_id, ?timer);
                     let _guard = span.enter();
                     match timer {
-                        PathTimer::LossDetection => {
-                            self.on_loss_detection_timeout(now, path_id);
+                        timer::PathTimer::Base(timer) => match timer {
+                            BaseTimer::LossDetection => {
+                                self.on_loss_detection_timeout(now, path_id);
 
-                            if let Some(data) = self
-                                .paths
-                                .get_mut(path_id)
-                                .and_then(|path| path.data.active_mut())
-                            {
-                                self.config.qlog_sink.emit_recovery_metrics(
-                                    data.pto_count,
-                                    data,
-                                    now,
-                                    self.orig_rem_cid,
-                                );
-                            }
-                        }
-                        PathTimer::PathValidation => {
-                            let Some(path) = self.paths.get_mut(path_id) else {
-                                continue;
-                            };
-                            debug!("path validation failed");
-                            if let Some((_, prev)) = path.prev.take() {
-                                path.data = PathDataState::Active(prev);
-                            } else {
-                                self.events.push_back(Event::Path(PathEvent::LocallyClosed {
-                                    id: path_id,
-                                    error: PathError::ValidationFailed,
-                                }));
-                            }
-                            if let PathDataState::Active(data) = &mut path.data {
-                                data.challenge = None;
-                                data.challenge_pending = false;
-                            }
-
-                            if path_id != PathId::INITIAL {
-                                let _ = self.close_path_inner(
-                                    now,
-                                    path_id,
-                                    TransportErrorCode::PATH_UNSTABLE_OR_POOR,
-                                );
-                            }
-                        }
-                        PathTimer::Pacing => trace!("pacing timer expired"),
-                        PathTimer::PushNewCid => {
-                            // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
-                            if let Some(path) = self.paths.get_mut(path_id) {
-                                let num_new_cid = path.local_cid.on_cid_timeout().into();
-                                if !self.state.is_closed() {
-                                    trace!(
-                                        "push a new cid to peer for path ID {} RETIRE_PRIOR_TO field {}",
-                                        path_id,
-                                        path.local_cid.retire_prior_to()
-                                    );
-                                    self.endpoint_events.push_back(
-                                        EndpointEventInner::NeedIdentifiers(
-                                            now,
-                                            path_id,
-                                            num_new_cid,
-                                        ),
+                                if let Some(data) = self
+                                    .paths
+                                    .get_mut(path_id)
+                                    .and_then(|path| path.data.active_mut())
+                                {
+                                    self.config.qlog_sink.emit_recovery_metrics(
+                                        data.pto_count,
+                                        data,
+                                        now,
+                                        self.orig_rem_cid,
                                     );
                                 }
-                            } else {
-                                warn!("no CidState for path ID {}", path_id);
                             }
-                        }
-                        PathTimer::MaxAckDelay => {
-                            trace!("max ack delay reached on path {path_id}");
-                            // This timer is only armed in the Data space
-                            if let Some(pns) =
-                                self.paths.get_mut(path_id).map(|p| p.pns_mut(Epoch::Data))
-                            {
-                                pns.pending_acks.on_max_ack_delay_timeout();
+                            BaseTimer::PathValidation => {
+                                let Some(path) = self.paths.get_mut(path_id) else {
+                                    continue;
+                                };
+                                debug!("path validation failed");
+                                if let Some((_, prev)) = path.prev.take() {
+                                    path.data = PathDataState::Active(prev);
+                                } else {
+                                    self.events.push_back(Event::Path(PathEvent::LocallyClosed {
+                                        id: path_id,
+                                        error: PathError::ValidationFailed,
+                                    }));
+                                }
+                                if let PathDataState::Active(data) = &mut path.data {
+                                    data.challenge = None;
+                                    data.challenge_pending = false;
+                                }
+
+                                if path_id != PathId::INITIAL {
+                                    let _ = self.close_path_inner(
+                                        now,
+                                        path_id,
+                                        TransportErrorCode::PATH_UNSTABLE_OR_POOR,
+                                    );
+                                }
                             }
-                        }
-                        PathTimer::BlackHoleDetection => {
-                            let mut shrank = false;
-                            if let Some(path) = self.paths.get_mut(path_id) {
-                                if let Some(active) = path.data.active_mut() {
-                                    if active.mtud.confirm_black_hole(now) {
-                                        active.congestion.on_mtu_update(active.mtud.current_mtu());
-                                        path.stats.black_holes_detected += 1;
-                                        shrank = true;
+                            BaseTimer::Pacing => trace!("pacing timer expired"),
+                            BaseTimer::PushNewCid => {
+                                // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
+                                if let Some(path) = self.paths.get_mut(path_id) {
+                                    let num_new_cid = path.local_cid.on_cid_timeout().into();
+                                    if !self.state.is_closed() {
+                                        trace!(
+                                            "push a new cid to peer for path ID {} RETIRE_PRIOR_TO field {}",
+                                            path_id,
+                                            path.local_cid.retire_prior_to()
+                                        );
+                                        self.endpoint_events.push_back(
+                                            EndpointEventInner::NeedIdentifiers(
+                                                now,
+                                                path_id,
+                                                num_new_cid,
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    warn!("no CidState for path ID {}", path_id);
+                                }
+                            }
+                            BaseTimer::MaxAckDelay => {
+                                trace!("max ack delay reached on path {path_id}");
+                                // This timer is only armed in the Data space
+                                if let Some(pns) =
+                                    self.paths.get_mut(path_id).map(|p| p.pns_mut(Epoch::Data))
+                                {
+                                    pns.pending_acks.on_max_ack_delay_timeout();
+                                }
+                            }
+
+                            BaseTimer::Abandon => {
+                                trace!("Path Id {path_id} abandoned");
+                                self.drop_path_state(path_id, now);
+                            }
+                            BaseTimer::AbandonConfirm => {
+                                trace!(
+                                    "Path ID {path_id} did not receive the required PATH_ABANDON frame to confirm the closure"
+                                );
+                                let reason = ConnectionClose {
+                                    error_code: TransportErrorCode::PROTOCOL_VIOLATION,
+                                    frame_type: MaybeFrame::Known(FrameType::PathAbandon),
+                                    reason: Bytes::from_static(
+                                        b"peer never confirmed path abandonment",
+                                    ),
+                                };
+                                self.close_inner(now, reason, false);
+                            }
+                        },
+                        timer::PathTimer::Traffic(timer) => match timer {
+                            TrafficTimer::KeepAlive => {
+                                trace!("sending a keep-alive on path ID {path_id}");
+                                self.ping_on_path(path_id);
+                            }
+                            TrafficTimer::Idle => {
+                                trace!("path {path_id} idle timeout");
+                                self.events
+                                    .push_back(Event::Path(PathEvent::IdleTimeout { id: path_id }));
+                                self.fail_path_unreachable(now, path_id);
+                            }
+                            TrafficTimer::MtuProbe => {
+                                trace!("requesting a new MTU probe");
+                                if let Some(path) = self.paths.get_mut(path_id) {
+                                    path.pns_mut(Epoch::Data).mtu_probe = true;
+                                }
+                            }
+                            TrafficTimer::BlackHoleDetection => {
+                                let mut shrank = false;
+                                if let Some(path) = self.paths.get_mut(path_id) {
+                                    if let Some(active) = path.data.active_mut() {
+                                        if active.mtud.confirm_black_hole(now) {
+                                            active
+                                                .congestion
+                                                .on_mtu_update(active.mtud.current_mtu());
+                                            path.stats.black_holes_detected += 1;
+                                            shrank = true;
+                                        }
                                     }
                                 }
+                                if shrank {
+                                    // The path's MTU just shrank. Drop the datagrams that now fit none
+                                    // of the carrying paths of the groups carrying on it, so a too-big
+                                    // head can't block a group's queue.
+                                    let groups: Vec<usize> =
+                                        self.steering.carrying_groups(path_id).collect();
+                                    self.drop_oversized_datagrams(&groups);
+                                }
                             }
-                            if shrank {
-                                // The path's MTU just shrank. Drop the datagrams that now fit none
-                                // of the carrying paths of the groups carrying on it, so a too-big
-                                // head can't block a group's queue.
-                                let groups: Vec<usize> =
-                                    self.steering.carrying_groups(path_id).collect();
-                                self.drop_oversized_datagrams(&groups);
-                            }
-                        }
-                        PathTimer::Abandon => {
-                            trace!("Path Id {path_id} abandoned");
-                            self.drop_path_state(path_id, now);
-                        }
-                        PathTimer::AbandonConfirm => {
-                            trace!(
-                                "Path ID {path_id} did not receive the required PATH_ABANDON frame to confirm the closure"
-                            );
-                            let reason = ConnectionClose {
-                                error_code: TransportErrorCode::PROTOCOL_VIOLATION,
-                                frame_type: MaybeFrame::Known(FrameType::PathAbandon),
-                                reason: Bytes::from_static(
-                                    b"peer never confirmed path abandonment",
-                                ),
-                            };
-                            self.close_inner(now, reason, false);
-                        }
-                        PathTimer::KeepAlive => {
-                            trace!("sending a keep-alive on path ID {path_id}");
-                            self.ping_on_path(path_id);
-                        }
-                        PathTimer::Idle => {
-                            trace!("path {path_id} idle timeout");
-                            self.events
-                                .push_back(Event::Path(PathEvent::IdleTimeout { id: path_id }));
-                            self.fail_path_unreachable(now, path_id);
-                        }
-                        PathTimer::MtuProbe => {
-                            trace!("requesting a new MTU probe");
-                            if let Some(path) = self.paths.get_mut(path_id) {
-                                path.pns_mut(Epoch::Data).mtu_probe = true;
-                            }
-                        }
+                        },
                     }
                 }
             }
@@ -1298,12 +1305,12 @@ impl Connection {
             .insert(path_id, error_code);
 
         self.timers.set(
-            Timer::PerPath(path_id, PathTimer::AbandonConfirm),
+            (path_id, BaseTimer::AbandonConfirm),
             now + 3 * self.pto_max_path(Epoch::Data),
         );
-        self.timers
-            .stop(Timer::PerPath(path_id, PathTimer::KeepAlive));
-        self.timers.stop(Timer::PerPath(path_id, PathTimer::Idle));
+        self.timers.stop((path_id, TrafficTimer::KeepAlive));
+        self.timers.stop((path_id, TrafficTimer::Idle));
+        // TODO(@bastienvty): stop all traffic timers
 
         Ok(())
     }
@@ -2191,15 +2198,14 @@ impl Connection {
         if let Some((loss_time, _)) = self.loss_time_and_space(path_id) {
             // Time threshold loss detection.
             self.timers
-                .set(Timer::PerPath(path_id, PathTimer::LossDetection), loss_time);
+                .set((path_id, BaseTimer::LossDetection), loss_time);
             return;
         }
 
         let path_data = self.path_data(path_id);
         if path_data.anti_amplification_blocked(1) {
             // We wouldn't be able to send anything, so don't bother.
-            self.timers
-                .stop(Timer::PerPath(path_id, PathTimer::LossDetection));
+            self.timers.stop((path_id, BaseTimer::LossDetection));
             return;
         }
 
@@ -2207,20 +2213,16 @@ impl Connection {
         {
             // There is nothing to detect lost, so no timer is set. However, the client needs to arm
             // the timer if the server might be blocked by the anti-amplification limit.
-            self.timers
-                .stop(Timer::PerPath(path_id, PathTimer::LossDetection));
+            self.timers.stop((path_id, BaseTimer::LossDetection));
             return;
         }
 
         // Determine which PN space to arm PTO for.
         // Calculate PTO duration
-        if let Some((timeout, _)) = self.pto_time_and_space(now, path_id) {
-            self.timers
-                .set(Timer::PerPath(path_id, PathTimer::LossDetection), timeout);
-        } else {
-            self.timers
-                .stop(Timer::PerPath(path_id, PathTimer::LossDetection));
-        }
+        self.timers.set_or_stop(
+            (path_id, BaseTimer::LossDetection),
+            self.pto_time_and_space(now, path_id).map(|(t, _)| t),
+        );
     }
 
     /// Probe Timeout
@@ -2395,15 +2397,13 @@ impl Connection {
             return;
         }
         let deadline = self.path_ref(path_id).and_then(|p| {
-            if !p.is_validated() || p.is_backup(self.side()) {
+            if !p.is_validated() {
                 return None;
             }
             p.config.max_idle_timeout
         });
-        self.timers.set_or_stop(
-            Timer::PerPath(path_id, PathTimer::Idle),
-            deadline.map(|m| now + m),
-        );
+        self.timers
+            .set_or_stop((path_id, TrafficTimer::Idle), deadline.map(|m| now + m));
     }
 
     /// Resets both the [`ConnTimer::KeepAlive`] and [`PathTimer::KeepAlive`] timers
@@ -2420,14 +2420,14 @@ impl Connection {
         );
 
         let interval = self.path_ref(path_id).and_then(|p| {
-            if !p.is_validated() || p.is_backup(self.side()) {
+            if !p.is_validated() {
                 return None;
             }
             p.config.keep_alive_interval
         });
 
         self.timers.set_or_stop(
-            Timer::PerPath(path_id, PathTimer::KeepAlive),
+            (path_id, TrafficTimer::KeepAlive),
             interval.map(|it| now + it),
         );
     }
@@ -2437,13 +2437,13 @@ impl Connection {
             return;
         }
         let deadline = self.path_ref(path_id).and_then(|p| {
-            if !p.is_validated() || p.is_backup(self.side()) {
+            if !p.is_validated() {
                 return None;
             }
             p.mtud.next_probe_at(now)
         });
         self.timers
-            .set_or_stop(Timer::PerPath(path_id, PathTimer::MtuProbe), deadline);
+            .set_or_stop((path_id, TrafficTimer::MtuProbe), deadline);
     }
 
     /// Reset the CID retirement timer for a specific path
@@ -2462,8 +2462,7 @@ impl Connection {
             .local_cid
             .next_timeout()
         {
-            self.timers
-                .set(Timer::PerPath(path_id, PathTimer::PushNewCid), t);
+            self.timers.set((path_id, BaseTimer::PushNewCid), t);
         }
     }
 
@@ -3515,8 +3514,7 @@ impl Connection {
                         };
                         if data.challenge == Some(response.0) && remote == data.addresses.remote {
                             trace!("new path validated");
-                            self.timers
-                                .stop(Timer::PerPath(path_id, PathTimer::PathValidation));
+                            self.timers.stop((path_id, BaseTimer::PathValidation));
                             data.challenge = None;
                             validated = data.validate();
                             if let Some((_, ref mut prev_path)) = path.prev {
@@ -3778,8 +3776,7 @@ impl Connection {
                             .pending_acks
                             .max_ack_delay_timeout(self.ack_frequency.max_ack_delay)
                         {
-                            self.timers
-                                .set(Timer::PerPath(path_id, PathTimer::MaxAckDelay), timeout);
+                            self.timers.set((path_id, BaseTimer::MaxAckDelay), timeout);
                         }
                     }
                 }
@@ -3831,11 +3828,10 @@ impl Connection {
                         }
                     }
                     self.timers.set(
-                        Timer::PerPath(id, PathTimer::Abandon),
+                        (id, BaseTimer::Abandon),
                         now + 3 * self.pto_max_path(Epoch::Data),
                     );
-                    self.timers
-                        .stop(Timer::PerPath(id, PathTimer::AbandonConfirm));
+                    self.timers.stop((id, BaseTimer::AbandonConfirm));
                 }
                 Frame::PathStatus(status) => {
                     let status_type = status.to_type();
@@ -3967,7 +3963,7 @@ impl Connection {
                 pns.pending_acks.set_immediate_ack_required();
             } else {
                 self.timers.set(
-                    Timer::PerPath(path_id, PathTimer::MaxAckDelay),
+                    (path_id, BaseTimer::MaxAckDelay),
                     now + self.ack_frequency.max_ack_delay,
                 );
             }
@@ -4087,7 +4083,7 @@ impl Connection {
         }
 
         self.timers.set(
-            Timer::PerPath(path_id, PathTimer::PathValidation),
+            (path_id, BaseTimer::PathValidation),
             now + 3 * cmp::max(self.pto(Epoch::Data, path_id), prev_pto),
         );
     }
@@ -4470,6 +4466,7 @@ impl Connection {
     /// are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
+        use timer::PathTimer;
         let current_timers = self.timers.values();
         current_timers
             .into_iter()
@@ -4478,15 +4475,16 @@ impl Connection {
                     timer,
                     Timer::Conn(ConnTimer::KeepAlive)
                         | Timer::Conn(ConnTimer::KeyDiscard)
-                        | Timer::PerPath(_, PathTimer::KeepAlive)
-                        | Timer::PerPath(_, PathTimer::PushNewCid)
+                        | Timer::PerPath(_, PathTimer::Traffic(TrafficTimer::KeepAlive))
+                        | Timer::PerPath(_, PathTimer::Base(BaseTimer::PushNewCid))
                 )
             })
             .min_by_key(|(_, time)| *time)
             .is_none_or(|(timer, _)| {
                 matches!(
                     timer,
-                    Timer::Conn(ConnTimer::Idle) | Timer::PerPath(_, PathTimer::Idle)
+                    Timer::Conn(ConnTimer::Idle)
+                        | Timer::PerPath(_, PathTimer::Traffic(TrafficTimer::Idle))
                 )
             })
     }
@@ -4662,13 +4660,14 @@ impl Connection {
     }
 
     fn sync_black_hole_timer(&mut self, path_id: PathId) {
-        let timeout = self
-            .path_ref(path_id)
-            .and_then(|p| p.mtud.black_hole_detection_timeout());
-        self.timers.set_or_stop(
-            Timer::PerPath(path_id, PathTimer::BlackHoleDetection),
-            timeout,
-        );
+        let timeout = self.path_ref(path_id).and_then(|p| {
+            if !p.is_validated() {
+                return None;
+            }
+            p.mtud.black_hole_detection_timeout()
+        });
+        self.timers
+            .set_or_stop((path_id, TrafficTimer::BlackHoleDetection), timeout);
     }
 }
 

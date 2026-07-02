@@ -23,7 +23,7 @@ use super::{
     Connection, ConnectionSide, Event, MIN_PACKET_SPACE, Retransmits, SendableFrames, StateType,
     StreamsState, ThinRetransmits, TransportParameters,
     paths::{PathError, PathEvent, PathId, PathMap, PathState, PathStatusType},
-    timer::{PathTimer, Timer},
+    timer::BaseTimer,
 };
 use crate::{
     FrameStats, MIN_INITIAL_SIZE, Transmit, TransportErrorCode, VarInt,
@@ -935,9 +935,7 @@ impl<'a> Transmitter<'a> {
                 .pns_mut(epoch)
                 .pending_acks
                 .acks_sent();
-            self.conn
-                .timers
-                .stop(Timer::PerPath(path_id, PathTimer::MaxAckDelay));
+            self.conn.timers.stop((path_id, BaseTimer::MaxAckDelay));
         }
     }
 
@@ -997,7 +995,7 @@ impl<'a> Transmitter<'a> {
             // Handle any potential in-transit packets: wait at least 3 PTOs before dropping the path.
             // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-21#spurious-stateless-reset
             self.conn.timers.set(
-                Timer::PerPath(path_id, PathTimer::AbandonConfirm),
+                (path_id, BaseTimer::AbandonConfirm),
                 now + 3 * self.conn.pto_max_path(Epoch::Data),
             );
             self.conn.spaces[epoch]
@@ -1746,9 +1744,7 @@ impl<'a> Transmitter<'a> {
                 .congestion
                 .delay(smoothed_rtt, bytes_to_send, current_mtu, now)
         {
-            self.conn
-                .timers
-                .set(Timer::PerPath(path_id, PathTimer::Pacing), delay);
+            self.conn.timers.set((path_id, BaseTimer::Pacing), delay);
             trace!(?epoch, %path_id, "blocked by pacing");
             return PathBlocked::Pacing;
         }
