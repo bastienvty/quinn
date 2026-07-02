@@ -20,10 +20,10 @@ use bytes::Bytes;
 use tracing::{debug, trace};
 
 use super::{
-    Connection, ConnectionSide, Event, MIN_PACKET_SPACE, Retransmits, SendableFrames, StateType,
-    StreamsState, ThinRetransmits, TransportParameters,
+    Connection, ConnectionSide, Event, MIN_PACKET_SPACE, PathsView, Retransmits, SendableFrames,
+    StateType, StreamsState, ThinRetransmits, TransportParameters,
     paths::{PathError, PathEvent, PathId, PathMap, PathState, PathStatusType},
-    timer::BaseTimer,
+    timer::{BaseTimer, ConnTimer},
 };
 use crate::{
     FrameStats, MIN_INITIAL_SIZE, Transmit, TransportErrorCode, VarInt,
@@ -31,7 +31,7 @@ use crate::{
         self, Ack, ConnectionClose, Crypto, FrameStruct, MaybeFrame, PathStatus, StreamMetaVec,
     },
     packet::Epoch,
-    scheduler::SchedulerPathInfo,
+    scheduler::ScheduleDecision,
     shared::{ConnectionId, EcnCodepoint},
     token::{Token, TokenPayload},
 };
@@ -98,12 +98,13 @@ impl<'a> Transmitter<'a> {
     }
 
     #[hotpath::measure]
-    fn priority_path(&self) -> Option<PathId> {
+    fn priority_path(&self, excluded: &[PathId]) -> Option<PathId> {
         if !self.conn.multipath_enabled() {
             return Some(PathId::INITIAL);
         }
         for (path_id, path) in self.conn.usable_paths() {
-            if self.conn.abandoned_paths.contains(&path_id)
+            if excluded.contains(&path_id)
+                || self.conn.abandoned_paths.contains(&path_id)
                 || Some(path_id) > self.conn.negotiated_max_path_id()
             {
                 continue;
@@ -127,89 +128,92 @@ impl<'a> Transmitter<'a> {
         None
     }
 
-    /// Schedule a path for packet transmission using the configured packet scheduler
+    /// Select a path for the next batch via policy pre-filter plus the configured scheduler
     #[hotpath::measure]
-    fn schedule_path(&mut self) -> Option<PathId> {
-        // First handle priority paths (those with pending challenges or ACKs)
-        if let Some(priority_path) = self.priority_path() {
-            return Some(priority_path);
+    fn schedule_path(&mut self, excluded: &[PathId]) -> ScheduleDecision {
+        // Paths with pending challenges, responses, ACKs, or loss probes bypass
+        // the scheduler.
+        if let Some(priority_path) = self.priority_path(excluded) {
+            return ScheduleDecision::Use(priority_path);
         }
 
-        // If no packet scheduler is configured, it was not set correctly,
-        // fall back to using the initial path
         let side = self.conn.side();
-        let scheduler = self.conn.packet_scheduler.as_mut()?;
-
-        // Preferring available over backup
-        let mut has_available = false;
-        let mut paths_to_schedule = Vec::new();
-
-        // No need to check for pending acks as it was checked in priority_path and would bypass this
-        // if it was true
         let control_frames = !self.conn.spaces[Epoch::Data]
             .pending
             .is_empty(&self.conn.streams);
 
-        // cannot use `self.conn.active_paths()` because of borrow checker
+        // Policy pre-filter:
+        //  - validated
+        //  - not abandoned
+        //  - preferred status tier (AVAILABLE over any BACKUP)
+        //  - with something to send.
+        // Admission (cwnd, pacing) is the scheduler's job.
+        let mut has_available = false;
+        let mut candidates: Vec<PathId> = Vec::new();
         for (path_id, path) in self
             .conn
             .paths
             .iter()
             .filter_map(|(id, p)| Some((id, p.data.active()?)))
         {
-            if !self.conn.abandoned_paths.contains(&path_id) && path.is_validated() {
-                let is_available = matches!(
-                    path.path_status.effective_status(side),
-                    PathStatusType::Available
-                );
-
-                if has_available && !is_available {
-                    continue;
-                }
-
-                let cwnd = path.congestion.window();
-                let in_flight = path.in_flight.bytes;
-                let mtu = path.current_mtu() as u64;
-                let is_ready = !path.congested && cwnd > in_flight + path.current_mtu() as u64;
-                let data = (self.conn.streams.pending_data(&self.conn.steering, path_id)
-                    + self
-                        .conn
-                        .datagrams
-                        .pending_data(&self.conn.steering, path_id))
-                    as u64;
-
-                if !control_frames && data == 0 {
-                    // If there are no control frames to prioritize, we only consider paths with pending data.
-                    continue;
-                }
-
-                let info = SchedulerPathInfo {
-                    path_id,
-                    rtt: &path.rtt,
-                    cwnd,
-                    in_flight,
-                    mtu,
-                    is_ready,
-                    data,
-                };
-
-                if is_available && !has_available {
-                    // First available path found, clear any backup paths
-                    has_available = true;
-                    paths_to_schedule.clear();
-                    paths_to_schedule.push(info);
-                } else if is_available == has_available {
-                    paths_to_schedule.push(info);
-                }
+            if excluded.contains(&path_id)
+                || self.conn.abandoned_paths.contains(&path_id)
+                || !path.is_validated()
+            {
+                continue;
             }
+            let is_available = matches!(
+                path.path_status.effective_status(side),
+                PathStatusType::Available
+            );
+            if has_available && !is_available {
+                continue;
+            }
+            if !control_frames
+                && !self
+                    .conn
+                    .streams
+                    .can_send_stream_data(&self.conn.steering, path_id)
+                && !self
+                    .conn
+                    .datagrams
+                    .has_pending(&self.conn.steering, path_id)
+            {
+                // Without control frames to carry, only paths with payload matter
+                continue;
+            }
+            if is_available && !has_available {
+                has_available = true;
+                candidates.clear();
+            }
+            candidates.push(path_id);
         }
 
-        if paths_to_schedule.is_empty() {
-            return None;
+        if self.conn.packet_scheduler.is_none() || candidates.is_empty() {
+            // Preserved fallback: gives MTU probes and edge cases a path to try
+            return match self
+                .conn
+                .paths
+                .first()
+                .map(|(id, _)| id)
+                .filter(|id| !excluded.contains(id))
+            {
+                Some(id) => ScheduleDecision::Use(id),
+                None => ScheduleDecision::Blocked,
+            };
         }
 
-        // Use the packet scheduler to select the best path
-        scheduler.schedule(&paths_to_schedule)
+        let view = PathsView::new(
+            &candidates,
+            &self.conn.paths,
+            &self.conn.streams,
+            &self.conn.datagrams,
+            &self.conn.steering,
+            side,
+            self.max_datagrams.get(),
+        );
+        let scheduler = self.conn.packet_scheduler.as_mut().expect("checked above");
+        scheduler.schedule(&view, self.now)
     }
 
     #[hotpath::measure]
@@ -377,13 +381,18 @@ impl<'a> Transmitter<'a> {
             "discrepancy between transmit phase and connection state",
         );
 
-        // Use packet scheduler to select the best path for transmission
-        let path_id = match self.schedule_path() {
-            Some(path_id) => path_id,
-            None => self.conn.paths.first().map(|(id, _)| id)?,
+        let path_id = match self.schedule_path(&[]) {
+            ScheduleDecision::Use(id) => id,
+            ScheduleDecision::Defer(wake) => {
+                self.conn.timers.set(ConnTimer::Scheduler, wake);
+                return None;
+            }
+            // Parity with the old fallback: attempt the first path so probe and
+            // control edge cases behave as before
+            ScheduleDecision::Blocked => self.conn.paths.first().map(|(id, _)| id)?,
         };
-        let epoch = Epoch::Data;
 
+        let epoch = Epoch::Data;
         let has_available_path = self.conn.active_paths().any(|(_, d)| {
             d.path_status.effective_status(self.conn.side()) == PathStatusType::Available
         });
