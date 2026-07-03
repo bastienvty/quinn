@@ -45,7 +45,7 @@ impl PacketScheduler for RandomScheduler {
             .map(|p| p.path_id())
             .collect();
         if ready.is_empty() {
-            return view.defer_hint(now);
+            return ScheduleDecision::NoPath;
         }
         let index = self.rng.random_range(0..ready.len());
         ScheduleDecision::Use(ready[index])

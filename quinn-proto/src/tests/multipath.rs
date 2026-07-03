@@ -2350,6 +2350,7 @@ fn warm_standby_path_is_kept_alive() {
 /// backup path, given a long idle timeout, stays usable and the connection itself stays up. The
 /// group should drop the dead path from its carrying set, leaving the backup, and the stream's
 /// remaining bytes should ride the backup path.
+#[test]
 fn stream_group_failover_on_path_idle() {
     let _guard = subscribe();
     // The `pair.drive()` after writing "first" fast-forwards simulated time by up to `max_ack_delay`

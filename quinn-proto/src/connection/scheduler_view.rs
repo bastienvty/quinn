@@ -78,11 +78,11 @@ impl<'a> PathsView<'a> {
         })
     }
 
-    /// Shared epilogue when no candidate is sendable
+    /// Wake-up the connection derives for [`ScheduleDecision::NoPath`]
     ///
     /// Returns [`ScheduleDecision::Defer`] at the earliest pacer release among
     /// paths that have window headroom, else [`ScheduleDecision::Blocked`].
-    pub fn defer_hint(&self, now: Instant) -> ScheduleDecision {
+    pub(super) fn defer_hint(&self, now: Instant) -> ScheduleDecision {
         let timeout = self
             .iter()
             .filter(|p| p.cwnd() >= p.bytes_in_flight() + u64::from(p.mtu()))

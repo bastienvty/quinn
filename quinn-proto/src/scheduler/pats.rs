@@ -37,10 +37,8 @@ impl PacketScheduler for PatsScheduler {
         match best {
             // The earliest-arrival path is sendable: use it
             Some((_, id, true)) => ScheduleDecision::Use(id),
-            // The earliest-arrival path is congestion-limited: wait for its ACKs
-            // rather than sending on a later-arriving path
-            Some((_, _, false)) => ScheduleDecision::Blocked,
-            None => ScheduleDecision::Blocked,
+            // The earliest-arrival path can't send yet
+            _ => ScheduleDecision::NoPath,
         }
     }
 }

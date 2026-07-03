@@ -1,8 +1,8 @@
 //! Logic for selecting which path to use for packet transmission
 
-use std::{fmt::Debug, sync::Arc, time::Instant};
+use std::{fmt::Debug, sync::Arc};
 
-use crate::{PathId, PathsView};
+use crate::{Instant, PathId, PathsView};
 
 mod ecf;
 mod lower_rtt;
@@ -23,6 +23,9 @@ pub use round_robin::{RoundRobinScheduler, RoundRobinSchedulerConfig};
 pub enum ScheduleDecision {
     /// Build a batch on this path now
     Use(PathId),
+    /// No candidate can send yet, let the connection derive the wake-up via
+    /// [`PathsView::defer_hint`]. The safe default for "nothing to send now".
+    NoPath,
     /// No candidate may send yet, one becomes sendable at this instant
     Defer(Instant),
     /// Nothing is sendable until an external event such as an ACK or new data
@@ -33,7 +36,9 @@ pub enum ScheduleDecision {
 pub trait PacketScheduler: Send + Sync + Debug {
     /// Select a path for the next packet transmission
     ///
-    /// Returns `None` if no path is suitable (e.g., all congested).
+    /// Return [`ScheduleDecision::NoPath`] when nothing can send yet, unless the
+    /// scheduler needs a specific [`ScheduleDecision::Defer`] or
+    /// [`ScheduleDecision::Blocked`] wake-up.
     fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision;
 
     /// Report bytes written to the wire for a batch on `path_id`

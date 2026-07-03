@@ -14,7 +14,7 @@ impl PacketScheduler for MinRTTScheduler {
             .min_by_key(|p| p.rtt().get());
         match best {
             Some(p) => ScheduleDecision::Use(p.path_id()),
-            None => view.defer_hint(now),
+            None => ScheduleDecision::NoPath,
         }
     }
 }

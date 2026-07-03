@@ -39,7 +39,7 @@ impl PacketScheduler for EcfScheduler {
             .min_by_key(|p| p.rtt().get())
         {
             Some(p) => p,
-            None => return view.defer_hint(now),
+            None => return ScheduleDecision::NoPath,
         };
 
         if x_f.path_id() == x_s.path_id() {
@@ -71,9 +71,18 @@ impl PacketScheduler for EcfScheduler {
             let time_on_slow = (k / cwnd_s.max(1.0)) * rtt_s;
             let time_wait_threshold = 2.0 * rtt_f + delta;
             if time_on_slow >= time_wait_threshold {
-                // Wait for the fast path. Its next ACK re-drives transmission.
-                self.waiting_for_fast_path = true;
-                return ScheduleDecision::Blocked;
+                // Worth waiting for the fast path, but only if it will actually
+                // wake us
+                if let Some(at) = x_f.pacer_ready_at(now) {
+                    // Pacer-limited: re-drive at the token release
+                    self.waiting_for_fast_path = true;
+                    return ScheduleDecision::Defer(at);
+                }
+                if x_f.bytes_in_flight() > 0 {
+                    // In-flight data: its next ACK or PTO re-drives transmission
+                    self.waiting_for_fast_path = true;
+                    return ScheduleDecision::Blocked;
+                }
             }
         }
 

@@ -213,7 +213,10 @@ impl<'a> Transmitter<'a> {
             self.max_datagrams.get(),
         );
         let scheduler = self.conn.packet_scheduler.as_mut().expect("checked above");
-        scheduler.schedule(&view, self.now)
+        match scheduler.schedule(&view, self.now) {
+            ScheduleDecision::NoPath => view.defer_hint(self.now),
+            decision => decision,
+        }
     }
 
     #[hotpath::measure]
@@ -390,6 +393,10 @@ impl<'a> Transmitter<'a> {
                     return None;
                 }
                 ScheduleDecision::Blocked => return None,
+                ScheduleDecision::NoPath => {
+                    debug_assert!(false, "schedule_path left NoPath unresolved");
+                    return None;
+                }
             };
 
             // A scheduler must never return an excluded path

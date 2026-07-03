@@ -32,7 +32,7 @@ impl PacketScheduler for RoundRobinScheduler {
                 self.last_path_id = Some(id);
                 ScheduleDecision::Use(id)
             }
-            None => view.defer_hint(now),
+            None => ScheduleDecision::NoPath,
         }
     }
 }

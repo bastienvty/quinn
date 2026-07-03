@@ -25,7 +25,7 @@ impl PacketScheduler for LowerRTTScheduler {
             .min_by_key(|p| p.rtt().get())
         {
             Some(p) => p,
-            None => return view.defer_hint(now),
+            None => return ScheduleDecision::NoPath,
         };
 
         if let Some(current_id) = self.current_path {
