@@ -39,16 +39,20 @@ impl RandomScheduler {
 
 impl PacketScheduler for RandomScheduler {
     fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision {
-        let ready: Vec<_> = view
-            .iter()
-            .filter(|p| p.is_sendable(now))
-            .map(|p| p.path_id())
-            .collect();
-        if ready.is_empty() {
+        let ready_count = view.iter().filter(|p| p.is_sendable(now)).count();
+
+        if ready_count == 0 {
             return ScheduleDecision::NoPath;
         }
-        let index = self.rng.random_range(0..ready.len());
-        ScheduleDecision::Use(ready[index])
+
+        let index = self.rng.random_range(0..ready_count);
+        let path = view
+            .iter()
+            .filter(|p| p.is_sendable(now))
+            .nth(index)
+            .expect("ready paths are stable during scheduling");
+
+        ScheduleDecision::Use(path.path_id())
     }
 }
 

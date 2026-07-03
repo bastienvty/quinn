@@ -26,19 +26,24 @@ impl EcfScheduler {
 
 impl PacketScheduler for EcfScheduler {
     fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision {
-        // Global fastest path by RTT, ready or not
-        let x_f = match view.iter().min_by_key(|p| p.rtt().get()) {
-            Some(p) => p,
+        let mut fastest = None;
+        let mut fastest_sendable = None;
+        for p in view.iter() {
+            let rtt = p.rtt().get();
+            if fastest.map_or(true, |(best, _)| rtt < best) {
+                fastest = Some((rtt, p));
+            }
+            if p.is_sendable(now) && fastest_sendable.map_or(true, |(best, _)| rtt < best) {
+                fastest_sendable = Some((rtt, p));
+            }
+        }
+
+        let x_f = match fastest {
+            Some((_, p)) => p,
             None => return ScheduleDecision::Blocked,
         };
-
-        // Fastest currently sendable candidate
-        let x_s = match view
-            .iter()
-            .filter(|p| p.is_sendable(now))
-            .min_by_key(|p| p.rtt().get())
-        {
-            Some(p) => p,
+        let x_s = match fastest_sendable {
+            Some((_, p)) => p,
             None => return ScheduleDecision::NoPath,
         };
 
