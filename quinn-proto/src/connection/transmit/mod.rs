@@ -17,6 +17,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use tinyvec::TinyVec;
 use tracing::{debug, trace};
 
 use super::{
@@ -149,7 +150,7 @@ impl<'a> Transmitter<'a> {
         //  - with something to send.
         // Admission (cwnd, pacing) is the scheduler's job
         let mut has_available = false;
-        let mut candidates: Vec<PathId> = Vec::new();
+        let mut candidates: TinyVec<[PathId; 4]> = TinyVec::new();
         for (path_id, path) in self.conn.active_paths() {
             if excluded.contains(&path_id)
                 || self.conn.abandoned_paths.contains(&path_id)
@@ -380,7 +381,7 @@ impl<'a> Transmitter<'a> {
         // while we build a single datagram.
         let has_available_path = self
             .conn
-            .active_paths()
+            .usable_paths()
             .any(|(_, d)| !d.is_backup(self.conn.side()));
 
         self.conn.timers.stop(ConnTimer::Scheduler);
