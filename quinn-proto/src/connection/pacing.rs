@@ -2,8 +2,6 @@
 
 use crate::{Duration, Instant};
 
-use tracing::warn;
-
 /// A simple token-bucket pacer
 ///
 /// The pacer's capacity is derived on a fraction of the congestion window
@@ -12,13 +10,22 @@ use tracing::warn;
 /// The bucket refills at a rate slightly faster
 /// than one congestion window per RTT, as recommended in
 /// <https://tools.ietf.org/html/draft-ietf-quic-recovery-34#section-7.7>
-#[derive(Clone)]
 pub(super) struct Pacer {
     capacity: u64,
     last_window: u64,
     last_mtu: u16,
     tokens: u64,
     prev: Instant,
+}
+
+/// Token state and send delay produced by [`Pacer::pace`]
+struct Paced {
+    capacity: u64,
+    last_window: u64,
+    last_mtu: u16,
+    tokens: u64,
+    prev: Instant,
+    delay: Option<Instant>,
 }
 
 impl Pacer {
@@ -59,58 +66,13 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
-        if window != self.last_window || mtu != self.last_mtu {
-            self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
-
-            // Clamp the tokens
-            self.tokens = self.capacity.min(self.tokens);
-            self.last_window = window;
-            self.last_mtu = mtu;
-        }
-
-        // if we can already send a packet, there is no need for delay
-        if self.tokens >= bytes_to_send {
-            return None;
-        }
-
-        // we disable pacing for extremely large windows
-        if window > u64::from(u32::MAX) {
-            return None;
-        }
-
-        let window = window as u32;
-
-        let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
-            warn!("received a timestamp early than a previous recorded time, ignoring");
-            Default::default()
-        });
-
-        if smoothed_rtt.as_nanos() == 0 {
-            return None;
-        }
-
-        let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = window as f64 * 1.25 * elapsed_rtts;
-        self.tokens = self
-            .tokens
-            .saturating_add(new_tokens as _)
-            .min(self.capacity);
-
-        self.prev = now;
-
-        // if we can already send a packet, there is no need for delay
-        if self.tokens >= bytes_to_send {
-            return None;
-        }
-
-        let unscaled_delay = smoothed_rtt
-            .checked_mul((bytes_to_send.max(self.capacity) - self.tokens) as _)
-            .unwrap_or(Duration::MAX)
-            / window;
-
-        // divisions come before multiplications to prevent overflow
-        // this is the time at which the pacing window becomes empty
-        Some(self.prev + (unscaled_delay / 5) * 4)
+        let next = self.pace(smoothed_rtt, bytes_to_send, mtu, window, now);
+        self.capacity = next.capacity;
+        self.last_window = next.last_window;
+        self.last_mtu = next.last_mtu;
+        self.tokens = next.tokens;
+        self.prev = next.prev;
+        next.delay
     }
 
     /// Return when `bytes_to_send` could pass the pacer, without consuming state
@@ -126,10 +88,79 @@ impl Pacer {
         window: u64,
         now: Instant,
     ) -> Option<Instant> {
-        // TODO(@bastienvty): seems kind of cheap to clone here but there
-        // may be a better solution?
-        let mut snapshot = self.clone();
-        snapshot.delay(smoothed_rtt, bytes_to_send, mtu, window, now)
+        self.pace(smoothed_rtt, bytes_to_send, mtu, window, now)
+            .delay
+    }
+
+    /// Pure core shared by [`Self::delay`] and [`Self::ready_at`]
+    ///
+    /// Computes the send delay and the token state [`Self::delay`] commits, without
+    /// mutating `self` or logging. [`Self::ready_at`] keeps only the delay.
+    fn pace(
+        &self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        window: u64,
+        now: Instant,
+    ) -> Paced {
+        let mut capacity = self.capacity;
+        let mut last_window = self.last_window;
+        let mut last_mtu = self.last_mtu;
+        let mut tokens = self.tokens;
+
+        if window != last_window || mtu != last_mtu {
+            capacity = optimal_capacity(smoothed_rtt, window, mtu);
+
+            // Clamp the tokens
+            tokens = capacity.min(tokens);
+            last_window = window;
+            last_mtu = mtu;
+        }
+
+        // Carried by every early return: the refill has not run and `prev` is unchanged
+        let base = Paced {
+            capacity,
+            last_window,
+            last_mtu,
+            tokens,
+            prev: self.prev,
+            delay: None,
+        };
+
+        // No delay if a packet already fits, if the window is too large for pacing,
+        // or if we have no RTT sample yet
+        if tokens >= bytes_to_send || window > u64::from(u32::MAX) || smoothed_rtt.as_nanos() == 0 {
+            return base;
+        }
+
+        let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_default();
+        let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
+        let new_tokens = window as f64 * 1.25 * elapsed_rtts;
+        let tokens = tokens.saturating_add(new_tokens as _).min(capacity);
+
+        // if the refill covers a packet, there is no need for delay
+        if tokens >= bytes_to_send {
+            return Paced {
+                tokens,
+                prev: now,
+                ..base
+            };
+        }
+
+        let unscaled_delay = smoothed_rtt
+            .checked_mul((bytes_to_send.max(capacity) - tokens) as _)
+            .unwrap_or(Duration::MAX)
+            / window as u32;
+
+        // divisions come before multiplications to prevent overflow
+        // this is the time at which the pacing window becomes empty
+        Paced {
+            tokens,
+            prev: now,
+            delay: Some(now + (unscaled_delay / 5) * 4),
+            ..base
+        }
     }
 }
 

@@ -147,7 +147,7 @@ impl<'a> Transmitter<'a> {
         //  - not abandoned
         //  - preferred status tier (AVAILABLE over any BACKUP)
         //  - with something to send.
-        // Admission (cwnd, pacing) is the scheduler's job.
+        // Admission (cwnd, pacing) is the scheduler's job
         let mut has_available = false;
         let mut candidates: Vec<PathId> = Vec::new();
         for (path_id, path) in self
@@ -384,6 +384,13 @@ impl<'a> Transmitter<'a> {
             "discrepancy between transmit phase and connection state",
         );
 
+        // Invariant across retries within this poll: path statuses do not change
+        // while we build a single datagram.
+        let has_available_path = self
+            .conn
+            .active_paths()
+            .any(|(_, d)| !d.is_backup(self.conn.side()));
+
         let mut excluded: Vec<PathId> = Vec::new();
         loop {
             let path_id = match self.schedule_path(&excluded) {
@@ -413,7 +420,7 @@ impl<'a> Transmitter<'a> {
                 "transmit buffer not empty at start of attempt"
             );
             buf.clear();
-            match self.attempt_transmit(buf, path_id) {
+            match self.attempt_transmit(buf, path_id, has_available_path) {
                 Some(transmit) => {
                     if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
                         scheduler.on_sent(path_id, transmit.size, self.now);
@@ -433,11 +440,13 @@ impl<'a> Transmitter<'a> {
     }
 
     #[hotpath::measure]
-    fn attempt_transmit(&mut self, buf: &mut Vec<u8>, path_id: PathId) -> Option<Transmit> {
+    fn attempt_transmit(
+        &mut self,
+        buf: &mut Vec<u8>,
+        path_id: PathId,
+        has_available_path: bool,
+    ) -> Option<Transmit> {
         let epoch = Epoch::Data;
-        let has_available_path = self.conn.active_paths().any(|(_, d)| {
-            d.path_status.effective_status(self.conn.side()) == PathStatusType::Available
-        });
 
         let mut builder = DatagramBuilder::new(
             buf,

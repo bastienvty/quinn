@@ -62,7 +62,9 @@ impl<'a> PathsView<'a> {
 
     /// Iterate over the candidate paths
     pub fn iter(&self) -> impl Iterator<Item = PathView<'_>> + '_ {
-        self.candidates.iter().filter_map(move |&id| self.get(id))
+        self.candidates
+            .iter()
+            .filter_map(move |&id| self.view_of(id))
     }
 
     /// Point lookup of a candidate, for schedulers that keep their own index
@@ -70,6 +72,10 @@ impl<'a> PathsView<'a> {
         if !self.candidates.contains(&id) {
             return None;
         }
+        self.view_of(id)
+    }
+
+    fn view_of(&self, id: PathId) -> Option<PathView<'_>> {
         let data = self.paths.get(id)?.data.active()?;
         Some(PathView {
             id,
