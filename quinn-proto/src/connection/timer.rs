@@ -9,7 +9,13 @@ use crate::{
 /// For how many paths we keep the timers on the stack, before spilling onto the heap.
 const STACK_TIMERS: usize = 4;
 
-#[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+trait TimerKind: Copy + 'static {
+    type Slots: AsRef<[Option<Instant>]> + AsMut<[Option<Instant>]> + Default;
+    const VALUES: &'static [Self];
+    fn index(self) -> usize;
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Timer {
     /// Per connection timers.
     Conn(ConnTimer),
@@ -17,7 +23,25 @@ pub(crate) enum Timer {
     PerPath(PathId, PathTimer),
 }
 
-#[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+impl From<ConnTimer> for Timer {
+    fn from(t: ConnTimer) -> Self {
+        Self::Conn(t)
+    }
+}
+
+impl From<(PathId, BaseTimer)> for Timer {
+    fn from((id, t): (PathId, BaseTimer)) -> Self {
+        Self::PerPath(id, PathTimer::Base(t))
+    }
+}
+
+impl From<(PathId, TrafficTimer)> for Timer {
+    fn from((id, t): (PathId, TrafficTimer)) -> Self {
+        Self::PerPath(id, PathTimer::Traffic(t))
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum ConnTimer {
     /// When to close the connection after no activity
     Idle = 0,
@@ -29,12 +53,22 @@ pub(crate) enum ConnTimer {
     KeepAlive = 3,
 }
 
-impl ConnTimer {
-    const VALUES: [Self; 4] = [Self::Idle, Self::Close, Self::KeyDiscard, Self::KeepAlive];
+impl TimerKind for ConnTimer {
+    type Slots = [Option<Instant>; 4];
+    const VALUES: &'static [Self] = &[Self::Idle, Self::Close, Self::KeyDiscard, Self::KeepAlive];
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
-#[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PathTimer {
+    Base(BaseTimer),
+    Traffic(TrafficTimer),
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum BaseTimer {
     /// When to send an ack-eliciting probe packet or declare unacked packets lost
     LossDetection = 0,
     /// When pacing will allow us to send a packet
@@ -45,61 +79,124 @@ pub(crate) enum PathTimer {
     PushNewCid = 3,
     /// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
     MaxAckDelay = 4,
-    /// When to confirm a suspected MTU black hole after the RTT-delay window
-    BlackHoleDetection = 5,
     /// When to remove all path state after receiving a PATH_ABANDON frame
-    Abandon = 6,
+    Abandon = 5,
     /// When the peer failed to confirm the closure a path
-    AbandonConfirm = 7,
-    /// When to send a `PING` frame to keep the path alive
-    KeepAlive = 8,
-    /// When to report the path idle after no activity
-    Idle = 9,
-    /// When to send a PMTUD probe
-    MtuProbe = 10,
+    AbandonConfirm = 6,
 }
 
-impl PathTimer {
-    pub(super) const VALUES: [Self; 11] = [
+impl TimerKind for BaseTimer {
+    type Slots = [Option<Instant>; 7];
+    const VALUES: &'static [Self] = &[
         Self::LossDetection,
         Self::Pacing,
         Self::PathValidation,
         Self::PushNewCid,
         Self::MaxAckDelay,
-        Self::BlackHoleDetection,
         Self::Abandon,
         Self::AbandonConfirm,
+    ];
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum TrafficTimer {
+    /// When to send a `PING` frame to keep the path alive
+    KeepAlive = 0,
+    /// When to report the path idle after no activity
+    Idle = 1,
+    /// When to send a PMTUD probe
+    MtuProbe = 2,
+    /// When to confirm a suspected MTU black hole after the RTT-delay window
+    BlackHoleDetection = 3,
+}
+
+impl TimerKind for TrafficTimer {
+    type Slots = [Option<Instant>; 4];
+    const VALUES: &'static [Self] = &[
         Self::KeepAlive,
         Self::Idle,
         Self::MtuProbe,
+        Self::BlackHoleDetection,
     ];
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct PathTimerTable {
-    timers: [Option<Instant>; PathTimer::VALUES.len()],
+#[derive(Debug, Clone)]
+struct TimerSet<T: TimerKind> {
+    slots: T::Slots,
 }
 
-impl PathTimerTable {
-    fn set(&mut self, timer: PathTimer, time: Instant) {
-        self.timers[timer as usize] = Some(time);
+impl<T: TimerKind> Default for TimerSet<T> {
+    fn default() -> Self {
+        Self {
+            slots: Default::default(),
+        }
+    }
+}
+
+impl<T: TimerKind> TimerSet<T> {
+    fn set(&mut self, timer: T, time: Instant) {
+        self.slots.as_mut()[timer.index()] = Some(time);
     }
 
-    fn stop(&mut self, timer: PathTimer) {
-        self.timers[timer as usize] = None;
+    fn stop(&mut self, timer: T) {
+        self.slots.as_mut()[timer.index()] = None;
     }
 
     /// Remove the next timer up until `now`, including it
-    fn expire_before(&mut self, now: Instant) -> Option<(PathTimer, Instant)> {
-        for timer in PathTimer::VALUES {
-            if self.timers[timer as usize].is_some()
-                && self.timers[timer as usize].expect("checked") <= now
-            {
-                return self.timers[timer as usize].take().map(|time| (timer, time));
+    fn expire_before(&mut self, now: Instant) -> Option<(T, Instant)> {
+        for &timer in T::VALUES {
+            let slot = &mut self.slots.as_mut()[timer.index()];
+            if let Some(at) = *slot {
+                if at <= now {
+                    *slot = None;
+                    return Some((timer, at));
+                }
             }
         }
-
         None
+    }
+
+    fn min(&self) -> Option<Instant> {
+        self.slots.as_ref().iter().flatten().min().copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.as_ref().iter().all(Option::is_none)
+    }
+
+    fn clear(&mut self) {
+        for &timer in T::VALUES {
+            self.slots.as_mut()[timer.index()] = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (T, Instant)> + '_ {
+        T::VALUES
+            .iter()
+            .filter_map(move |&t| self.slots.as_ref()[t.index()].map(|at| (t, at)))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PathTimerTable {
+    base: TimerSet<BaseTimer>,
+    traffic: TimerSet<TrafficTimer>,
+}
+
+impl PathTimerTable {
+    fn min(&self) -> Option<Instant> {
+        self.base.min().into_iter().chain(self.traffic.min()).min()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.traffic.is_empty() && self.base.is_empty()
     }
 }
 
@@ -111,7 +208,7 @@ impl PathTimerTable {
 // perform a linear scan in the number of paths.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TimerTable {
-    generic: [Option<Instant>; ConnTimer::VALUES.len()],
+    generic: TimerSet<ConnTimer>,
     path_timers: SmallMap<PathId, PathTimerTable, STACK_TIMERS>,
 }
 
@@ -119,39 +216,58 @@ impl TimerTable {
     /// Sets the timer unconditionally.
     ///
     /// If the timer is already set, this will change the timer's value.
-    pub(super) fn set(&mut self, timer: Timer, time: Instant) {
-        match timer {
+    pub(super) fn set(&mut self, timer: impl Into<Timer>, time: Instant) {
+        match timer.into() {
             Timer::Conn(timer) => {
-                self.generic[timer as usize] = Some(time);
+                self.generic.set(timer, time);
             }
-            Timer::PerPath(path_id, timer) => match self.path_timers.get_mut(&path_id) {
-                None => {
-                    let mut table = PathTimerTable::default();
-                    table.set(timer, time);
-                    self.path_timers.insert(path_id, table);
+            Timer::PerPath(path_id, PathTimer::Base(timer)) => {
+                match self.path_timers.get_mut(&path_id) {
+                    Some(entry) => {
+                        entry.base.set(timer, time);
+                    }
+                    None => {
+                        let mut entry = PathTimerTable::default();
+                        entry.base.set(timer, time);
+                        self.path_timers.insert(path_id, entry);
+                    }
                 }
-                Some(table) => {
-                    table.set(timer, time);
+            }
+            Timer::PerPath(path_id, PathTimer::Traffic(timer)) => {
+                match self.path_timers.get_mut(&path_id) {
+                    Some(entry) => {
+                        entry.traffic.set(timer, time);
+                    }
+                    None => {
+                        let mut entry = PathTimerTable::default();
+                        entry.traffic.set(timer, time);
+                        self.path_timers.insert(path_id, entry);
+                    }
                 }
-            },
+            }
         }
     }
 
-    pub(super) fn set_or_stop(&mut self, timer: Timer, time: Option<Instant>) {
+    pub(super) fn set_or_stop(&mut self, timer: impl Into<Timer>, time: Option<Instant>) {
         match time {
             Some(time) => self.set(timer, time),
             None => self.stop(timer),
         }
     }
 
-    pub(super) fn stop(&mut self, timer: Timer) {
-        match timer {
+    pub(super) fn stop(&mut self, timer: impl Into<Timer>) {
+        match timer.into() {
             Timer::Conn(timer) => {
-                self.generic[timer as usize] = None;
+                self.generic.stop(timer);
             }
-            Timer::PerPath(path_id, timer) => {
-                if let Some(e) = self.path_timers.get_mut(&path_id) {
-                    e.stop(timer);
+            Timer::PerPath(path_id, PathTimer::Base(timer)) => {
+                if let Some(entry) = self.path_timers.get_mut(&path_id) {
+                    entry.base.stop(timer);
+                }
+            }
+            Timer::PerPath(path_id, PathTimer::Traffic(timer)) => {
+                if let Some(entry) = self.path_timers.get_mut(&path_id) {
+                    entry.traffic.stop(timer);
                 }
             }
         }
@@ -162,60 +278,53 @@ impl TimerTable {
         self.path_timers.remove(&path_id);
     }
 
+    pub(super) fn stop_traffic(&mut self, path_id: PathId) {
+        if let Some(entry) = self.path_timers.get_mut(&path_id) {
+            entry.traffic.clear();
+        }
+    }
+
     /// Get the next queued timeout
     pub(super) fn peek(&self) -> Option<Instant> {
-        let min_generic = self.generic.iter().filter_map(|&x| x).min();
-        let min_path = self
-            .path_timers
-            .values()
-            .flat_map(|p| p.timers.iter().filter_map(|&x| x))
-            .min();
-
-        match (min_generic, min_path) {
-            (None, None) => None,
-            (Some(val), None) => Some(val),
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (None, Some(val)) => Some(val),
-        }
+        let generic = self.generic.min();
+        let paths = self.path_timers.values().filter_map(|e| e.min()).min();
+        generic.into_iter().chain(paths).min()
     }
 
     /// Remove the next timer up until `now`, including it
     pub(super) fn expire_before(&mut self, now: Instant) -> Option<(Timer, Instant)> {
         let (timer, instant) = self.expire_before_inner(now)?;
+        // qlog.with_time(now).emit_timer_expire(timer);
         Some((timer, instant))
     }
 
     fn expire_before_inner(&mut self, now: Instant) -> Option<(Timer, Instant)> {
-        for timer in ConnTimer::VALUES {
-            if self.generic[timer as usize].is_some()
-                && self.generic[timer as usize].expect("checked") <= now
-            {
-                return self.generic[timer as usize]
-                    .take()
-                    .map(|time| (Timer::Conn(timer), time));
-            }
+        if let Some((timer, at)) = self.generic.expire_before(now) {
+            return Some((Timer::Conn(timer), at));
         }
 
         let mut res = None;
-        for (path_id, timers) in self.path_timers.iter_mut() {
-            if let Some((timer, time)) = timers.expire_before(now) {
-                res = Some((Timer::PerPath(*path_id, timer), time));
+        for (path_id, entry) in self.path_timers.iter_mut() {
+            if let Some((timer, at)) = entry.base.expire_before(now) {
+                res = Some((Timer::PerPath(*path_id, PathTimer::Base(timer)), at));
+                break;
+            }
+
+            if let Some((timer, at)) = entry.traffic.expire_before(now) {
+                res = Some((Timer::PerPath(*path_id, PathTimer::Traffic(timer)), at));
                 break;
             }
         }
 
         // Only clean up the entry whose last timer was just consumed
         if res.is_some() {
-            self.path_timers
-                .retain(|_path_id, timers| timers.timers.iter().any(|t| t.is_some()));
+            self.path_timers.retain(|_id, entry| !entry.is_empty());
         }
         res
     }
 
     pub(super) fn clear(&mut self) {
-        for timer in ConnTimer::VALUES {
-            self.generic[timer as usize] = None;
-        }
+        self.generic.clear();
         self.path_timers.clear();
     }
 
@@ -223,17 +332,17 @@ impl TimerTable {
     pub(super) fn values(&self) -> Vec<(Timer, Instant)> {
         let mut values = Vec::new();
 
-        for timer in ConnTimer::VALUES {
-            if let Some(time) = self.generic[timer as usize] {
-                values.push((Timer::Conn(timer), time));
-            }
+        for (timer, at) in self.generic.iter() {
+            values.push((Timer::Conn(timer), at));
         }
 
-        for timer in PathTimer::VALUES {
-            for (path_id, timers) in self.path_timers.iter() {
-                if let Some(time) = timers.timers[timer as usize] {
-                    values.push((Timer::PerPath(*path_id, timer), time));
-                }
+        for (&path_id, entry) in self.path_timers.iter() {
+            for (timer, at) in entry.base.iter() {
+                values.push((Timer::PerPath(path_id, PathTimer::Base(timer)), at));
+            }
+
+            for (timer, at) in entry.traffic.iter() {
+                values.push((Timer::PerPath(path_id, PathTimer::Traffic(timer)), at));
             }
         }
 
@@ -410,10 +519,17 @@ pub mod bench_helpers {
         }
         for p in 0..num_paths {
             let path_id = PathId(p as u32);
-            for (i, timer) in PathTimer::VALUES.iter().enumerate() {
+            for (i, timer) in BaseTimer::VALUES.iter().enumerate() {
                 table.set(
-                    Timer::PerPath(path_id, *timer),
+                    (path_id, *timer),
                     base + Duration::from_millis((p as u64 * 100) + (i as u64 + 1) * 10),
+                );
+            }
+            let offset = BaseTimer::VALUES.len();
+            for (i, timer) in TrafficTimer::VALUES.iter().enumerate() {
+                table.set(
+                    (path_id, *timer),
+                    base + Duration::from_millis((p as u64 * 100) + ((offset + i) as u64 + 1) * 10),
                 );
             }
         }
@@ -427,10 +543,15 @@ pub mod bench_helpers {
 
     /// Calls [`TimerTable::set`]
     pub fn set(table: &mut BenchTimerTable, path: u32, timer_idx: usize, time: Instant) {
-        table.0.set(
-            Timer::PerPath(PathId(path), PathTimer::VALUES[timer_idx]),
-            time,
-        );
+        let path_id = PathId(path);
+        let base_len = BaseTimer::VALUES.len();
+        if timer_idx < base_len {
+            table.0.set((path_id, BaseTimer::VALUES[timer_idx]), time);
+        } else {
+            table
+                .0
+                .set((path_id, TrafficTimer::VALUES[timer_idx - base_len]), time);
+        }
     }
 
     /// Calls [`TimerTable::expire_before`]

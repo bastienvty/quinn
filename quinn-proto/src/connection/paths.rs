@@ -22,7 +22,7 @@ use crate::{
     VarInt,
     cid_queue::CidQueue,
     coding, congestion,
-    connection::timer::{PathTimer, Timer, TimerTable},
+    connection::timer::{TimerTable, TrafficTimer},
     frame::{PathStatus, Status},
     packet::Epoch,
     token::ResetToken,
@@ -63,25 +63,23 @@ impl<'a> Path<'a> {
         let prev_status = self.data_mut().path_status.set_local_status(status);
         self.space.pending.path_status_updates.insert(self.id);
         match (prev_status, status) {
-            (Available, Backup) => {
-                self.timers.stop(Timer::PerPath(self.id, PathTimer::Idle));
-                self.timers
-                    .stop(Timer::PerPath(self.id, PathTimer::KeepAlive));
-                self.timers
-                    .stop(Timer::PerPath(self.id, PathTimer::MtuProbe));
-            }
+            (Available, Backup) => self.timers.stop_traffic(self.id),
             (Backup, Available) => {
                 self.timers.set_or_stop(
-                    Timer::PerPath(self.id, PathTimer::KeepAlive),
+                    (self.id, TrafficTimer::KeepAlive),
                     self.data().config.keep_alive_interval.map(|ka| now + ka),
                 );
                 self.timers.set_or_stop(
-                    Timer::PerPath(self.id, PathTimer::Idle),
+                    (self.id, TrafficTimer::Idle),
                     self.data().config.max_idle_timeout.map(|it| now + it),
                 );
                 self.timers.set_or_stop(
-                    Timer::PerPath(self.id, PathTimer::MtuProbe),
+                    (self.id, TrafficTimer::MtuProbe),
                     self.data().mtud.next_probe_at(now),
+                );
+                self.timers.set_or_stop(
+                    (self.id, TrafficTimer::BlackHoleDetection),
+                    self.data().mtud.black_hole_detection_timeout(),
                 );
             }
             _ => {}
