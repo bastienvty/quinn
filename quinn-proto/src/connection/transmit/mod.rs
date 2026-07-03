@@ -405,6 +405,9 @@ impl<'a> Transmitter<'a> {
         );
 
         if let Some(challenge) = self.send_prev_path_challenge(self.now, &mut builder, path_id) {
+            if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
+                scheduler.on_sent(path_id, builder.len(), self.now);
+            }
             return Some(challenge);
         }
 
@@ -507,13 +510,19 @@ impl<'a> Transmitter<'a> {
                     );
                     packet_builder.pad_to(MIN_INITIAL_SIZE);
                     packet_builder.finish_and_track(self.now, self.conn, PadDatagram::ToMinMtu);
-                    self.conn.stats.udp_tx.on_sent(1, builder.len());
+                    let total = builder.len();
+                    self.conn.stats.udp_tx.on_sent(1, total);
+
+                    if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
+                        scheduler.on_sent(path_id, total, self.now);
+                    }
+
                     return Some(Transmit {
                         source: local,
                         destination: remote,
                         dscp: dscp.or(self.conn.dscp),
                         ecn: None,
-                        size: buf.len(),
+                        size: total,
                         segment_size: None,
                         path_id,
                     });
@@ -588,6 +597,12 @@ impl<'a> Transmitter<'a> {
             .udp_tx
             .on_sent(builder.num_datagrams() as u64, builder.len());
         let dscp = self.conn.dscp;
+        let total = builder.len();
+
+        if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
+            scheduler.on_sent(path_id, total, self.now);
+        }
+
         let path_data = self.conn.path_data_mut(path_id);
         let destination = path_data.addresses.remote;
         trace!(
@@ -605,7 +620,7 @@ impl<'a> Transmitter<'a> {
             destination,
             dscp: path_data.dscp.or(dscp),
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
-            size: builder.len(),
+            size: total,
             segment_size: match builder.num_datagrams() {
                 1 => None,
                 _ => Some(builder.segment_size()),

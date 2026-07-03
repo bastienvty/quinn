@@ -8,7 +8,7 @@
 use crate::congestion::Controller;
 use crate::connection::RateSampler;
 use crate::connection::datagrams::DatagramState;
-use crate::connection::paths::{PathData, PathMap, PathState, PathStatusType};
+use crate::connection::paths::{PathData, PathMap, PathState};
 use crate::connection::steering::Steering;
 use crate::connection::streams::StreamsState;
 use crate::scheduler::ScheduleDecision;
@@ -200,7 +200,7 @@ impl<'a> PathView<'a> {
 
     /// Whether the path's effective status is Backup
     pub fn is_backup(&self) -> bool {
-        self.data.path_status.effective_status(self.view.side) == PathStatusType::Backup
+        self.data.is_backup(self.view.side)
     }
 
     /// Whether any stream or datagram payload is queued for this path

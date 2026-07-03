@@ -35,6 +35,20 @@ pub trait PacketScheduler: Send + Sync + Debug {
     ///
     /// Returns `None` if no path is suitable (e.g., all congested).
     fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision;
+
+    /// Report bytes written to the wire for a batch on `path_id`
+    ///
+    /// Reported for every transmit produced in the established phase.
+    #[allow(unused_variables)]
+    fn on_sent(&mut self, path_id: PathId, bytes: usize, now: Instant) {}
+
+    /// A path has been opened and validated
+    #[allow(unused_variables)]
+    fn on_path_validated(&mut self, path_id: PathId) {}
+
+    /// A path was closed permanently
+    #[allow(unused_variables)]
+    fn on_path_abandoned(&mut self, path_id: PathId) {}
 }
 
 /// Constructs packet schedulers on demand

@@ -2273,8 +2273,11 @@ impl Connection {
         }
 
         self.abandoned_paths.insert(path_id);
-        self.timers.stop_per_path(path_id);
+        if let Some(scheduler) = self.packet_scheduler.as_mut() {
+            scheduler.on_path_abandoned(path_id);
+        }
 
+        self.timers.stop_per_path(path_id);
         self.endpoint_events
             .push_back(EndpointEventInner::ClosePath(path_id));
 
@@ -3530,6 +3533,9 @@ impl Connection {
                             } else {
                                 self.events
                                     .push_back(Event::Path(PathEvent::Validated { id: path_id }));
+                                if let Some(scheduler) = self.packet_scheduler.as_mut() {
+                                    scheduler.on_path_validated(path_id);
+                                }
                             }
                             path.pns_mut(Epoch::Data)
                                 .pending_acks
@@ -4252,7 +4258,19 @@ impl Connection {
                 .config
                 .packet_scheduler
                 .as_ref()
-                .map(|factory| factory.clone().build())
+                .map(|factory| factory.clone().build());
+
+            if let Some(scheduler) = self.packet_scheduler.as_mut() {
+                for id in self
+                    .paths
+                    .iter()
+                    .filter_map(|(id, p)| p.data.active().map(|d| (id, d)))
+                    .filter(|(_, d)| d.is_validated())
+                    .map(|(id, _)| id)
+                {
+                    scheduler.on_path_validated(id);
+                }
+            }
         }
 
         Ok(())
