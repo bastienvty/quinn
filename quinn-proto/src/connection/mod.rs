@@ -1303,6 +1303,9 @@ impl Connection {
         }
 
         path.abandon();
+        if let Some(scheduler) = self.packet_scheduler.as_mut() {
+            scheduler.on_path_abandoned(path_id);
+        }
         self.spaces[Epoch::Data]
             .pending
             .path_abandons
@@ -2257,6 +2260,9 @@ impl Connection {
 
     /// Drops the path state, declaring any remaining in-flight packets as lost
     fn drop_path_state(&mut self, path_id: PathId, now: Instant) {
+        if self.abandoned_paths.contains(&path_id) {
+            return;
+        }
         if let Some(path) = self.paths.get(path_id) {
             let path_stats = Box::new(PathStats::from(path));
             let data = match path.data.active() {
@@ -2270,11 +2276,6 @@ impl Connection {
                 id: path_id,
                 path_stats,
             }));
-        }
-
-        self.abandoned_paths.insert(path_id);
-        if let Some(scheduler) = self.packet_scheduler.as_mut() {
-            scheduler.on_path_abandoned(path_id);
         }
 
         self.timers.stop_per_path(path_id);
@@ -2296,6 +2297,7 @@ impl Connection {
         // send; drop them so a too-big head cannot block the group's queue.
         self.drop_oversized_datagrams(&failed_over);
         self.paths.remove(path_id);
+        self.abandoned_paths.insert(path_id);
     }
 
     /// Drop datagrams that no longer fit any carrying path of the given groups
@@ -4264,9 +4266,7 @@ impl Connection {
                 for id in self
                     .paths
                     .iter()
-                    .filter_map(|(id, p)| p.data.active().map(|d| (id, d)))
-                    .filter(|(_, d)| d.is_validated())
-                    .map(|(id, _)| id)
+                    .filter_map(|(id, p)| p.data.active().filter(|d| d.is_validated()).map(|_| id))
                 {
                     scheduler.on_path_validated(id);
                 }
@@ -4663,12 +4663,21 @@ impl Connection {
         key.map_or(16, |x| x.tag_len())
     }
 
+    fn validate_path(&mut self, path_id: PathId) -> bool {
+        let validated = self.path_data_mut(path_id).validate();
+        if validated {
+            if let Some(scheduler) = self.packet_scheduler.as_mut() {
+                scheduler.on_path_validated(path_id);
+            }
+        }
+        validated
+    }
+
     /// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
     fn on_initial_path_validated(&mut self) {
         let path_id = PathId::INITIAL;
-        let path_data = self.path_data_mut(path_id);
-        path_data.validate();
-        let remote = path_data.addresses.remote;
+        self.validate_path(path_id);
+        let remote = self.path_data_mut(path_id).addresses.remote;
         let ConnectionSide::Server { server_config } = &self.side else {
             return;
         };
