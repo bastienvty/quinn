@@ -97,23 +97,48 @@ impl Datagrams<'_> {
         self.conn.datagram_max_size(path_id)
     }
 
-    /// The largest datagram payload [`send_on_group`](Self::send_on_group) will currently accept
-    /// for `group_id`
+    /// The largest datagram payload [`send_on_group`] will currently accept for `group_id`
     ///
-    /// Sized against the most generous MTU among the group's carrying paths: a datagram no
-    /// carrying path can send would only block the group's queue head, so it is rejected. This
-    /// matches the basis used to evict on an MTU reduction (see `drop_oversized_in_group`). A
-    /// suspended group has an empty carrying set, so the bound falls back to the connection's
-    /// most generous MTU and a datagram queued now waits for a path to resume.
+    /// The basis depends on how the group uses its paths. Datagrams are atomic, so whichever path
+    /// ends up transmitting one must be able to carry it whole.
+    ///
+    /// - A failover group (candidates across more than one priority tier) is bounded to the
+    ///   *smallest* MTU among its whole candidate set. Only its most preferred tier carries, so a
+    ///   value a lower tier could not honor would have to be dropped the instant the group fails
+    ///   over onto it. Bounding to the minimum keeps every accepted datagram sendable on every tier
+    ///   it could switch to.
+    /// - A single-tier group carries all of its usable candidates at once and never switches onto a
+    ///   not-yet-carrying path, so it is bounded to the *largest* MTU among its carrying paths: a
+    ///   datagram that fits any carrying path can be transmitted on it. This is the basis
+    ///   [`GroupId::DEFAULT`] always uses.
+    ///
+    /// A group with no relevant path whose MTU is known falls back to the connection's most
+    /// generous MTU.
     ///
     /// Returns `None` when the peer does not support datagrams or the group was never created.
+    ///
+    /// [`send_on_group`]: Self::send_on_group
+    /// [`GroupId::DEFAULT`]: crate::GroupId::DEFAULT
     pub fn max_size_on_group(&self, group_id: GroupId) -> Option<usize> {
-        let paths = self.conn.steering.get_paths(group_id).ok()?;
-        paths
-            .iter()
-            .filter_map(|&p| self.max_size(Some(p)))
-            .max()
-            .or_else(|| self.max_size(None))
+        let bound = if self.conn.steering.is_failover_group(group_id).ok()? {
+            // Must fit every tier it could fail over to, including a backup that is currently down.
+            self.conn
+                .steering
+                .get_all_paths(group_id)
+                .ok()?
+                .filter_map(|p| self.max_size(Some(p)))
+                .min()
+        } else {
+            // A datagram can ride any carrying path, so the most generous one sets the bound.
+            self.conn
+                .steering
+                .get_paths(group_id)
+                .ok()?
+                .iter()
+                .filter_map(|&p| self.max_size(Some(p)))
+                .max()
+        };
+        bound.or_else(|| self.max_size(None))
     }
 
     /// Receive an unreliable, unordered datagram
@@ -251,7 +276,7 @@ impl DatagramState {
         };
         let before = queue.total;
         queue.retain(|datagram| {
-            if datagram.data.len() < max_payload {
+            if datagram.data.len() <= max_payload {
                 true
             } else {
                 trace!(

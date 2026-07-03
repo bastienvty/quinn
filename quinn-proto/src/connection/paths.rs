@@ -67,6 +67,8 @@ impl<'a> Path<'a> {
                 self.timers.stop(Timer::PerPath(self.id, PathTimer::Idle));
                 self.timers
                     .stop(Timer::PerPath(self.id, PathTimer::KeepAlive));
+                self.timers
+                    .stop(Timer::PerPath(self.id, PathTimer::MtuProbe));
             }
             (Backup, Available) => {
                 self.timers.set_or_stop(
@@ -76,6 +78,10 @@ impl<'a> Path<'a> {
                 self.timers.set_or_stop(
                     Timer::PerPath(self.id, PathTimer::Idle),
                     self.data().config.max_idle_timeout.map(|it| now + it),
+                );
+                self.timers.set_or_stop(
+                    Timer::PerPath(self.id, PathTimer::MtuProbe),
+                    self.data().mtud.next_probe_at(now),
                 );
             }
             _ => {}

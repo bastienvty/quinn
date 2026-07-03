@@ -167,6 +167,17 @@ impl MtuDiscovery {
         }
     }
 
+    /// When this path next wants to probe while otherwise idle, for arming a wake-up
+    ///
+    /// Returns `None` while a probe is in flight, since its ACK or loss already drives the next
+    /// one, and when MTU discovery is disabled. Returns the search reactivation instant once a
+    /// search has completed.
+    pub(crate) fn next_probe_at(&self, now: Instant) -> Option<Instant> {
+        self.state
+            .as_ref()
+            .and_then(|state| state.next_probe_at(now))
+    }
+
     /// Notifies the [`MtuDiscovery`] that the in-flight MTU probe was lost
     pub(crate) fn on_probe_lost(&mut self) {
         if let Some(state) = &mut self.state {
@@ -305,6 +316,19 @@ impl EnabledMtuDiscovery {
         }
 
         None
+    }
+
+    /// When this phase next wants to probe while otherwise idle, for arming a wake-up
+    ///
+    /// `Some(now)` when a probe is wanted right away, the reactivation instant while `Complete`,
+    /// and `None` while a probe is in flight (its ACK or loss drives the next one).
+    fn next_probe_at(&self, now: Instant) -> Option<Instant> {
+        match &self.phase {
+            Phase::Initial => Some(now),
+            Phase::Searching(state) if state.in_flight_probe.is_none() => Some(now),
+            Phase::Searching(_) => None,
+            Phase::Complete(next_mtud_activation) => Some(*next_mtud_activation),
+        }
     }
 
     /// Called when a packet is acknowledged in [`Epoch::Data`]
