@@ -4,11 +4,7 @@ use crate::{Duration, Instant};
 
 /// Token state and send delay produced by [`Pacer::pace`]
 struct Paced {
-    capacity: u64,
-    last_window: u64,
-    last_mtu: u16,
-    tokens: u64,
-    prev: Instant,
+    pacer: Pacer,
     delay: Option<Instant>,
 }
 
@@ -26,18 +22,6 @@ pub(super) struct Pacer {
     last_mtu: u16,
     tokens: u64,
     prev: Instant,
-}
-
-impl From<Paced> for Pacer {
-    fn from(value: Paced) -> Self {
-        Self {
-            capacity: value.capacity,
-            last_window: value.last_window,
-            last_mtu: value.last_mtu,
-            tokens: value.tokens,
-            prev: value.prev,
-        }
-    }
 }
 
 impl Pacer {
@@ -78,9 +62,8 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
-        let next = self.pace(smoothed_rtt, bytes_to_send, mtu, window, now);
-        let delay = next.delay;
-        *self = next.into();
+        let Paced { pacer, delay } = self.pace(smoothed_rtt, bytes_to_send, mtu, window, now);
+        *self = pacer;
         delay
     }
 
@@ -113,63 +96,41 @@ impl Pacer {
         window: u64,
         now: Instant,
     ) -> Paced {
-        let mut capacity = self.capacity;
-        let mut last_window = self.last_window;
-        let mut last_mtu = self.last_mtu;
-        let mut tokens = self.tokens;
+        let mut next = Pacer { ..*self };
 
-        if window != last_window || mtu != last_mtu {
-            capacity = optimal_capacity(smoothed_rtt, window, mtu);
-
-            // Clamp the tokens
-            tokens = capacity.min(tokens);
-            last_window = window;
-            last_mtu = mtu;
+        if window != next.last_window || mtu != next.last_mtu {
+            next.capacity = optimal_capacity(smoothed_rtt, window, mtu);
+            next.tokens = next.capacity.min(next.tokens);
+            next.last_window = window;
+            next.last_mtu = mtu;
         }
 
-        // Carried by every early return: the refill has not run and `prev` is unchanged
-        let base = Paced {
-            capacity,
-            last_window,
-            last_mtu,
-            tokens,
-            prev: self.prev,
-            delay: None,
-        };
-
-        // No delay if a packet already fits, if the window is too large for pacing,
-        // or if we have no RTT sample yet
-        if tokens >= bytes_to_send || window > u64::from(u32::MAX) || smoothed_rtt.as_nanos() == 0 {
-            return base;
-        }
-
-        let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_default();
-        let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = window as f64 * 1.25 * elapsed_rtts;
-        let tokens = tokens.saturating_add(new_tokens as _).min(capacity);
-
-        // if the refill covers a packet, there is no need for delay
-        if tokens >= bytes_to_send {
+        if next.tokens >= bytes_to_send
+            || window > u64::from(u32::MAX)
+            || smoothed_rtt.as_nanos() == 0
+        {
             return Paced {
-                tokens,
-                prev: now,
-                ..base
+                pacer: next,
+                delay: None,
             };
         }
 
-        let unscaled_delay = smoothed_rtt
-            .checked_mul((bytes_to_send.max(capacity) - tokens) as _)
-            .unwrap_or(Duration::MAX)
-            / window as u32;
+        let time_elapsed = now.checked_duration_since(next.prev).unwrap_or_default();
+        let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
+        next.tokens = next
+            .tokens
+            .saturating_add((window as f64 * 1.25 * elapsed_rtts) as _)
+            .min(next.capacity);
+        next.prev = now;
 
-        // divisions come before multiplications to prevent overflow
-        // this is the time at which the pacing window becomes empty
-        Paced {
-            tokens,
-            prev: now,
-            delay: Some(now + (unscaled_delay / 5) * 4),
-            ..base
-        }
+        let delay = (next.tokens < bytes_to_send).then(|| {
+            let unscaled_delay = smoothed_rtt
+                .checked_mul((bytes_to_send.max(next.capacity) - next.tokens) as _)
+                .unwrap_or(Duration::MAX)
+                / window as u32;
+            next.prev + (unscaled_delay / 5) * 4
+        });
+        Paced { pacer: next, delay }
     }
 }
 
