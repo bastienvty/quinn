@@ -2,6 +2,16 @@
 
 use crate::{Duration, Instant};
 
+/// Token state and send delay produced by [`Pacer::pace`]
+struct Paced {
+    capacity: u64,
+    last_window: u64,
+    last_mtu: u16,
+    tokens: u64,
+    prev: Instant,
+    delay: Option<Instant>,
+}
+
 /// A simple token-bucket pacer
 ///
 /// The pacer's capacity is derived on a fraction of the congestion window
@@ -18,14 +28,16 @@ pub(super) struct Pacer {
     prev: Instant,
 }
 
-/// Token state and send delay produced by [`Pacer::pace`]
-struct Paced {
-    capacity: u64,
-    last_window: u64,
-    last_mtu: u16,
-    tokens: u64,
-    prev: Instant,
-    delay: Option<Instant>,
+impl From<Paced> for Pacer {
+    fn from(value: Paced) -> Self {
+        Self {
+            capacity: value.capacity,
+            last_window: value.last_window,
+            last_mtu: value.last_mtu,
+            tokens: value.tokens,
+            prev: value.prev,
+        }
+    }
 }
 
 impl Pacer {
@@ -67,12 +79,9 @@ impl Pacer {
         );
 
         let next = self.pace(smoothed_rtt, bytes_to_send, mtu, window, now);
-        self.capacity = next.capacity;
-        self.last_window = next.last_window;
-        self.last_mtu = next.last_mtu;
-        self.tokens = next.tokens;
-        self.prev = next.prev;
-        next.delay
+        let delay = next.delay;
+        *self = next.into();
+        delay
     }
 
     /// Return when `bytes_to_send` could pass the pacer, without consuming state

@@ -150,22 +150,14 @@ impl<'a> Transmitter<'a> {
         // Admission (cwnd, pacing) is the scheduler's job
         let mut has_available = false;
         let mut candidates: Vec<PathId> = Vec::new();
-        for (path_id, path) in self
-            .conn
-            .paths
-            .iter()
-            .filter_map(|(id, p)| Some((id, p.data.active()?)))
-        {
+        for (path_id, path) in self.conn.active_paths() {
             if excluded.contains(&path_id)
                 || self.conn.abandoned_paths.contains(&path_id)
                 || !path.is_validated()
             {
                 continue;
             }
-            let is_available = matches!(
-                path.path_status.effective_status(side),
-                PathStatusType::Available
-            );
+            let is_available = !path.is_backup(side);
             if has_available && !is_available {
                 continue;
             }
@@ -391,6 +383,8 @@ impl<'a> Transmitter<'a> {
             .active_paths()
             .any(|(_, d)| !d.is_backup(self.conn.side()));
 
+        self.conn.timers.stop(ConnTimer::Scheduler);
+
         let mut excluded: Vec<PathId> = Vec::new();
         loop {
             let path_id = match self.schedule_path(&excluded) {
@@ -407,11 +401,8 @@ impl<'a> Transmitter<'a> {
             };
 
             // A scheduler must never return an excluded path
-            debug_assert!(
-                !excluded.contains(&path_id),
-                "scheduler returned excluded path"
-            );
             if excluded.contains(&path_id) {
+                debug_assert!(false, "scheduler returned excluded path");
                 return None;
             }
 
