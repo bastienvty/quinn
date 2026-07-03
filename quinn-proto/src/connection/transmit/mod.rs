@@ -100,7 +100,7 @@ impl<'a> Transmitter<'a> {
     #[hotpath::measure]
     fn priority_path(&self, excluded: &[PathId]) -> Option<PathId> {
         if !self.conn.multipath_enabled() {
-            return Some(PathId::INITIAL);
+            return Some(PathId::INITIAL).filter(|id| !excluded.contains(id));
         }
         for (path_id, path) in self.conn.usable_paths() {
             if excluded.contains(&path_id)
@@ -381,17 +381,52 @@ impl<'a> Transmitter<'a> {
             "discrepancy between transmit phase and connection state",
         );
 
-        let path_id = match self.schedule_path(&[]) {
-            ScheduleDecision::Use(id) => id,
-            ScheduleDecision::Defer(wake) => {
-                self.conn.timers.set(ConnTimer::Scheduler, wake);
+        let mut excluded: Vec<PathId> = Vec::new();
+        loop {
+            let path_id = match self.schedule_path(&excluded) {
+                ScheduleDecision::Use(id) => id,
+                ScheduleDecision::Defer(wake) => {
+                    self.conn.timers.set(ConnTimer::Scheduler, wake);
+                    return None;
+                }
+                ScheduleDecision::Blocked => return None,
+            };
+
+            // A scheduler must never return an excluded path
+            debug_assert!(
+                !excluded.contains(&path_id),
+                "scheduler returned excluded path"
+            );
+            if excluded.contains(&path_id) {
                 return None;
             }
-            // Parity with the old fallback: attempt the first path so probe and
-            // control edge cases behave as before
-            ScheduleDecision::Blocked => self.conn.paths.first().map(|(id, _)| id)?,
-        };
 
+            debug_assert!(
+                buf.is_empty(),
+                "transmit buffer not empty at start of attempt"
+            );
+            buf.clear();
+            match self.attempt_transmit(buf, path_id) {
+                Some(transmit) => {
+                    if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
+                        scheduler.on_sent(path_id, transmit.size, self.now);
+                    }
+                    return Some(transmit);
+                }
+                None => {
+                    // Nothing fit on this path (no CID, congestion surprise, or
+                    // empty fill). Report the failed attempt and try the next best.
+                    if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
+                        scheduler.on_sent(path_id, 0, self.now);
+                    }
+                    excluded.push(path_id);
+                }
+            }
+        }
+    }
+
+    #[hotpath::measure]
+    fn attempt_transmit(&mut self, buf: &mut Vec<u8>, path_id: PathId) -> Option<Transmit> {
         let epoch = Epoch::Data;
         let has_available_path = self.conn.active_paths().any(|(_, d)| {
             d.path_status.effective_status(self.conn.side()) == PathStatusType::Available
@@ -405,9 +440,6 @@ impl<'a> Transmitter<'a> {
         );
 
         if let Some(challenge) = self.send_prev_path_challenge(self.now, &mut builder, path_id) {
-            if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
-                scheduler.on_sent(path_id, builder.len(), self.now);
-            }
             return Some(challenge);
         }
 
@@ -510,19 +542,15 @@ impl<'a> Transmitter<'a> {
                     );
                     packet_builder.pad_to(MIN_INITIAL_SIZE);
                     packet_builder.finish_and_track(self.now, self.conn, PadDatagram::ToMinMtu);
-                    let total = builder.len();
-                    self.conn.stats.udp_tx.on_sent(1, total);
-
-                    if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
-                        scheduler.on_sent(path_id, total, self.now);
-                    }
+                    let total_len = builder.len();
+                    self.conn.stats.udp_tx.on_sent(1, total_len);
 
                     return Some(Transmit {
                         source: local,
                         destination: remote,
                         dscp: dscp.or(self.conn.dscp),
                         ecn: None,
-                        size: total,
+                        size: total_len,
                         segment_size: None,
                         path_id,
                     });
@@ -552,9 +580,6 @@ impl<'a> Transmitter<'a> {
             let pns = self.conn.paths.get_mut(path_id)?.pns_mut(epoch);
             std::mem::take(&mut pns.mtu_probe);
             let next_pn = pns.peek();
-            // TODO(@bastienvty): false positive mtu_probe that triggers a path sending where it has nothing to send
-            // when it goes from Searching to Complete
-            // If transmit return None, redo a pass for the scheduler without the path that was selected before
             let probe_size = self
                 .conn
                 .path_data_mut(path_id)
@@ -597,11 +622,7 @@ impl<'a> Transmitter<'a> {
             .udp_tx
             .on_sent(builder.num_datagrams() as u64, builder.len());
         let dscp = self.conn.dscp;
-        let total = builder.len();
-
-        if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
-            scheduler.on_sent(path_id, total, self.now);
-        }
+        let total_len = builder.len();
 
         let path_data = self.conn.path_data_mut(path_id);
         let destination = path_data.addresses.remote;
@@ -610,17 +631,17 @@ impl<'a> Transmitter<'a> {
             last_datagram_len = builder.len() % builder.segment_size(),
             ?destination,
             "sending {} bytes in {} datagrams",
-            builder.len(),
+            total_len,
             builder.num_datagrams()
         );
-        path_data.total_sent = path_data.total_sent.saturating_add(builder.len() as u64);
+        path_data.total_sent = path_data.total_sent.saturating_add(total_len as u64);
 
         Some(Transmit {
             source: path_data.addresses.local,
             destination,
             dscp: path_data.dscp.or(dscp),
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
-            size: total,
+            size: total_len,
             segment_size: match builder.num_datagrams() {
                 1 => None,
                 _ => Some(builder.segment_size()),
