@@ -198,11 +198,6 @@ impl<'a> PathView<'a> {
         self.data.rate_sampler.total_lost()
     }
 
-    /// Restart-after-idle generation reported by the controller, 0 if untracked
-    pub fn idle_restart_generation(&self) -> u64 {
-        self.controller().idle_restart_generation()
-    }
-
     /// Whether the path's effective status is Backup
     pub fn is_backup(&self) -> bool {
         self.data.is_backup(self.view.side)

@@ -128,15 +128,6 @@ pub trait Controller: Send + Sync {
         None
     }
 
-    /// Monotonic counter of restart-after-idle events, 0 if untracked
-    ///
-    /// Controllers that reset pacing or window state when sending resumes after
-    /// an idle period bump this counter. Schedulers diff it to reset stale rate
-    /// filters.
-    fn idle_restart_generation(&self) -> u64 {
-        0
-    }
-
     /// Record that a packet has been transmitted.
     #[allow(unused_variables)]
     fn pacing_on_transmit(
