@@ -92,7 +92,7 @@ impl<'a> PathsView<'a> {
         let timeout = self
             .iter()
             .filter(|p| p.cwnd() >= p.bytes_in_flight() + u64::from(p.mtu()))
-            .filter_map(|p| p.pacer_ready_at(now))
+            .map(|p| p.pacer_ready_at(now).unwrap_or(now))
             .min();
         match timeout {
             Some(at) => ScheduleDecision::Defer(at),
@@ -159,8 +159,7 @@ impl<'a> PathView<'a> {
     ///
     /// Combines the congestion flag, window headroom, and pacer admission.
     pub fn is_sendable(&self, now: Instant) -> bool {
-        !self.congested()
-            && self.cwnd() >= self.bytes_in_flight() + u64::from(self.mtu())
+        self.cwnd() >= self.bytes_in_flight() + u64::from(self.mtu())
             && self.pacer_ready_at(now).is_none()
     }
 
