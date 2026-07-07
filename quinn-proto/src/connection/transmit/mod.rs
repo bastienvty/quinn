@@ -208,6 +208,12 @@ impl<'a> Transmitter<'a> {
         let scheduler = self.conn.packet_scheduler.as_mut().expect("checked above");
         match scheduler.schedule(&view, self.now) {
             ScheduleDecision::NoPath => view.defer_hint(self.now),
+            // If the scheduler returns a wrong path id
+            ScheduleDecision::Use(id) if !candidates.contains(&id) => {
+                debug_assert!(false, "scheduler returned non-candidate path");
+                trace!(%id, "scheduler returned non-candidate path, ending poll");
+                ScheduleDecision::Blocked
+            }
             decision => decision,
         }
     }

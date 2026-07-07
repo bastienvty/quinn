@@ -23,8 +23,8 @@ pub use round_robin::{RoundRobinScheduler, RoundRobinSchedulerConfig};
 pub enum ScheduleDecision {
     /// Build a batch on this path now
     Use(PathId),
-    /// No candidate can send yet, let the connection derive the wake-up via
-    /// [`PathsView::defer_hint`]. The safe default for "nothing to send now".
+    /// No candidate can send yet, let the connection derive the wake-up.
+    /// The safe default for "nothing to send now".
     NoPath,
     /// No candidate may send yet, one becomes sendable at this instant
     Defer(Instant),
@@ -36,6 +36,7 @@ pub enum ScheduleDecision {
 pub trait PacketScheduler: Send + Sync + Debug {
     /// Select a path for the next packet transmission
     ///
+    /// Return [`ScheduleDecision::Use`] only for valid paths.
     /// Return [`ScheduleDecision::NoPath`] when nothing can send yet, unless the
     /// scheduler needs a specific [`ScheduleDecision::Defer`] or
     /// [`ScheduleDecision::Blocked`] wake-up.
