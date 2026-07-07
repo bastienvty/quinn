@@ -404,6 +404,7 @@ impl<'a> Transmitter<'a> {
             // A scheduler must never return an excluded path
             if excluded.contains(&path_id) {
                 debug_assert!(false, "scheduler returned excluded path");
+                trace!(%path_id, "scheduler returned excluded path, ending poll");
                 return None;
             }
 
@@ -421,10 +422,7 @@ impl<'a> Transmitter<'a> {
                 }
                 None => {
                     // Nothing fit on this path (no CID, congestion surprise, or
-                    // empty fill). Report the failed attempt and try the next best.
-                    if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
-                        scheduler.on_sent(path_id, 0, self.now);
-                    }
+                    // empty fill).
                     excluded.push(path_id);
                 }
             }
@@ -444,7 +442,13 @@ impl<'a> Transmitter<'a> {
             buf,
             false,
             self.max_datagrams,
-            self.conn.path_data(path_id).current_mtu().into(),
+            self.conn
+                .paths
+                .get(path_id)?
+                .data
+                .active()?
+                .current_mtu()
+                .into(),
         );
 
         if let Some(challenge) = self.send_prev_path_challenge(self.now, &mut builder, path_id) {

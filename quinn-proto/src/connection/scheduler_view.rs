@@ -91,7 +91,7 @@ impl<'a> PathsView<'a> {
     pub(super) fn defer_hint(&self, now: Instant) -> ScheduleDecision {
         let timeout = self
             .iter()
-            .filter(|p| p.cwnd() >= p.bytes_in_flight() + u64::from(p.mtu()))
+            .filter(|p| p.has_window_headroom())
             .map(|p| p.pacer_ready_at(now).unwrap_or(now))
             .min();
         match timeout {
@@ -156,11 +156,16 @@ impl<'a> PathView<'a> {
     }
 
     /// Whether the path can admit one more MTU-sized packet right now
-    ///
-    /// Combines the congestion flag, window headroom, and pacer admission.
     pub fn is_sendable(&self, now: Instant) -> bool {
-        self.cwnd() >= self.bytes_in_flight() + u64::from(self.mtu())
-            && self.pacer_ready_at(now).is_none()
+        self.has_window_headroom() && self.pacer_ready_at(now).is_none()
+    }
+
+    /// Whether the congestion window admits one more MTU-sized datagram
+    ///
+    /// Mirrors the transmitter's admission check, which blocks a datagram that
+    /// would fill the window exactly.
+    fn has_window_headroom(&self) -> bool {
+        self.bytes_in_flight() + u64::from(self.mtu()) < self.cwnd()
     }
 
     /// Latest measured delivery rate in bytes per second
