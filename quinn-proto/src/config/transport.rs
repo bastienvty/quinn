@@ -508,7 +508,7 @@ pub struct PathConfig {
     pub(crate) pad_to_mtu: bool,
     pub(crate) max_idle_timeout: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
-    pub(crate) pto_failure_threshold: u32,
+    pub(crate) pto_failure_threshold: Option<u32>,
     pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
 }
 
@@ -620,8 +620,8 @@ impl PathConfig {
     /// The count advances only while the path is being probed, by traffic or a keep-alive, so a
     /// quiet path is never failed.
     ///
-    /// Defaults to 3. Only meaningful on a multipath connection.
-    pub fn pto_failure_threshold(&mut self, value: u32) -> &mut Self {
+    /// Disabled by default. Only meaningful on a multipath connection.
+    pub fn pto_failure_threshold(&mut self, value: Option<u32>) -> &mut Self {
         self.pto_failure_threshold = value;
         self
     }
@@ -656,7 +656,7 @@ impl Default for PathConfig {
             pad_to_mtu: false,
             max_idle_timeout: None,
             keep_alive_interval: None,
-            pto_failure_threshold: 3,
+            pto_failure_threshold: None,
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
         }
     }

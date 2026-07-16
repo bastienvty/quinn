@@ -1847,7 +1847,10 @@ impl Connection {
     fn check_pto_failure(&mut self, now: Instant, path_id: PathId) {
         let path = self.path_data_mut(path_id);
         path.pto_count = path.pto_count.saturating_add(1);
-        let over_threshold = path.pto_count >= path.config.pto_failure_threshold;
+        let over_threshold = path
+            .config
+            .pto_failure_threshold
+            .is_some_and(|v| v <= path.pto_count);
         // Only an established connection fails a path over: PTOs during the handshake are expected
         // (anti-amplification, retransmits) and do not mean the path is unreachable.
         if over_threshold && self.state.is_established() {
@@ -1856,6 +1859,8 @@ impl Connection {
     }
 
     fn fail_path_unreachable(&mut self, now: Instant, path_id: PathId) {
+        // TODO(@bastienvty): what if only one path is still active?
+        // Close the connection instead or don't trigger unreachable state
         let path = self.path_data_mut(path_id);
         if path.fail_unreachable() {
             let lost_mtu_probe = path.mtud.in_flight_mtu_probe();
