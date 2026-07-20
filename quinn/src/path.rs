@@ -129,6 +129,16 @@ impl Path {
         Ok(())
     }
 
+    /// A snapshot of the [`PathConfig`] currently in effect for this path
+    ///
+    /// The returned value is an owned copy, so mutating it has no effect on the path. Apply
+    /// changes by passing it to [`Self::reconfigure`].
+    pub fn config(&self) -> Result<PathConfig, PathError> {
+        let mut state = self.conn.state.lock("get_config_path");
+        let path = state.inner.path(self.id)?;
+        Ok(path.config().clone())
+    }
+
     /// Request that a PING frame be sent on this path
     pub fn ping(&self) -> Result<(), PathError> {
         let mut state = self.conn.state.lock("ping_path");

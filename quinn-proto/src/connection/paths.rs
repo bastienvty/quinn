@@ -92,6 +92,11 @@ impl<'a> Path<'a> {
         self.data().path_status.remote_status()
     }
 
+    /// The [`PathConfig`] currently in effect for this path
+    pub fn config(&self) -> &PathConfig {
+        &self.data().config
+    }
+
     /// Queue a PING frame for transmission on this path
     pub fn ping(&mut self) {
         self.state.pns_mut(Epoch::Data).ping_pending = true;
