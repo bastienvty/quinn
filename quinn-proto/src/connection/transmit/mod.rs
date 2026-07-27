@@ -1794,6 +1794,12 @@ impl<'a> Transmitter<'a> {
         // safe if here as checked above
         let bytes_to_send = buf.segment_size() as u64;
         let path_data = path.data.active_mut().unwrap();
+        // TODO(@bastienvty): according to RFC9002 §7:
+        // "An endpoint send a packet if it would cause bytes_in_flight to be larger than
+        // the congestion window, unless the packet is sent on a PTO timer expiration
+        // or when entering recovery."
+        // Here, it is more "larger or equal" which seems wrong to me, but what impact would
+        // it have if we replace it with ">" only? Need to test and be sure
         if path_data.in_flight.bytes + bytes_to_send >= path_data.congestion.window() {
             trace!(?epoch, %path_id, "blocked by congestion control");
             return PathBlocked::CongestionWindow;
