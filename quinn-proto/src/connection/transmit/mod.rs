@@ -510,7 +510,54 @@ impl<'a> Transmitter<'a> {
             }
 
             if !path_should_send || send_blocked != PathBlocked::No {
-                // Nothing to do on this path
+                // Blocked path must not starve the peer's ACK clock: ACKs are not
+                // congestion-controlled, send one standalone ACK-only datagram
+                if matches!(
+                    send_blocked,
+                    PathBlocked::CongestionWindow | PathBlocked::Pacing
+                ) && builder.is_empty()
+                    && can_send.acks
+                    && !self.start_new_datagram(epoch, path_id, &mut builder)
+                {
+                    if let Some(mut packet_builder) = PacketBuilder::new(
+                        self.now,
+                        epoch,
+                        path_id,
+                        rem_cid,
+                        &mut builder.buf,
+                        false,
+                        self.conn,
+                    ) {
+                        builder.last_packet_number = Some(packet_builder.exact_number);
+                        let mut stats = self
+                            .conn
+                            .paths
+                            .get_mut(path_id)
+                            .expect("path checked above")
+                            .stats
+                            .frame_tx;
+                        self.populate_acks(
+                            self.now,
+                            path_id,
+                            epoch,
+                            &mut packet_builder,
+                            &mut stats,
+                        );
+                        let path = self
+                            .conn
+                            .paths
+                            .get_mut(path_id)
+                            .expect("path checked above");
+                        path.stats.frame_tx = stats;
+                        if packet_builder.sent_frames().largest_acked.is_some() {
+                            path.pns_mut(epoch).pending_acks.acks_sent();
+                            self.conn.timers.stop((path_id, BaseTimer::MaxAckDelay));
+                        }
+                        trace!(?epoch, %path_id, "sent ACK-only datagram while blocked");
+                        let _ = self.finish_packet(false, &mut builder.pad, packet_builder);
+                    }
+                }
+                // Nothing (more) to do on this path
                 if self.conn.spaces[epoch].crypto.is_some() {
                     trace!(?epoch, %path_id, "nothing to send");
                 }
