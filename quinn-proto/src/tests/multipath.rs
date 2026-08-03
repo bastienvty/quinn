@@ -1863,7 +1863,15 @@ fn per_path_pto_failure() {
 
     let path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                pto_failure_threshold: Some(3),
+                ..PathConfig::default()
+            }),
+        )
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1924,7 +1932,15 @@ fn pto_failover_retransmits_stranded_data() {
     // Two usable paths, round-robined: INITIAL plus a freshly opened one.
     let path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                pto_failure_threshold: Some(3),
+                ..PathConfig::default()
+            }),
+        )
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -2501,11 +2517,27 @@ fn stream_group_failover_on_path_pto() {
     // Default config: no idle timeout, no keep-alive, so only repeated PTOs can fail a path.
     let carrying = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                pto_failure_threshold: Some(3),
+                ..PathConfig::default()
+            }),
+        )
         .unwrap();
     let backup = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(
+            Instant::now(),
+            client_addr,
+            server_addr,
+            Some(PathConfig {
+                pto_failure_threshold: Some(3),
+                ..PathConfig::default()
+            }),
+        )
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -2598,6 +2630,7 @@ fn stream_group_failover_on_keep_alive_pto() {
             server_addr,
             Some(PathConfig {
                 keep_alive_interval: Some(Duration::from_millis(KEEP_ALIVE)),
+                pto_failure_threshold: Some(3),
                 ..PathConfig::default()
             }),
         )
