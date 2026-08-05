@@ -151,7 +151,7 @@ impl<'a> Transmitter<'a> {
         // Admission (cwnd, pacing) is the scheduler's job
         let mut has_available = false;
         let mut candidates: TinyVec<[PathId; 4]> = TinyVec::new();
-        for (path_id, path) in self.conn.active_paths() {
+        for (path_id, path) in self.conn.usable_paths() {
             if excluded.contains(&path_id)
                 || self.conn.abandoned_paths.contains(&path_id)
                 || !path.is_validated()
