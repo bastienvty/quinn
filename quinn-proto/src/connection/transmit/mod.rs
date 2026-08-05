@@ -17,13 +17,14 @@ use std::{
 };
 
 use bytes::Bytes;
+use tinyvec::TinyVec;
 use tracing::{debug, trace};
 
 use super::{
-    Connection, ConnectionSide, Event, MIN_PACKET_SPACE, Retransmits, SendableFrames, StateType,
-    StreamsState, ThinRetransmits, TransportParameters,
+    Connection, ConnectionSide, Event, MIN_PACKET_SPACE, PathsView, Retransmits, SendableFrames,
+    StateType, StreamsState, ThinRetransmits, TransportParameters,
     paths::{PathError, PathEvent, PathId, PathMap, PathState, PathStatusType},
-    timer::BaseTimer,
+    timer::{BaseTimer, ConnTimer},
 };
 use crate::{
     FrameStats, MIN_INITIAL_SIZE, Transmit, TransportErrorCode, VarInt,
@@ -31,7 +32,7 @@ use crate::{
         self, Ack, ConnectionClose, Crypto, FrameStruct, MaybeFrame, PathStatus, StreamMetaVec,
     },
     packet::Epoch,
-    scheduler::SchedulerPathInfo,
+    scheduler::ScheduleDecision,
     shared::{ConnectionId, EcnCodepoint},
     token::{Token, TokenPayload},
 };
@@ -98,12 +99,13 @@ impl<'a> Transmitter<'a> {
     }
 
     #[hotpath::measure]
-    fn priority_path(&self) -> Option<PathId> {
+    fn priority_path(&self, excluded: &[PathId]) -> Option<PathId> {
         if !self.conn.multipath_enabled() {
-            return Some(PathId::INITIAL);
+            return Some(PathId::INITIAL).filter(|id| !excluded.contains(id));
         }
         for (path_id, path) in self.conn.usable_paths() {
-            if self.conn.abandoned_paths.contains(&path_id)
+            if excluded.contains(&path_id)
+                || self.conn.abandoned_paths.contains(&path_id)
                 || Some(path_id) > self.conn.negotiated_max_path_id()
             {
                 continue;
@@ -127,89 +129,93 @@ impl<'a> Transmitter<'a> {
         None
     }
 
-    /// Schedule a path for packet transmission using the configured packet scheduler
+    /// Select a path for the next batch via policy pre-filter plus the configured scheduler
     #[hotpath::measure]
-    fn schedule_path(&mut self) -> Option<PathId> {
-        // First handle priority paths (those with pending challenges or ACKs)
-        if let Some(priority_path) = self.priority_path() {
-            return Some(priority_path);
+    fn schedule_path(&mut self, excluded: &[PathId]) -> ScheduleDecision {
+        // Paths with pending challenges, responses, ACKs, or loss probes bypass
+        // the scheduler.
+        if let Some(priority_path) = self.priority_path(excluded) {
+            return ScheduleDecision::Use(priority_path);
         }
 
-        // If no packet scheduler is configured, it was not set correctly,
-        // fall back to using the initial path
         let side = self.conn.side();
-        let scheduler = self.conn.packet_scheduler.as_mut()?;
-
-        // Preferring available over backup
-        let mut has_available = false;
-        let mut paths_to_schedule = Vec::new();
-
-        // No need to check for pending acks as it was checked in priority_path and would bypass this
-        // if it was true
         let control_frames = !self.conn.spaces[Epoch::Data]
             .pending
             .is_empty(&self.conn.streams);
 
-        // cannot use `self.conn.active_paths()` because of borrow checker
-        for (path_id, path) in self
-            .conn
-            .paths
-            .iter()
-            .filter_map(|(id, p)| Some((id, p.data.active()?)))
-        {
-            if !self.conn.abandoned_paths.contains(&path_id) && path.is_validated() {
-                let is_available = matches!(
-                    path.path_status.effective_status(side),
-                    PathStatusType::Available
-                );
-
-                if has_available && !is_available {
-                    continue;
-                }
-
-                let cwnd = path.congestion.window();
-                let in_flight = path.in_flight.bytes;
-                let mtu = path.current_mtu() as u64;
-                let is_ready = !path.congested && cwnd > in_flight + path.current_mtu() as u64;
-                let data = (self.conn.streams.pending_data(&self.conn.steering, path_id)
-                    + self
-                        .conn
-                        .datagrams
-                        .pending_data(&self.conn.steering, path_id))
-                    as u64;
-
-                if !control_frames && data == 0 {
-                    // If there are no control frames to prioritize, we only consider paths with pending data.
-                    continue;
-                }
-
-                let info = SchedulerPathInfo {
-                    path_id,
-                    rtt: &path.rtt,
-                    cwnd,
-                    in_flight,
-                    mtu,
-                    is_ready,
-                    data,
-                };
-
-                if is_available && !has_available {
-                    // First available path found, clear any backup paths
-                    has_available = true;
-                    paths_to_schedule.clear();
-                    paths_to_schedule.push(info);
-                } else if is_available == has_available {
-                    paths_to_schedule.push(info);
-                }
+        // Policy pre-filter:
+        //  - validated
+        //  - not abandoned
+        //  - preferred status tier (AVAILABLE over any BACKUP)
+        //  - with something to send.
+        // Admission (cwnd, pacing) is the scheduler's job
+        let mut has_available = false;
+        let mut candidates: TinyVec<[PathId; 4]> = TinyVec::new();
+        for (path_id, path) in self.conn.usable_paths() {
+            if excluded.contains(&path_id)
+                || self.conn.abandoned_paths.contains(&path_id)
+                || !path.is_validated()
+            {
+                continue;
             }
+            let is_available = !path.is_backup(side);
+            if has_available && !is_available {
+                continue;
+            }
+            if !control_frames
+                && !self
+                    .conn
+                    .streams
+                    .can_send_stream_data(&self.conn.steering, path_id)
+                && !self
+                    .conn
+                    .datagrams
+                    .has_pending(&self.conn.steering, path_id)
+            {
+                // Without control frames to carry, only paths with payload matter
+                continue;
+            }
+            if is_available && !has_available {
+                has_available = true;
+                candidates.clear();
+            }
+            candidates.push(path_id);
         }
 
-        if paths_to_schedule.is_empty() {
-            return None;
+        if self.conn.packet_scheduler.is_none() || candidates.is_empty() {
+            // Preserved fallback: gives MTU probes and edge cases a path to try
+            return match self
+                .conn
+                .paths
+                .first()
+                .map(|(id, _)| id)
+                .filter(|id| !excluded.contains(id))
+            {
+                Some(id) => ScheduleDecision::Use(id),
+                None => ScheduleDecision::Blocked,
+            };
         }
 
-        // Use the packet scheduler to select the best path
-        scheduler.schedule(&paths_to_schedule)
+        let view = PathsView::new(
+            &candidates,
+            &self.conn.paths,
+            &self.conn.streams,
+            &self.conn.datagrams,
+            &self.conn.steering,
+            side,
+            self.max_datagrams.get(),
+        );
+        let scheduler = self.conn.packet_scheduler.as_mut().expect("checked above");
+        match scheduler.schedule(&view, self.now) {
+            ScheduleDecision::NoPath => view.defer_hint(self.now),
+            // If the scheduler returns a wrong path id
+            ScheduleDecision::Use(id) if !candidates.contains(&id) => {
+                debug_assert!(false, "scheduler returned non-candidate path");
+                trace!(%id, "scheduler returned non-candidate path, ending poll");
+                ScheduleDecision::Blocked
+            }
+            decision => decision,
+        }
     }
 
     #[hotpath::measure]
@@ -377,22 +383,78 @@ impl<'a> Transmitter<'a> {
             "discrepancy between transmit phase and connection state",
         );
 
-        // Use packet scheduler to select the best path for transmission
-        let path_id = match self.schedule_path() {
-            Some(path_id) => path_id,
-            None => self.conn.paths.first().map(|(id, _)| id)?,
-        };
-        let epoch = Epoch::Data;
+        // Invariant across retries within this poll: path statuses do not change
+        // while we build a single datagram.
+        let has_available_path = self
+            .conn
+            .usable_paths()
+            .any(|(_, d)| !d.is_backup(self.conn.side()));
 
-        let has_available_path = self.conn.active_paths().any(|(_, d)| {
-            d.path_status.effective_status(self.conn.side()) == PathStatusType::Available
-        });
+        self.conn.timers.stop(ConnTimer::Scheduler);
+
+        let mut excluded: Vec<PathId> = Vec::new();
+        loop {
+            let path_id = match self.schedule_path(&excluded) {
+                ScheduleDecision::Use(id) => id,
+                ScheduleDecision::Defer(wake) => {
+                    self.conn.timers.set(ConnTimer::Scheduler, wake);
+                    return None;
+                }
+                ScheduleDecision::Blocked => return None,
+                ScheduleDecision::NoPath => {
+                    debug_assert!(false, "schedule_path left NoPath unresolved");
+                    return None;
+                }
+            };
+
+            // A scheduler must never return an excluded path
+            if excluded.contains(&path_id) {
+                debug_assert!(false, "scheduler returned excluded path");
+                trace!(%path_id, "scheduler returned excluded path, ending poll");
+                return None;
+            }
+
+            debug_assert!(
+                buf.is_empty(),
+                "transmit buffer not empty at start of attempt"
+            );
+            buf.clear();
+            match self.attempt_transmit(buf, path_id, has_available_path) {
+                Some(transmit) => {
+                    if let Some(scheduler) = self.conn.packet_scheduler.as_mut() {
+                        scheduler.on_sent(path_id, transmit.size, self.now);
+                    }
+                    return Some(transmit);
+                }
+                None => {
+                    // Nothing fit on this path (no CID, congestion surprise, or
+                    // empty fill).
+                    excluded.push(path_id);
+                }
+            }
+        }
+    }
+
+    #[hotpath::measure]
+    fn attempt_transmit(
+        &mut self,
+        buf: &mut Vec<u8>,
+        path_id: PathId,
+        has_available_path: bool,
+    ) -> Option<Transmit> {
+        let epoch = Epoch::Data;
 
         let mut builder = DatagramBuilder::new(
             buf,
             false,
             self.max_datagrams,
-            self.conn.path_data(path_id).current_mtu().into(),
+            self.conn
+                .paths
+                .get(path_id)?
+                .data
+                .active()?
+                .current_mtu()
+                .into(),
         );
 
         if let Some(challenge) = self.send_prev_path_challenge(self.now, &mut builder, path_id) {
@@ -448,7 +510,54 @@ impl<'a> Transmitter<'a> {
             }
 
             if !path_should_send || send_blocked != PathBlocked::No {
-                // Nothing to do on this path
+                // Blocked path must not starve the peer's ACK clock: ACKs are not
+                // congestion-controlled, send one standalone ACK-only datagram
+                if matches!(
+                    send_blocked,
+                    PathBlocked::CongestionWindow | PathBlocked::Pacing
+                ) && builder.is_empty()
+                    && can_send.acks
+                    && !self.start_new_datagram(epoch, path_id, &mut builder)
+                {
+                    if let Some(mut packet_builder) = PacketBuilder::new(
+                        self.now,
+                        epoch,
+                        path_id,
+                        rem_cid,
+                        &mut builder.buf,
+                        false,
+                        self.conn,
+                    ) {
+                        builder.last_packet_number = Some(packet_builder.exact_number);
+                        let mut stats = self
+                            .conn
+                            .paths
+                            .get_mut(path_id)
+                            .expect("path checked above")
+                            .stats
+                            .frame_tx;
+                        self.populate_acks(
+                            self.now,
+                            path_id,
+                            epoch,
+                            &mut packet_builder,
+                            &mut stats,
+                        );
+                        let path = self
+                            .conn
+                            .paths
+                            .get_mut(path_id)
+                            .expect("path checked above");
+                        path.stats.frame_tx = stats;
+                        if packet_builder.sent_frames().largest_acked.is_some() {
+                            path.pns_mut(epoch).pending_acks.acks_sent();
+                            self.conn.timers.stop((path_id, BaseTimer::MaxAckDelay));
+                        }
+                        trace!(?epoch, %path_id, "sent ACK-only datagram while blocked");
+                        let _ = self.finish_packet(false, &mut builder.pad, packet_builder);
+                    }
+                }
+                // Nothing (more) to do on this path
                 if self.conn.spaces[epoch].crypto.is_some() {
                     trace!(?epoch, %path_id, "nothing to send");
                 }
@@ -498,13 +607,15 @@ impl<'a> Transmitter<'a> {
                     );
                     packet_builder.pad_to(MIN_INITIAL_SIZE);
                     packet_builder.finish_and_track(self.now, self.conn, PadDatagram::ToMinMtu);
-                    self.conn.stats.udp_tx.on_sent(1, builder.len());
+                    let total_len = builder.len();
+                    self.conn.stats.udp_tx.on_sent(1, total_len);
+
                     return Some(Transmit {
                         source: local,
                         destination: remote,
                         dscp: dscp.or(self.conn.dscp),
                         ecn: None,
-                        size: buf.len(),
+                        size: total_len,
                         segment_size: None,
                         path_id,
                     });
@@ -534,9 +645,6 @@ impl<'a> Transmitter<'a> {
             let pns = self.conn.paths.get_mut(path_id)?.pns_mut(epoch);
             std::mem::take(&mut pns.mtu_probe);
             let next_pn = pns.peek();
-            // TODO(@bastienvty): false positive mtu_probe that triggers a path sending where it has nothing to send
-            // when it goes from Searching to Complete
-            // If transmit return None, redo a pass for the scheduler without the path that was selected before
             let probe_size = self
                 .conn
                 .path_data_mut(path_id)
@@ -579,6 +687,8 @@ impl<'a> Transmitter<'a> {
             .udp_tx
             .on_sent(builder.num_datagrams() as u64, builder.len());
         let dscp = self.conn.dscp;
+        let total_len = builder.len();
+
         let path_data = self.conn.path_data_mut(path_id);
         let destination = path_data.addresses.remote;
         trace!(
@@ -586,17 +696,17 @@ impl<'a> Transmitter<'a> {
             last_datagram_len = builder.len() % builder.segment_size(),
             ?destination,
             "sending {} bytes in {} datagrams",
-            builder.len(),
+            total_len,
             builder.num_datagrams()
         );
-        path_data.total_sent = path_data.total_sent.saturating_add(builder.len() as u64);
+        path_data.total_sent = path_data.total_sent.saturating_add(total_len as u64);
 
         Some(Transmit {
             source: path_data.addresses.local,
             destination,
             dscp: path_data.dscp.or(dscp),
             ecn: path_data.sending_ecn.then_some(EcnCodepoint::Ect0),
-            size: builder.len(),
+            size: total_len,
             segment_size: match builder.num_datagrams() {
                 1 => None,
                 _ => Some(builder.segment_size()),
@@ -1731,6 +1841,12 @@ impl<'a> Transmitter<'a> {
         // safe if here as checked above
         let bytes_to_send = buf.segment_size() as u64;
         let path_data = path.data.active_mut().unwrap();
+        // TODO(@bastienvty): according to RFC9002 §7:
+        // "An endpoint send a packet if it would cause bytes_in_flight to be larger than
+        // the congestion window, unless the packet is sent on a PTO timer expiration
+        // or when entering recovery."
+        // Here, it is more "larger or equal" which seems wrong to me, but what impact would
+        // it have if we replace it with ">" only? Need to test and be sure
         if path_data.in_flight.bytes + bytes_to_send >= path_data.congestion.window() {
             trace!(?epoch, %path_id, "blocked by congestion control");
             return PathBlocked::CongestionWindow;

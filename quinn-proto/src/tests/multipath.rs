@@ -2350,17 +2350,7 @@ fn warm_standby_path_is_kept_alive() {
 /// backup path, given a long idle timeout, stays usable and the connection itself stays up. The
 /// group should drop the dead path from its carrying set, leaving the backup, and the stream's
 /// remaining bytes should ride the backup path.
-///
-// TODO(mtu-probe): currently fails because MTU probing preempts stream data. `mtu_probe` lives in
-// `pending()` -> `priority_path`, so when the per-path `MtuProbe` timer fires on the carrying/backup
-// paths during setup they are selected ahead of the packet scheduler. At the search-completion
-// boundary `mtud.poll_transmit` returns `None` (the flag was set, but the search just finished), so
-// the selected path yields nothing and `poll_transmit` returns `None` for the whole connection.
-// That masks the stream data queued on the carrying path and quiesces the drive, so "first" never
-// rides it. Fix: take `mtu_probe` out of `priority_path` (schedule it as a low-priority fallback so
-// data is always tried first), or on a `None` result re-run the scheduler skipping the dead path.
 #[test]
-#[ignore = "MTU probing in priority_path masks stream data; see TODO above"]
 fn stream_group_failover_on_path_idle() {
     let _guard = subscribe();
     // The `pair.drive()` after writing "first" fast-forwards simulated time by up to `max_ack_delay`

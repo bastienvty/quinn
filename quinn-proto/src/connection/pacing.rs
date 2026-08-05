@@ -2,7 +2,11 @@
 
 use crate::{Duration, Instant};
 
-use tracing::warn;
+/// Token state and send delay produced by [`Pacer::pace`]
+struct Paced {
+    pacer: Pacer,
+    delay: Option<Instant>,
+}
 
 /// A simple token-bucket pacer
 ///
@@ -58,58 +62,75 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
-        if window != self.last_window || mtu != self.last_mtu {
-            self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
+        let Paced { pacer, delay } = self.pace(smoothed_rtt, bytes_to_send, mtu, window, now);
+        *self = pacer;
+        delay
+    }
 
-            // Clamp the tokens
-            self.tokens = self.capacity.min(self.tokens);
-            self.last_window = window;
-            self.last_mtu = mtu;
+    /// Return when `bytes_to_send` could pass the pacer, without consuming state
+    ///
+    /// Read-only counterpart of [`Self::delay`]. Computes the instant `delay` would
+    /// return for the same arguments while leaving token accounting untouched, so it
+    /// is safe to call from a shared borrow. `None` means a packet may go out now.
+    pub(super) fn ready_at(
+        &self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        window: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        self.pace(smoothed_rtt, bytes_to_send, mtu, window, now)
+            .delay
+    }
+
+    /// Pure core shared by [`Self::delay`] and [`Self::ready_at`]
+    ///
+    /// Computes the send delay and the token state [`Self::delay`] commits, without
+    /// mutating `self` or logging. [`Self::ready_at`] keeps only the delay.
+    fn pace(
+        &self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        window: u64,
+        now: Instant,
+    ) -> Paced {
+        let mut next = Pacer { ..*self };
+
+        if window != next.last_window || mtu != next.last_mtu {
+            next.capacity = optimal_capacity(smoothed_rtt, window, mtu);
+            next.tokens = next.capacity.min(next.tokens);
+            next.last_window = window;
+            next.last_mtu = mtu;
         }
 
-        // if we can already send a packet, there is no need for delay
-        if self.tokens >= bytes_to_send {
-            return None;
+        if next.tokens >= bytes_to_send
+            || window > u64::from(u32::MAX)
+            || smoothed_rtt.as_nanos() == 0
+        {
+            return Paced {
+                pacer: next,
+                delay: None,
+            };
         }
 
-        // we disable pacing for extremely large windows
-        if window > u64::from(u32::MAX) {
-            return None;
-        }
-
-        let window = window as u32;
-
-        let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
-            warn!("received a timestamp early than a previous recorded time, ignoring");
-            Default::default()
-        });
-
-        if smoothed_rtt.as_nanos() == 0 {
-            return None;
-        }
-
+        let time_elapsed = now.checked_duration_since(next.prev).unwrap_or_default();
         let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = window as f64 * 1.25 * elapsed_rtts;
-        self.tokens = self
+        next.tokens = next
             .tokens
-            .saturating_add(new_tokens as _)
-            .min(self.capacity);
+            .saturating_add((window as f64 * 1.25 * elapsed_rtts) as _)
+            .min(next.capacity);
+        next.prev = now;
 
-        self.prev = now;
-
-        // if we can already send a packet, there is no need for delay
-        if self.tokens >= bytes_to_send {
-            return None;
-        }
-
-        let unscaled_delay = smoothed_rtt
-            .checked_mul((bytes_to_send.max(self.capacity) - self.tokens) as _)
-            .unwrap_or(Duration::MAX)
-            / window;
-
-        // divisions come before multiplications to prevent overflow
-        // this is the time at which the pacing window becomes empty
-        Some(self.prev + (unscaled_delay / 5) * 4)
+        let delay = (next.tokens < bytes_to_send).then(|| {
+            let unscaled_delay = smoothed_rtt
+                .checked_mul((bytes_to_send.max(next.capacity) - next.tokens) as _)
+                .unwrap_or(Duration::MAX)
+                / window as u32;
+            next.prev + (unscaled_delay / 5) * 4
+        });
+        Paced { pacer: next, delay }
     }
 }
 

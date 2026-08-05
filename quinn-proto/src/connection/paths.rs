@@ -1202,6 +1202,28 @@ impl CongestionType {
         }
     }
 
+    pub(super) fn ready_at(
+        &self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        now: Instant,
+    ) -> Option<Instant> {
+        match self {
+            Self::Basic { pacer, cca } => {
+                pacer.ready_at(smoothed_rtt, bytes_to_send, mtu, cca.window(), now)
+            }
+            Self::Pacing(cca) => cca.pacing_ready_at(smoothed_rtt, bytes_to_send, mtu, now),
+        }
+    }
+
+    pub(super) fn controller(&self) -> &dyn congestion::Controller {
+        match self {
+            Self::Basic { cca, .. } => &**cca,
+            Self::Pacing(cca) => &**cca,
+        }
+    }
+
     fn duplicate(&self, smoothed_rtt: Duration, mtu: u16, now: Instant) -> Self {
         match self {
             Self::Basic { cca, .. } => Self::Basic {

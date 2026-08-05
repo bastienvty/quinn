@@ -1,5 +1,5 @@
-use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::PathId;
+use super::{PacketScheduler, PacketSchedulerFactory, PathsView, ScheduleDecision};
+use crate::{Instant, PathId};
 use std::sync::Arc;
 
 /// A packet scheduler that prefers the path with the lowest RTT, with hysteresis.
@@ -18,25 +18,29 @@ pub struct LowerRTTScheduler {
 const SWITCH_THRESHOLD: f32 = 0.8;
 
 impl PacketScheduler for LowerRTTScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
-        let best = paths
+    fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision {
+        let best = match view
             .iter()
-            .filter(|p| p.is_ready)
-            .min_by_key(|p| p.rtt.get())?;
+            .filter(|p| p.is_sendable(now))
+            .min_by_key(|p| p.rtt().get())
+        {
+            Some(p) => p,
+            None => return ScheduleDecision::NoPath,
+        };
 
         if let Some(current_id) = self.current_path {
-            if let Some(current) = paths.iter().find(|p| p.path_id == current_id) {
-                if current.is_ready
-                    && best.rtt.get().as_secs_f32()
-                        > current.rtt.get().as_secs_f32() * SWITCH_THRESHOLD
+            if let Some(current) = view.get(current_id) {
+                if current.is_sendable(now)
+                    && best.rtt().get().as_secs_f32()
+                        > current.rtt().get().as_secs_f32() * SWITCH_THRESHOLD
                 {
-                    return Some(current_id);
+                    return ScheduleDecision::Use(current_id);
                 }
             }
         }
 
-        self.current_path = Some(best.path_id);
-        Some(best.path_id)
+        self.current_path = Some(best.path_id());
+        ScheduleDecision::Use(best.path_id())
     }
 }
 

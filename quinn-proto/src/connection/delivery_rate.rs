@@ -84,6 +84,10 @@ pub struct RateSampler {
     ack_elapsed: Duration,
     /// The amount of data lost between transmission and acknowledgment of the last packet
     lost: u64,
+    /// Packet-timed round trip counter
+    round: u64,
+    /// Total delivered bytes that close the current round when a later-sent packet is acked
+    next_round_delivered: u64,
 }
 
 impl RateSampler {
@@ -105,6 +109,8 @@ impl RateSampler {
             send_elapsed: Default::default(),
             ack_elapsed: Default::default(),
             lost: 0,
+            round: 0,
+            next_round_delivered: 0,
         }
     }
 
@@ -137,6 +143,12 @@ impl RateSampler {
     pub(super) fn update(&mut self, now: Instant, packet_number: u64, acked_packet: &SentPacket) {
         self.state.delivered += acked_packet.size as u64;
         self.state.delivered_time = now;
+
+        if acked_packet.rate_sampler_state.delivered >= self.next_round_delivered {
+            self.round += 1;
+            self.next_round_delivered = self.state.delivered;
+        }
+
         let packet_state = &acked_packet.rate_sampler_state;
 
         if self
@@ -227,6 +239,14 @@ impl RateSampler {
     /// The amount of bytes delivered by this round of ack
     pub fn round_delivered(&self) -> u64 {
         self.state.delivered - self.prior_delivered
+    }
+
+    /// Packet-timed round trip counter
+    ///
+    /// Advances when an acked packet was sent after the previous round's data
+    /// had already been delivered. Schedulers diff this to run per-round logic.
+    pub fn round(&self) -> u64 {
+        self.round
     }
 
     /// The volume of data that was declared lost between the transmission and acknowledgment

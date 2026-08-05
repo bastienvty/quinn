@@ -38,19 +38,24 @@ mod bloom_token_log;
 #[cfg(feature = "bloom")]
 pub use bloom_token_log::BloomTokenLog;
 
+pub mod congestion;
+
 mod connection;
 pub use crate::connection::{
     Chunk, Chunks, ClosePathError, ClosedStream, Connection, ConnectionError, ConnectionStats,
-    Datagrams, Event, FinishError, FrameStats, GroupError, GroupEvent, GroupId, Groups, IntoPathId,
-    MaxPathIdError, Path, PathError, PathEvent, PathId, PathStats, PathStatusType, RateSampler,
-    ReadError, ReadableError, RecvStream, RttEstimator, SendDatagramError, SendStream,
-    ShouldTransmit, StreamEvent, Streams, Transmitter, UdpStats, WriteError, Written,
+    DatagramQueueView, Datagrams, Event, FinishError, FrameStats, GroupError, GroupEvent, GroupId,
+    Groups, IntoPathId, MaxPathIdError, Path, PathError, PathEvent, PathId, PathStats,
+    PathStatusType, PathView, PathsView, PendingStreamView, RateSampler, ReadError, ReadableError,
+    RecvStream, RttEstimator, SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams,
+    Transmitter, UdpStats, WriteError, Written,
 };
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;
 
-#[cfg(feature = "rustls")]
-pub use rustls;
+mod cid_generator;
+pub use crate::cid_generator::{
+    ConnectionIdGenerator, HashedConnectionIdGenerator, InvalidCid, RandomConnectionIdGenerator,
+};
 
 mod config;
 #[cfg(feature = "qlog")]
@@ -77,20 +82,16 @@ pub use packet::{
     ProtectedHeader, ProtectedInitialHeader,
 };
 
+#[cfg(feature = "rustls")]
+pub use rustls;
+
+pub mod scheduler;
+
 mod shared;
 pub use crate::shared::{ConnectionEvent, ConnectionId, EcnCodepoint, EndpointEvent};
 
 mod transport_error;
 pub use crate::transport_error::{Code as TransportErrorCode, Error as TransportError};
-
-pub mod congestion;
-pub mod scheduler;
-pub use scheduler::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-
-mod cid_generator;
-pub use crate::cid_generator::{
-    ConnectionIdGenerator, HashedConnectionIdGenerator, InvalidCid, RandomConnectionIdGenerator,
-};
 
 mod token;
 use token::ResetToken;

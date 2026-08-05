@@ -443,6 +443,25 @@ impl StreamsState {
             .sum()
     }
 
+    /// Pending streams reachable on `path_id` with their priority and queued bytes
+    pub(in crate::connection) fn pending_streams_on<'a>(
+        &'a self,
+        steering: &'a Steering,
+        path_id: PathId,
+    ) -> impl Iterator<Item = (StreamId, i32, u64)> + 'a {
+        steering
+            .carrying_groups(path_id)
+            .filter_map(|gi| self.pending.get(gi))
+            .flat_map(|q| q.iter())
+            .filter_map(|id| {
+                self.send
+                    .get(&id)
+                    .and_then(|s| s.as_ref())
+                    .filter(|s| !s.is_reset())
+                    .map(|s| (id, s.priority, s.pending.len() as u64))
+            })
+    }
+
     pub(in crate::connection) fn write_control_frames(
         &mut self,
         builder: &mut PacketBuilder,

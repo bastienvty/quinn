@@ -1,5 +1,5 @@
-use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::PathId;
+use super::{PacketScheduler, PacketSchedulerFactory, PathsView, ScheduleDecision};
+use crate::Instant;
 use std::sync::Arc;
 
 /// Earliest Completion First (ECF) Scheduler
@@ -25,63 +25,46 @@ impl EcfScheduler {
 }
 
 impl PacketScheduler for EcfScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
-        if paths.is_empty() {
-            return None;
+    fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision {
+        let mut fastest = None;
+        let mut fastest_sendable = None;
+        for p in view.iter() {
+            let rtt = p.rtt().get();
+            if fastest.map_or(true, |(best, _)| rtt < best) {
+                fastest = Some((rtt, p));
+            }
+            if p.is_sendable(now) && fastest_sendable.map_or(true, |(best, _)| rtt < best) {
+                fastest_sendable = Some((rtt, p));
+            }
         }
 
-        // Identify the Global Fastest Path (x_f) based on RTT.
-        // We consider ALL paths, even those not currently ready (no CWND).
-        let x_f = paths.iter().min_by_key(|p| p.rtt.get())?;
-
-        // Identify the Candidate Path (x_s).
-        // This is the fastest path that is *currently ready* to send.
-        let x_s_opt = paths
-            .iter()
-            .filter(|p| p.is_ready)
-            .min_by_key(|p| p.rtt.get());
-
-        // If no paths are ready, we effectively must wait.
-        let x_s = match x_s_opt {
-            Some(p) => p,
-            None => return None,
+        let x_f = match fastest {
+            Some((_, p)) => p,
+            None => return ScheduleDecision::Blocked,
+        };
+        let x_s = match fastest_sendable {
+            Some((_, p)) => p,
+            None => return ScheduleDecision::NoPath,
         };
 
-        // Optimization: If the global fastest path is ready, always use it.
-        if x_f.path_id == x_s.path_id {
+        if x_f.path_id() == x_s.path_id() {
             self.waiting_for_fast_path = false;
-            return Some(x_f.path_id);
+            return ScheduleDecision::Use(x_f.path_id());
         }
 
-        // Apply ECF Logic (Algorithm 1)
-        // We compare the estimated completion time of waiting for x_f vs using x_s now.
+        let k = x_s.backlog_bytes() as f64;
 
-        let k = x_s.data as f64;
+        let cwnd_f = x_f.cwnd() as f64;
+        let rtt_f = x_f.rtt().get().as_secs_f64();
+        let sigma_f = x_f.rtt().var().as_secs_f64();
 
-        // Metrics for Fastest Path (x_f)
-        let cwnd_f = x_f.cwnd as f64;
-        let rtt_f = x_f.rtt.get().as_secs_f64();
-        let sigma_f = x_f.rtt.var().as_secs_f64();
+        let cwnd_s = x_s.cwnd() as f64;
+        let rtt_s = x_s.rtt().get().as_secs_f64();
+        let sigma_s = x_s.rtt().var().as_secs_f64();
 
-        // Metrics for Selected Candidate Path (x_s)
-        let cwnd_s = x_s.cwnd as f64;
-        let rtt_s = x_s.rtt.get().as_secs_f64();
-        let sigma_s = x_s.rtt.var().as_secs_f64();
-
-        // Delta for jitter compensation
         let delta = sigma_f.max(sigma_s);
-
-        // Calculate 'n': The estimated number of RTTs to drain the queue on the fast path
-        // The paper defines n = 1 + k / CWND_f
-        let n = 1.0 + (k / cwnd_f.max(1.0)); // avoid div by zero
-
-        // LHS: Estimated time if we wait for x_f
-        // LHS = n * RTT_f
+        let n = 1.0 + (k / cwnd_f.max(1.0));
         let lhs = n * rtt_f;
-
-        // RHS: Estimated time if we use x_s immediately
-        // RHS = RTT_s + delta
-        // Apply hysteresis if we decided to wait in the previous round
         let hysteresis = if self.waiting_for_fast_path {
             1.0 + self.beta
         } else {
@@ -89,26 +72,27 @@ impl PacketScheduler for EcfScheduler {
         };
         let rhs = hysteresis * (rtt_s + delta);
 
-        // Inequality 1: Should we consider waiting?
         if lhs < rhs {
-            // Inequality 2: Strict check to prevent stalling
-            // Ensure that using the slow path is strictly worse than waiting significantly.
-            // Check: (k / CWND_s) * RTT_s >= 2 * RTT_f + delta
-
             let time_on_slow = (k / cwnd_s.max(1.0)) * rtt_s;
             let time_wait_threshold = 2.0 * rtt_f + delta;
-
             if time_on_slow >= time_wait_threshold {
-                // Decision: WAIT for the fast path.
-                // We return None even though x_s is available.
-                self.waiting_for_fast_path = true;
-                return None;
+                // Worth waiting for the fast path, but only if it will actually
+                // wake us
+                if let Some(at) = x_f.pacer_ready_at(now) {
+                    // Pacer-limited: re-drive at the token release
+                    self.waiting_for_fast_path = true;
+                    return ScheduleDecision::Defer(at);
+                }
+                if x_f.bytes_in_flight() > 0 {
+                    // In-flight data: its next ACK or PTO re-drives transmission
+                    self.waiting_for_fast_path = true;
+                    return ScheduleDecision::Blocked;
+                }
             }
         }
 
-        // Decision: Do NOT wait. Use the candidate path x_s.
         self.waiting_for_fast_path = false;
-        Some(x_s.path_id)
+        ScheduleDecision::Use(x_s.path_id())
     }
 }
 

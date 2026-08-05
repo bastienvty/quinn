@@ -1,5 +1,5 @@
-use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::PathId;
+use super::{PacketScheduler, PacketSchedulerFactory, PathsView, ScheduleDecision};
+use crate::{Instant, PathId};
 use std::sync::Arc;
 
 /// A packet scheduler that cycles through ready paths in round-robin fashion.
@@ -14,17 +14,26 @@ pub struct RoundRobinScheduler {
 }
 
 impl PacketScheduler for RoundRobinScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
-        let ready = || paths.iter().filter(|p| p.is_ready);
+    fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision {
+        let ready = || {
+            view.iter()
+                .filter(|p| p.is_sendable(now))
+                .map(|p| p.path_id())
+        };
         let next = match self.last_path_id {
             Some(last) => ready()
-                .filter(|p| p.path_id > last)
-                .min_by_key(|p| p.path_id)
-                .or_else(|| ready().min_by_key(|p| p.path_id)),
-            None => ready().min_by_key(|p| p.path_id),
-        }?;
-        self.last_path_id = Some(next.path_id);
-        Some(next.path_id)
+                .filter(|id| *id > last)
+                .min()
+                .or_else(|| ready().min()),
+            None => ready().min(),
+        };
+        match next {
+            Some(id) => {
+                self.last_path_id = Some(id);
+                ScheduleDecision::Use(id)
+            }
+            None => ScheduleDecision::NoPath,
+        }
     }
 }
 

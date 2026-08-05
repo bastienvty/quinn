@@ -1,5 +1,5 @@
-use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::PathId;
+use super::{PacketScheduler, PacketSchedulerFactory, PathsView, ScheduleDecision};
+use crate::Instant;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::sync::Arc;
 
@@ -38,13 +38,21 @@ impl RandomScheduler {
 }
 
 impl PacketScheduler for RandomScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
-        let ready: Vec<_> = paths.iter().filter(|p| p.is_ready).collect();
-        if ready.is_empty() {
-            return None;
+    fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision {
+        let ready_count = view.iter().filter(|p| p.is_sendable(now)).count();
+
+        if ready_count == 0 {
+            return ScheduleDecision::NoPath;
         }
-        let index = self.rng.random_range(0..ready.len());
-        Some(ready[index].path_id)
+
+        let index = self.rng.random_range(0..ready_count);
+        let path = view
+            .iter()
+            .filter(|p| p.is_sendable(now))
+            .nth(index)
+            .expect("ready paths are stable during scheduling");
+
+        ScheduleDecision::Use(path.path_id())
     }
 }
 

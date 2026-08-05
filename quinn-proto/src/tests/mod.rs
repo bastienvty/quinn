@@ -3751,3 +3751,109 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+#[test]
+fn ack_only_datagram_sent_while_congestion_blocked() {
+    let _guard = subscribe();
+
+    use std::any::Any;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Congestion controller whose window can be clamped externally mid-test
+    #[derive(Clone)]
+    struct SharedWindow(Arc<AtomicU64>);
+    impl crate::congestion::Controller for SharedWindow {
+        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+        fn window(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn clone_box(&self) -> Box<dyn crate::congestion::Controller> {
+            Box::new(self.clone())
+        }
+        fn initial_window(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    struct SharedWindowFactory(Arc<AtomicU64>);
+    impl crate::congestion::ControllerFactory for SharedWindowFactory {
+        fn build(
+            self: Arc<Self>,
+            _now: Instant,
+            _current_mtu: u16,
+        ) -> Box<dyn crate::congestion::Controller> {
+            Box::new(SharedWindow(self.0.clone()))
+        }
+    }
+
+    let window = Arc::new(AtomicU64::new(1024 * 1024));
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(SharedWindowFactory(window.clone())));
+    let client = ClientConfig {
+        transport: Arc::new(transport),
+        ..client_config()
+    };
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect_with(client);
+    pair.drive();
+
+    // Clamp the client's cwnd below one segment: every ack-eliciting datagram
+    // is now blocked by congestion control.
+    window.store(100, Ordering::Relaxed);
+
+    // Give the client a persistent send backlog so `can_send.other` stays true
+    // for the whole test: the ACK-only exemption in `path_congestion_check` is
+    // unreachable and only the fallback can emit ACKs.
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[0xAB; 64 * 1024])
+        .unwrap();
+    pair.drive();
+
+    let client_stats_before = pair
+        .client_conn_mut(client_ch)
+        .path(PATH_ID)
+        .unwrap()
+        .stats();
+    let server_stats_before = pair
+        .server_conn_mut(server_ch)
+        .path(PATH_ID)
+        .unwrap()
+        .stats();
+
+    // Server sends data the client must acknowledge
+    let s2 = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s2)
+        .write(&[0xCD; 32 * 1024])
+        .unwrap();
+    pair.drive();
+
+    let client_stats_after = pair
+        .client_conn_mut(client_ch)
+        .path(PATH_ID)
+        .unwrap()
+        .stats();
+    let server_stats_after = pair
+        .server_conn_mut(server_ch)
+        .path(PATH_ID)
+        .unwrap()
+        .stats();
+
+    // The client stayed congestion-blocked: none of its queued stream data flowed
+    assert_eq!(
+        client_stats_after.frame_tx.stream, client_stats_before.frame_tx.stream,
+        "client must remain congestion-blocked for stream data"
+    );
+    // Yet its ACKs for the server's data were delivered via ACK-only datagrams
+    let acks_received = (server_stats_after.frame_rx.acks + server_stats_after.frame_rx.path_acks)
+        - (server_stats_before.frame_rx.acks + server_stats_before.frame_rx.path_acks);
+    assert!(
+        acks_received > 0,
+        "server should have received ACKs from the congestion-blocked client"
+    );
+}

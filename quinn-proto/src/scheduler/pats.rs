@@ -1,5 +1,5 @@
-use super::{PacketScheduler, PacketSchedulerFactory, SchedulerPathInfo};
-use crate::PathId;
+use super::{PacketScheduler, PacketSchedulerFactory, PathsView, ScheduleDecision};
+use crate::Instant;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,56 +14,23 @@ use std::time::Duration;
 pub struct PatsScheduler;
 
 impl PacketScheduler for PatsScheduler {
-    fn schedule(&mut self, paths: &[SchedulerPathInfo]) -> Option<PathId> {
-        if paths.is_empty() {
-            return None;
-        }
-
-        let mut best_path_id = None;
-        let mut min_pat = Duration::MAX;
-        let mut best_path_is_ready = false;
-
-        for path in paths {
-            let transmission_time = path.rtt.get() / 2;
-
-            // Formula 1: Calculate Sendable (Space available in window)
-            // saturating_sub ensures we don't panic if in_flight > cwnd (transient state)
-            let packet_sendable = path.cwnd.saturating_sub(path.in_flight);
-
-            // Estimate size of the current packet (e.g., MTU)
+    fn schedule(&mut self, view: &PathsView<'_>, now: Instant) -> ScheduleDecision {
+        // Predicted arrival time: transmission time (RTT/2) plus the wait for the
+        // congestion window when a packet does not currently fit.
+        let best = view.iter().min_by_key(|path| {
+            let rtt = path.rtt().get();
             // TODO(@bastienvty): be careful if batching/GSO is used
-            let packet_unsent = path.mtu;
+            let fits = path.cwnd().saturating_sub(path.bytes_in_flight()) >= u64::from(path.mtu());
+            let t_wait = if fits { Duration::ZERO } else { rtt };
+            t_wait + rtt / 2
+        });
 
-            // Formula 2 & 3: Calculate T_wait
-            let t_wait = if packet_sendable >= packet_unsent {
-                // We have space for this packet
-                Duration::ZERO
-            } else {
-                // No space, we must wait for at least 1 RTT to clear 1 MSS worth of space
-                // ceil((Unsent - Sendable) / CWND) * RTT) -> roughly 1 RTT
-                path.rtt.get()
-            };
-
-            // "Formula 4: PAT = T_wait + RTT/2"
-            let pat = t_wait + transmission_time;
-
-            if pat < min_pat {
-                min_pat = pat;
-                best_path_id = Some(path.path_id);
-                best_path_is_ready = path.is_ready;
-            }
+        match best {
+            // The earliest-arrival path is sendable: use it
+            Some(path) if path.is_sendable(now) => ScheduleDecision::Use(path.path_id()),
+            // The earliest-arrival path can't send yet, or there is none
+            _ => ScheduleDecision::NoPath,
         }
-
-        // If the path with the earliest arrival time is currently ready, schedule on it.
-        // If it is not ready (e.g. a fast path that is full), we return None to wait for it,
-        // rather than sending on a slower path with a later arrival time.
-        if let Some(id) = best_path_id {
-            if best_path_is_ready {
-                return Some(id);
-            }
-        }
-
-        None
     }
 }
 

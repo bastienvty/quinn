@@ -86,6 +86,9 @@ pub trait Controller: Send + Sync {
     /// Returns Self for use in down-casting to extract implementation details
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
 
+    /// Reference to this controller as [`Any`] for downcasting to the concrete type
+    fn as_any(&self) -> &dyn Any;
+
     /// Returns true if the controller is handling pacing too
     fn handle_pacing(&self) -> bool {
         false
@@ -98,6 +101,25 @@ pub trait Controller: Send + Sync {
     #[allow(unused_variables)]
     fn pacing_delay(
         &mut self,
+        smoothed_rtt: Duration,
+        bytes_to_send: u64,
+        mtu: u16,
+        now: Instant,
+    ) -> Option<Instant> {
+        None
+    }
+
+    /// Earliest time this controller's pacer would release `bytes_to_send`
+    ///
+    /// Read-only counterpart of [`Self::pacing_delay`]. Controllers that return
+    /// `true` from [`Self::handle_pacing`] must implement this alongside
+    /// `pacing_delay`, sharing the same math, so schedulers can observe pacing
+    /// admission without consuming pacer state. Leaving the default makes the
+    /// path look always-admittable to schedulers. `None` means no pacing delay
+    /// applies.
+    #[allow(unused_variables)]
+    fn pacing_ready_at(
+        &self,
         smoothed_rtt: Duration,
         bytes_to_send: u64,
         mtu: u16,
