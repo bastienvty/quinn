@@ -201,18 +201,18 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     {
         let version = conn.version;
         // Initiate key update if we're approaching the confidentiality limit
-        let sent_with_keys = conn.spaces[epoch].sent_with_keys;
+        let sent_with_keys = conn.crypto.spaces[epoch].sent_with_keys;
         if epoch == Epoch::Data {
-            if sent_with_keys >= conn.key_phase_size {
+            if sent_with_keys >= conn.crypto.key_phase_size {
                 debug!("routine key update due to phase exhaustion");
                 conn.force_key_update();
             }
         } else {
-            let confidentiality_limit = conn.spaces[epoch]
-                .crypto
+            let confidentiality_limit = conn.crypto.spaces[epoch]
+                .keys
                 .as_ref()
                 .map_or_else(
-                    || &conn.zero_rtt_crypto.as_ref().unwrap().packet,
+                    || &conn.crypto.zero_rtt_crypto.as_ref().unwrap().packet,
                     |keys| &keys.packet.local,
                 )
                 .confidentiality_limit();
@@ -236,7 +236,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             }
         }
 
-        let space = &mut conn.spaces[epoch];
+        let space = &mut conn.crypto.spaces[epoch];
         space.sent_with_keys += 1;
         let pns = conn.paths.get_mut(path_id)?.pns_mut(epoch);
         let exact_number = match epoch {
@@ -248,7 +248,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         let number = PacketNumber::new(exact_number, pns.largest_acked_packet.unwrap_or(0));
         let header = match epoch {
-            Epoch::Data if space.crypto.is_some() => Header::Short {
+            Epoch::Data if space.keys.is_some() => Header::Short {
                 dst_cid,
                 number,
                 spin: if conn.spin_enabled {
@@ -256,7 +256,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 } else {
                     conn.rng.random()
                 },
-                key_phase: conn.key_phase,
+                key_phase: conn.crypto.key_phase,
             },
             Epoch::Data => Header::Long {
                 ty: LongType::ZeroRtt,
@@ -288,13 +288,13 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             buf.as_mut_slice()[partial_encode.start] ^= FIXED_BIT;
         }
 
-        let (sample_size, tag_len) = if let Some(ref crypto) = space.crypto {
+        let (sample_size, tag_len) = if let Some(ref crypto) = space.keys {
             (
                 crypto.header.local.sample_size(),
                 crypto.packet.local.tag_len(),
             )
         } else if epoch == Epoch::Data {
-            let zero_rtt = conn.zero_rtt_crypto.as_ref().unwrap();
+            let zero_rtt = conn.crypto.zero_rtt_crypto.as_ref().unwrap();
             (zero_rtt.header.sample_size(), zero_rtt.packet.tag_len())
         } else {
             unreachable!();
@@ -492,11 +492,11 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             self.buf.put_bytes(0, padding);
         }
 
-        let space = &conn.spaces[self.epoch];
-        let (header_crypto, packet_crypto) = if let Some(ref crypto) = space.crypto {
+        let space = &conn.crypto.spaces[self.epoch];
+        let (header_crypto, packet_crypto) = if let Some(ref crypto) = space.keys {
             (&*crypto.header.local, &*crypto.packet.local)
         } else if self.epoch == Epoch::Data {
-            let zero_rtt = conn.zero_rtt_crypto.as_ref().unwrap();
+            let zero_rtt = conn.crypto.zero_rtt_crypto.as_ref().unwrap();
             (&*zero_rtt.header, &*zero_rtt.packet)
         } else {
             unreachable!("tried to send {:?} packet without keys", self.epoch);
@@ -524,7 +524,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             self.exact_number,
             packet_len,
             self.epoch,
-            self.epoch == Epoch::Data && conn.spaces[Epoch::Data].crypto.is_none(),
+            self.epoch == Epoch::Data && conn.crypto.spaces[Epoch::Data].keys.is_none(),
             now,
             conn.orig_rem_cid,
         );

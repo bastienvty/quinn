@@ -244,7 +244,8 @@ impl<'a> Transmitter<'a> {
             let can_send = self.space_can_send(epoch, path_id, max_packet_size, false);
             let path_should_send = {
                 let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
-                !can_send.is_empty() || self.conn.spaces[epoch].crypto.is_some() && needs_loss_probe
+                !can_send.is_empty()
+                    || self.conn.crypto.spaces[epoch].keys.is_some() && needs_loss_probe
             };
 
             if !path_should_send {
@@ -291,7 +292,7 @@ impl<'a> Transmitter<'a> {
             // From here on, we've determined that a packet will definitely be sent.
             //
 
-            if self.conn.spaces[Epoch::Initial].crypto.is_some()
+            if self.conn.crypto.spaces[Epoch::Initial].keys.is_some()
                 && epoch == Epoch::Handshake
                 && self.conn.side.is_client()
             {
@@ -491,7 +492,8 @@ impl<'a> Transmitter<'a> {
                     !can_send.is_empty()
                 };
                 let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
-                self.conn.spaces[epoch].crypto.is_some() && path_should_send || needs_loss_probe
+                self.conn.crypto.spaces[epoch].keys.is_some() && path_should_send
+                    || needs_loss_probe
             };
 
             let send_blocked = if path_should_send {
@@ -558,7 +560,7 @@ impl<'a> Transmitter<'a> {
                     }
                 }
                 // Nothing (more) to do on this path
-                if self.conn.spaces[epoch].crypto.is_some() {
+                if self.conn.crypto.spaces[epoch].keys.is_some() {
                     trace!(?epoch, %path_id, "nothing to send");
                 }
                 break;
@@ -572,7 +574,7 @@ impl<'a> Transmitter<'a> {
             // From here on, we've determined that a packet will definitely be sent.
             //
 
-            if let Some(ref mut prev) = self.conn.prev_crypto {
+            if let Some(ref mut prev) = self.conn.crypto.prev_crypto {
                 prev.update_unacked = false;
             }
 
@@ -765,7 +767,7 @@ impl<'a> Transmitter<'a> {
         // in the worst possible case scenario (where we send a CONNECTION_CLOSE in Initial, Handshake and 1-RTT),
         // we will only send 3 packets, which is well below typical MTU sizes. Even with potential ACK frames.
         for epoch in Epoch::iter() {
-            if self.conn.spaces[epoch].crypto.is_none() {
+            if self.conn.crypto.spaces[epoch].keys.is_none() {
                 continue;
             }
 
@@ -1119,7 +1121,7 @@ impl<'a> Transmitter<'a> {
             unreachable!("path must be active to populate packet");
         };
         let space = &mut self.conn.spaces[epoch];
-        let is_0rtt = epoch == Epoch::Data && space.crypto.is_none();
+        let is_0rtt = epoch == Epoch::Data && self.conn.crypto.spaces[epoch].keys.is_none();
         pns.pending_acks.maybe_ack_non_eliciting();
 
         // HANDSHAKE_DONE
@@ -1468,7 +1470,7 @@ impl<'a> Transmitter<'a> {
 
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(
-            self.conn.spaces[epoch].crypto.is_some(),
+            self.conn.crypto.spaces[epoch].keys.is_some(),
             "tried to send ACK in 0-RTT"
         );
         let ecn = path.receiving_ecn.then_some(&pns.ecn_counters);
@@ -1678,9 +1680,9 @@ impl<'a> Transmitter<'a> {
         let frame_space_1rtt =
             packet_size.saturating_sub(self.conn.predict_1rtt_overhead(Some((pn, path_id))));
 
-        if self.conn.spaces[epoch].crypto.is_none()
+        if self.conn.crypto.spaces[epoch].keys.is_none()
             && (epoch != Epoch::Data
-                || self.conn.zero_rtt_crypto.is_none()
+                || self.conn.crypto.zero_rtt_crypto.is_none()
                 || self.conn.side.is_server())
         {
             // No keys available for this epoch

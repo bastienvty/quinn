@@ -12,25 +12,15 @@ use std::{
 };
 use tracing::trace;
 
-use super::assembler::Assembler;
 use crate::connection::delivery_rate;
 use crate::{
     Dir, Duration, Instant, SocketAddr, StreamId, TransportError, TransportErrorCode, VarInt,
-    connection::StreamsState, crypto::Keys, frame, packet::Epoch, range_set::ArrayRangeSet,
-    shared::IssuedCid,
+    connection::StreamsState, frame, packet::Epoch, range_set::ArrayRangeSet, shared::IssuedCid,
 };
 
 use super::paths::PathId;
 
 pub(super) struct PacketSpace {
-    pub(super) crypto: Option<Keys>,
-    /// Incoming cryptographic handshake stream
-    pub(super) crypto_stream: Assembler,
-    /// Current offset of outgoing cryptographic handshake stream
-    pub(super) crypto_offset: u64,
-    /// Number of packets sent in the current key phase
-    pub(super) sent_with_keys: u64,
-
     /// Data to send
     pub(super) pending: Retransmits,
 }
@@ -38,11 +28,6 @@ pub(super) struct PacketSpace {
 impl PacketSpace {
     pub(super) fn new() -> Self {
         Self {
-            crypto: None,
-            crypto_stream: Assembler::new(),
-            crypto_offset: 0,
-            sent_with_keys: 0,
-
             pending: Retransmits::default(),
         }
     }

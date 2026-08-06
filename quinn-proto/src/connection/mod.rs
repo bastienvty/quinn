@@ -16,7 +16,7 @@ use crate::{
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     config::{PathConfig, ServerConfig, TransportConfig},
-    crypto::{self, KeyPair, Keys, PacketKey},
+    crypto::{self, Keys},
     frame::{
         self, Ack, ApplicationClose, Close, ConnectionClose, Crypto, FrameStruct, MaybeFrame,
         PathStatus,
@@ -58,7 +58,7 @@ mod mtud;
 mod pacing;
 
 mod packet_crypto;
-use packet_crypto::{PrevCrypto, ZeroRttCrypto};
+use packet_crypto::{CryptoState, PrevCrypto};
 
 mod paths;
 use paths::{AbandonedPaths, PathData, PathDataState, PathMap, PathSpace, PathState};
@@ -158,7 +158,7 @@ pub struct Connection {
     endpoint_config: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
     rng: StdRng,
-    crypto: Box<dyn crypto::Session>,
+    crypto: CryptoState,
     /// The CID we initially chose, for use during the handshake
     handshake_cid: ConnectionId,
     /// The CID the peer initially chose, for use during the handshake
@@ -168,13 +168,6 @@ pub struct Connection {
     allow_mtud: bool,
     state: State,
     side: ConnectionSide,
-    /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
-    zero_rtt_enabled: bool,
-    /// Set if 0-RTT is supported, then cleared when no longer needed.
-    zero_rtt_crypto: Option<ZeroRttCrypto>,
-    key_phase: bool,
-    /// How many packets are in the current key phase. Used only for `Data` space.
-    key_phase_size: u64,
     /// Transport parameters set by the peer
     peer_params: TransportParameters,
     /// Source ConnectionId of the first packet received from the peer
@@ -194,14 +187,6 @@ pub struct Connection {
     spaces: [PacketSpace; 3],
     /// Highest usable epoch
     highest_epoch: Epoch,
-    /// 1-RTT keys used prior to a key update
-    prev_crypto: Option<PrevCrypto>,
-    /// 1-RTT keys to be used for the next key update
-    ///
-    /// These are generated in advance to prevent timing attacks and/or DoS by third-party attackers
-    /// spoofing key updates.
-    next_crypto: Option<KeyPair<Box<dyn PacketKey>>>,
-    accepted_0rtt: bool,
     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
     permit_idle_reset: bool,
     /// Negotiated idle timeout
@@ -293,10 +278,7 @@ impl Connection {
             config.path_config.clone(),
             initial_path_id,
         );
-        let initial_space = PacketSpace {
-            crypto: Some(crypto.initial_keys(&init_cid, side)),
-            ..PacketSpace::new()
-        };
+        let crypto = CryptoState::new(crypto, init_cid, side, &mut rng);
         #[cfg(test)]
         let path_space = match config.deterministic_packet_numbers {
             false => PathSpace::new(now, Epoch::Initial, &mut rng),
@@ -323,16 +305,6 @@ impl Connection {
             allow_mtud,
             state,
             side: connection_side,
-            zero_rtt_enabled: false,
-            zero_rtt_crypto: None,
-            key_phase: false,
-            // A small initial key phase size ensures peers that don't handle key updates correctly
-            // fail sooner rather than later. It's okay for both peers to do this, as the first one
-            // to perform an update will reset the other's key phase size in `update_keys`, and a
-            // simultaneous key update by both is just like a regular key update with a really fast
-            // response. Inspired by quic-go's similar behavior of performing the first key update
-            // at the 100th short-header packet.
-            key_phase_size: rng.random_range(10..1000),
             peer_params: TransportParameters::default(),
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
@@ -341,11 +313,8 @@ impl Connection {
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
             spin: false,
-            spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
+            spaces: [PacketSpace::new(), PacketSpace::new(), PacketSpace::new()],
             highest_epoch: Epoch::Initial,
-            prev_crypto: None,
-            next_crypto: None,
-            accepted_0rtt: false,
             permit_idle_reset: true,
             idle_timeout: match config.max_idle_timeout {
                 None | Some(VarInt(0)) => None,
@@ -646,8 +615,8 @@ impl Connection {
             StateType::Closed | StateType::Draining | StateType::Drained => TransmitPhase::Closing,
             StateType::Handshake => TransmitPhase::Handshake,
             StateType::Established
-                if self.spaces[Epoch::Initial].crypto.is_some()
-                    || self.spaces[Epoch::Handshake].crypto.is_some() =>
+                if self.crypto.spaces[Epoch::Initial].keys.is_some()
+                    || self.crypto.spaces[Epoch::Handshake].keys.is_some() =>
             {
                 TransmitPhase::Handshake
             }
@@ -786,8 +755,7 @@ impl Connection {
                         self.kill(ConnectionError::TimedOut);
                     }
                     ConnTimer::KeyDiscard => {
-                        self.zero_rtt_crypto = None;
-                        self.prev_crypto = None;
+                        self.crypto.discard_temporary_keys();
                     }
                     ConnTimer::KeepAlive => {
                         // A keep-alive only keeps the connection alive if it can actually leave on
@@ -1086,7 +1054,7 @@ impl Connection {
             debug!("ignoring forced key update in illegal state");
             return;
         }
-        if self.prev_crypto.is_some() {
+        if self.crypto.prev_crypto.is_some() {
             // We already just updated, or are currently updating, the keys. Concurrent key updates
             // are illegal.
             debug!("ignoring redundant forced key update");
@@ -1104,7 +1072,7 @@ impl Connection {
 
     /// Get a session reference
     pub fn crypto_session(&self) -> &dyn crypto::Session {
-        &*self.crypto
+        self.crypto.session.as_ref()
     }
 
     /// Whether the connection is in the process of being established
@@ -1138,12 +1106,12 @@ impl Connection {
     ///
     /// The value is meaningless until after the handshake completes.
     pub fn accepted_0rtt(&self) -> bool {
-        self.accepted_0rtt
+        self.crypto.accepted_0rtt
     }
 
     /// Whether 0-RTT is/was possible during the handshake
     pub fn has_0rtt(&self) -> bool {
-        self.zero_rtt_enabled
+        self.crypto.zero_rtt_enabled
     }
 
     /// Whether there are any pending retransmits
@@ -1197,7 +1165,7 @@ impl Connection {
     ) -> Result<PathId, PathError> {
         if !self.multipath_negotiated() {
             return Err(PathError::MultipathNotNegotiated);
-        } else if !self.multipath_enabled() || self.spaces[Epoch::Handshake].crypto.is_some() {
+        } else if !self.multipath_enabled() || self.crypto.spaces[Epoch::Handshake].keys.is_some() {
             return Err(PathError::HandshakeUnconfirmed);
         } else if self.side.is_server() {
             return Err(PathError::ServerNotAllowed);
@@ -1780,10 +1748,11 @@ impl Connection {
     }
 
     fn set_key_discard_timer(&mut self, now: Instant, epoch: Epoch) {
-        let start = if self.zero_rtt_crypto.is_some() {
+        let start = if self.crypto.zero_rtt_crypto.is_some() {
             now
         } else {
-            self.prev_crypto
+            self.crypto
+                .prev_crypto
                 .as_ref()
                 .expect("no previous keys")
                 .end_packet
@@ -2186,8 +2155,8 @@ impl Connection {
                 .get(path_id)
                 .map(|p| p.pns(Epoch::Data))
                 .map_or(false, |pns| pns.largest_acked_packet.is_some())
-            || (self.spaces[Epoch::Data].crypto.is_some()
-                && self.spaces[Epoch::Handshake].crypto.is_none())
+            || (self.crypto.spaces[Epoch::Data].keys.is_some()
+                && self.crypto.spaces[Epoch::Handshake].keys.is_none())
     }
 
     /// Resets the the [`BaseTimer::LossDetection`] timer to the next instant it may be needed
@@ -2355,11 +2324,11 @@ impl Connection {
             None => return,
         };
         if self.side.is_server() {
-            if self.spaces[Epoch::Initial].crypto.is_some() && epoch == Epoch::Handshake {
+            if self.crypto.spaces[Epoch::Initial].keys.is_some() && epoch == Epoch::Handshake {
                 // A server stops sending and processing Initial packets when it receives its first Handshake packet.
                 self.discard_space(now, Epoch::Initial);
             }
-            if self.zero_rtt_crypto.is_some() && is_1rtt {
+            if self.crypto.zero_rtt_crypto.is_some() && is_1rtt {
                 // Discard 0-RTT keys soon after receiving a 1-RTT packet
                 self.set_key_discard_timer(now, epoch)
             }
@@ -2536,12 +2505,12 @@ impl Connection {
     }
 
     fn init_0rtt(&mut self) {
-        let (header, packet) = match self.crypto.early_crypto() {
+        let (header, packet) = match self.crypto.session.early_crypto() {
             Some(x) => x,
             None => return,
         };
         if self.side.is_client() {
-            match self.crypto.transport_parameters() {
+            match self.crypto.session.transport_parameters() {
                 Ok(params) => {
                     let params = params
                         .expect("crypto layer didn't supply transport parameters with ticket");
@@ -2567,8 +2536,7 @@ impl Connection {
             }
         }
         trace!("0-RTT enabled");
-        self.zero_rtt_enabled = true;
-        self.zero_rtt_crypto = Some(ZeroRttCrypto { header, packet });
+        self.crypto.enable_zero_rtt(header, packet);
     }
 
     fn read_crypto(
@@ -2592,7 +2560,7 @@ impl Connection {
         debug_assert!(epoch <= expected, "received out-of-order CRYPTO data");
 
         let end = crypto.offset + crypto.data.len() as u64;
-        if epoch < expected && end > self.spaces[epoch].crypto_stream.bytes_read() {
+        if epoch < expected && end > self.crypto.spaces[epoch].crypto_stream.bytes_read() {
             warn!(
                 "received new {:?} CRYPTO data when expecting {:?}",
                 epoch, expected
@@ -2602,7 +2570,7 @@ impl Connection {
             ));
         }
 
-        let space = &mut self.spaces[epoch];
+        let space = &mut self.crypto.spaces[epoch];
         let max = end.saturating_sub(space.crypto_stream.bytes_read());
         if max > self.config.crypto_buffer_size as u64 {
             return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
@@ -2613,7 +2581,7 @@ impl Connection {
             .insert(crypto.offset, crypto.data.clone(), payload_len);
         while let Some(chunk) = space.crypto_stream.read(usize::MAX, true) {
             trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
-            if self.crypto.read_handshake(&chunk.bytes)? {
+            if self.crypto.session.read_handshake(&chunk.bytes)? {
                 self.events.push_back(Event::HandshakeDataReady);
             }
         }
@@ -2625,7 +2593,7 @@ impl Connection {
         loop {
             let epoch = self.highest_epoch;
             let mut outgoing = Vec::new();
-            if let Some(crypto) = self.crypto.write_handshake(&mut outgoing) {
+            if let Some(crypto) = self.crypto.session.write_handshake(&mut outgoing) {
                 match epoch {
                     Epoch::Initial => {
                         self.upgrade_crypto(Epoch::Handshake, crypto);
@@ -2644,14 +2612,14 @@ impl Connection {
                     continue;
                 }
             }
-            let offset = self.spaces[epoch].crypto_offset;
+            let offset = self.crypto.spaces[epoch].crypto_offset;
             let outgoing = Bytes::from(outgoing);
             if let Some(state) = self.state.as_handshake_mut() {
                 if epoch == Epoch::Initial && offset == 0 && self.side.is_client() {
                     state.client_hello = Some(outgoing.clone());
                 }
             }
-            self.spaces[epoch].crypto_offset += outgoing.len() as u64;
+            self.crypto.spaces[epoch].crypto_offset += outgoing.len() as u64;
             trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), epoch);
             self.spaces[epoch].pending.crypto.push_back(Crypto {
                 offset,
@@ -2663,25 +2631,26 @@ impl Connection {
     /// Switch to stronger cryptography during handshake
     fn upgrade_crypto(&mut self, epoch: Epoch, crypto: Keys) {
         debug_assert!(
-            self.spaces[epoch].crypto.is_none(),
+            self.crypto.spaces[epoch].keys.is_none(),
             "already reached epoch {epoch:?}"
         );
         trace!("{:?} keys ready", epoch);
         if epoch == Epoch::Data {
             // Precompute the first key update
-            self.next_crypto = Some(
+            self.crypto.next_crypto = Some(
                 self.crypto
+                    .session
                     .next_1rtt_keys()
                     .expect("handshake should be complete"),
             );
         }
 
-        self.spaces[epoch].crypto = Some(crypto);
+        self.crypto.spaces[epoch].keys = Some(crypto);
         debug_assert!(epoch as usize > self.highest_epoch as usize);
         self.highest_epoch = epoch;
         if epoch == Epoch::Data && self.side.is_client() {
             // Discard 0-RTT keys because 1-RTT keys are available.
-            self.zero_rtt_crypto = None;
+            self.crypto.zero_rtt_crypto = None;
         }
     }
 
@@ -2699,8 +2668,8 @@ impl Connection {
                 *token = Bytes::new();
             }
         }
-        let space = &mut self.spaces[epoch];
-        space.crypto = None;
+        let space = &mut self.crypto.spaces[epoch];
+        space.keys = None;
         // Only initial path is used for Initial and Handshake epochs
         let path_id = PathId::INITIAL;
         let path = self
@@ -2770,10 +2739,8 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
-        if let Some(decoded) = packet_crypto::unprotect_header(
+        if let Some(decoded) = self.crypto.unprotect_header(
             partial_decode,
-            &self.spaces,
-            self.zero_rtt_crypto.as_ref(),
             self.paths.get(path_id).and_then(|p| p.token()),
         ) {
             self.handle_packet(
@@ -2845,8 +2812,8 @@ impl Connection {
             Err(None) => {
                 trace!("failed to authenticate packet for path {}", path_id);
                 self.authentication_failures += 1;
-                let integrity_limit = self.spaces[self.highest_epoch]
-                    .crypto
+                let integrity_limit = self.crypto.spaces[self.highest_epoch]
+                    .keys
                     .as_ref()
                     .unwrap()
                     .packet
@@ -3040,7 +3007,7 @@ impl Connection {
 
                 if self.total_authed_packets > 1
                             || packet.payload.len() <= 16 // token + 16 byte tag
-                            || !self.crypto.is_valid_retry(
+                            || !self.crypto.session.is_valid_retry(
                                 // safe: Initial path is guaranteed to exist and have a remote CID
                                 &self.paths.get(path_id).unwrap().rem_cid.active().expect("retry packet must have remote CID"),
                                 &packet.header_data,
@@ -3080,21 +3047,25 @@ impl Connection {
                 };
 
                 self.discard_space(now, Epoch::Initial); // Make sure we clean up after any retransmitted Initials
-                self.spaces[Epoch::Initial] = {
-                    let mut space = PacketSpace::new();
-                    space.crypto = Some(self.crypto.initial_keys(&rem_cid, self.side.side()));
-                    space.crypto_offset = client_hello.len() as u64;
-
+                self.crypto.spaces[Epoch::Initial] = {
                     self.paths
                         .get_mut(path_id)
                         .unwrap()
                         .retry(now, &mut self.rng);
 
+                    let crypto_offset = client_hello.len() as u64;
+                    let mut space = PacketSpace::new();
                     space.pending.crypto.push_back(Crypto {
                         offset: 0,
                         data: client_hello,
                     });
-                    space
+                    self.spaces[Epoch::Initial] = space;
+
+                    packet_crypto::CryptoSpace {
+                        keys: Some(self.crypto.session.initial_keys(&rem_cid, self.side.side())),
+                        crypto_offset,
+                        ..Default::default()
+                    }
                 };
 
                 // Retransmit all 0-RTT data
@@ -3147,27 +3118,26 @@ impl Connection {
                     return Ok(());
                 }
 
-                if self.crypto.is_handshaking() {
+                if self.crypto.session.is_handshaking() {
                     trace!("handshake ongoing");
                     return Ok(());
                 }
 
                 if self.side.is_client() {
                     // Client-only because server params were set from the client's Initial
-                    let params =
-                        self.crypto
-                            .transport_parameters()?
-                            .ok_or_else(|| TransportError {
-                                code: TransportErrorCode::crypto(0x6d),
-                                frame: MaybeFrame::None,
-                                reason: "transport parameters missing".into(),
-                            })?;
+                    let params = self.crypto.session.transport_parameters()?.ok_or_else(|| {
+                        TransportError {
+                            code: TransportErrorCode::crypto(0x6d),
+                            frame: MaybeFrame::None,
+                            reason: "transport parameters missing".into(),
+                        }
+                    })?;
 
                     if self.has_0rtt() {
-                        if !self.crypto.early_data_accepted().unwrap() {
+                        if !self.crypto.session.early_data_accepted().unwrap() {
                             debug_assert!(self.side.is_client());
                             debug!("0-RTT rejected");
-                            self.accepted_0rtt = false;
+                            self.crypto.accepted_0rtt = false;
                             self.streams.zero_rtt_rejected();
 
                             // Discard already-queued frames
@@ -3189,7 +3159,7 @@ impl Connection {
                                     .remove_in_flight(&packet);
                             }
                         } else {
-                            self.accepted_0rtt = true;
+                            self.crypto.accepted_0rtt = true;
                             params.validate_resumption_from(&self.peer_params)?;
                         }
                     }
@@ -3255,14 +3225,13 @@ impl Connection {
                     && starting_space == Epoch::Initial
                     && self.highest_epoch != Epoch::Initial
                 {
-                    let params =
-                        self.crypto
-                            .transport_parameters()?
-                            .ok_or_else(|| TransportError {
-                                code: TransportErrorCode::crypto(0x6d),
-                                frame: MaybeFrame::None,
-                                reason: "transport parameters missing".into(),
-                            })?;
+                    let params = self.crypto.session.transport_parameters()?.ok_or_else(|| {
+                        TransportError {
+                            code: TransportErrorCode::crypto(0x6d),
+                            frame: MaybeFrame::None,
+                            reason: "transport parameters missing".into(),
+                        }
+                    })?;
                     self.handle_peer_params(params, loc_cid, rem_cid)?;
                     self.issue_first_cids(now);
                     self.init_0rtt();
@@ -3809,7 +3778,7 @@ impl Connection {
                             "client sent HANDSHAKE_DONE",
                         ));
                     }
-                    if self.spaces[Epoch::Handshake].crypto.is_some() {
+                    if self.crypto.spaces[Epoch::Handshake].keys.is_some() {
                         self.discard_space(now, Epoch::Handshake);
                     }
                 }
@@ -4343,14 +4312,9 @@ impl Connection {
             .get(path_id)
             .map(|p| p.pns(packet.header.epoch()).rx_packet)
             .unwrap_or_default();
-        let result = packet_crypto::decrypt_packet_body(
+        let result = self.crypto.decrypt_packet_body(
             packet,
-            &self.spaces,
             (self.multipath_enabled() && packet.header.epoch() == Epoch::Data).then_some(path_id),
-            self.zero_rtt_crypto.as_ref(),
-            self.key_phase,
-            self.prev_crypto.as_ref(),
-            self.next_crypto.as_ref(),
             rx_packet,
         )?;
 
@@ -4360,7 +4324,7 @@ impl Connection {
         };
 
         if result.outgoing_key_update_acked {
-            if let Some(prev) = self.prev_crypto.as_mut() {
+            if let Some(prev) = self.crypto.prev_crypto.as_mut() {
                 prev.end_packet = Some((result.number, now));
                 self.set_key_discard_timer(now, packet.header.epoch());
             }
@@ -4382,27 +4346,28 @@ impl Connection {
         // `prev_crypto`.
         let new = self
             .crypto
+            .session
             .next_1rtt_keys()
             .expect("only called for `Data` packets");
-        self.key_phase_size = new
+        self.crypto.key_phase_size = new
             .local
             .confidentiality_limit()
             .saturating_sub(KEY_UPDATE_MARGIN);
         let old = mem::replace(
-            &mut self.spaces[Epoch::Data]
-                .crypto
+            &mut self.crypto.spaces[Epoch::Data]
+                .keys
                 .as_mut()
                 .unwrap() // safe because update_keys() can only be triggered by short packets
                 .packet,
-            mem::replace(self.next_crypto.as_mut().unwrap(), new),
+            mem::replace(self.crypto.next_crypto.as_mut().unwrap(), new),
         );
-        self.spaces[Epoch::Data].sent_with_keys = 0;
-        self.prev_crypto = Some(PrevCrypto {
+        self.crypto.spaces[Epoch::Data].sent_with_keys = 0;
+        self.crypto.prev_crypto = Some(PrevCrypto {
             crypto: old,
             end_packet,
             update_unacked: remote,
         });
-        self.key_phase = !self.key_phase;
+        self.crypto.key_phase = !self.crypto.key_phase;
     }
 
     fn peer_supports_ack_frequency(&self) -> bool {
@@ -4443,10 +4408,8 @@ impl Connection {
             panic!("Packets should never be coalesced in tests");
         }
 
-        let decrypted_header = packet_crypto::unprotect_header(
+        let decrypted_header = self.crypto.unprotect_header(
             first_decode.clone(),
-            &self.spaces,
-            self.zero_rtt_crypto.as_ref(),
             self.paths.get(*path_id).and_then(|p| p.token()),
         )?;
 
@@ -4456,17 +4419,13 @@ impl Connection {
             .get(PathId(0))
             .map(|p| p.pns(packet.header.epoch()).rx_packet)
             .unwrap_or_default();
-        packet_crypto::decrypt_packet_body(
-            &mut packet,
-            &self.spaces,
-            self.multipath_enabled().then_some(*path_id),
-            self.zero_rtt_crypto.as_ref(),
-            self.key_phase,
-            self.prev_crypto.as_ref(),
-            self.next_crypto.as_ref(),
-            rx_packet,
-        )
-        .ok()?;
+        self.crypto
+            .decrypt_packet_body(
+                &mut packet,
+                self.multipath_enabled().then_some(*path_id),
+                rx_packet,
+            )
+            .ok()?;
 
         Some(packet.payload.to_vec())
     }
@@ -4653,9 +4612,9 @@ impl Connection {
     }
 
     fn tag_len_1rtt(&self) -> usize {
-        let key = match self.spaces[Epoch::Data].crypto.as_ref() {
+        let key = match self.crypto.spaces[Epoch::Data].keys.as_ref() {
             Some(crypto) => Some(&*crypto.packet.local),
-            None => self.zero_rtt_crypto.as_ref().map(|x| &*x.packet),
+            None => self.crypto.zero_rtt_crypto.as_ref().map(|x| &*x.packet),
         };
         // If neither Data nor 0-RTT keys are available, make a reasonable tag length guess. As of
         // this writing, all QUIC cipher suites use 16-byte tags. We could return `None` instead,
