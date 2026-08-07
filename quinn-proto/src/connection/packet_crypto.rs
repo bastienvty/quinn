@@ -6,7 +6,7 @@ use crate::ConnectionId;
 use crate::connection::PathId;
 use crate::connection::assembler::Assembler;
 use crate::crypto::{HeaderKey, KeyPair, Keys, PacketKey, Session};
-use crate::packet::{EncryptionLevel, Epoch, Packet, PartialDecode};
+use crate::packet::{EncryptionLevel, Packet, PartialDecode, Space};
 use crate::token::ResetToken;
 use crate::{Instant, Side};
 use crate::{RESET_TOKEN_SIZE, TransportError};
@@ -181,11 +181,11 @@ impl CryptoState {
             // Unprotected packets also don't have packet numbers
             return Ok(None);
         }
-        let epoch = packet.header.epoch();
+        let space = packet.header.space();
 
         // If multipath is disabled, we only support the initial path
         let id = path_id.unwrap_or(PathId::INITIAL);
-        if id != PathId::INITIAL && epoch != Epoch::Data {
+        if id != PathId::INITIAL && space != Space::Data {
             return Err(Some(TransportError::PROTOCOL_VIOLATION(
                 "Non-data packets must be sent on the initial path",
             )));
@@ -196,8 +196,8 @@ impl CryptoState {
         let mut crypto_update = false;
         let crypto = if packet.header.is_0rtt() {
             self.remote_crypto(EncryptionLevel::ZeroRtt).unwrap().1
-        } else if packet_key_phase == self.key_phase || epoch != Epoch::Data {
-            self.remote_crypto(epoch.into()).unwrap().1
+        } else if packet_key_phase == self.key_phase || space != Space::Data {
+            self.remote_crypto(space.into()).unwrap().1
         } else if let Some(prev) = self.prev_crypto.as_ref().filter(|crypto| {
             // If this packet comes prior to acknowledgment of the key update by the peer,
             // use the previous keys. Otherwise, this must be a remotely-initiated key update,
@@ -265,8 +265,8 @@ impl CryptoState {
     }
 
     /// Discard crypto keys
-    pub(super) fn discard_keys(&mut self, epoch: Epoch) {
-        self.spaces[epoch].keys = None;
+    pub(super) fn discard_keys(&mut self, space: Space) {
+        self.spaces[space].keys = None;
     }
 
     /// Whether the peer accepted 0-RTT data
@@ -298,13 +298,17 @@ impl CryptoState {
         self.zero_rtt.enabled
     }
 
+    /// The Key Phase bit to set on outgoing 1-RTT packets
+    ///
+    /// Starts at `false` and toggles on every [`Self::update_keys`], telling the peer which of
+    /// the two live 1-RTT key generations protects the packet.
     pub(super) fn key_phase(&self) -> bool {
         self.key_phase
     }
 
     /// Replace the Initial crypto state after a Retry
     pub(super) fn reset_initial(&mut self, rem_cid: &ConnectionId, side: Side, offset: u64) {
-        self.spaces[Epoch::Initial] = CryptoSpace {
+        self.spaces[Space::Initial] = CryptoSpace {
             keys: Some(self.session.initial_keys(rem_cid, side)),
             offset,
             ..Default::default()
@@ -312,8 +316,8 @@ impl CryptoState {
     }
 
     /// Get the integrity limit for the given space's local packet keys
-    pub(super) fn integrity_limit(&self, epoch: Epoch) -> Option<u64> {
-        let keys = self.spaces[epoch].keys.as_ref()?;
+    pub(super) fn integrity_limit(&self, space: Space) -> Option<u64> {
+        let keys = self.spaces[space].keys.as_ref()?;
         Some(keys.packet.local.integrity_limit())
     }
 
@@ -349,22 +353,22 @@ impl CryptoState {
 
     /// Get local (sending) crypto keys and the actual encryption level for a given space
     ///
-    /// This method takes a [`Epoch`] and resolves the encryption level automatically: for the
-    /// [`Epoch::Data`] space on the client side, it falls back to 0-RTT keys when 1-RTT keys
+    /// This method takes a [`Space`] and resolves the encryption level automatically: for the
+    /// [`Space::Data`] space on the client side, it falls back to 0-RTT keys when 1-RTT keys
     /// are not yet available. Resolving the appropriate encryption keys makes this method
     /// preferable to [`Self::local_crypto`] in general.
     ///
     /// Returns `None` if no keys are available.
     pub(super) fn encryption_keys(
         &self,
-        epoch: Epoch,
+        space: Space,
         side: Side,
     ) -> Option<(&dyn HeaderKey, &dyn PacketKey, EncryptionLevel)> {
-        let mut keys = self.spaces[epoch].keys.as_ref().map(Keys::local);
-        let mut level: EncryptionLevel = epoch.into();
+        let mut keys = self.spaces[space].keys.as_ref().map(Keys::local);
+        let mut level: EncryptionLevel = space.into();
 
         // Clients use 0-RTT keys if 1-RTT keys are not available. Servers never encrypt 0-RTT
-        if keys.is_none() && epoch == Epoch::Data && side.is_client() {
+        if keys.is_none() && space == Space::Data && side.is_client() {
             keys = self.zero_rtt.keys.as_ref().map(ZeroRttCrypto::keys);
             level = EncryptionLevel::ZeroRtt;
         }
@@ -391,14 +395,14 @@ impl CryptoState {
             .expect("only called for `Data` packets");
         let confidentiality_limit = new.local.confidentiality_limit();
         let old = mem::replace(
-            &mut self.spaces[Epoch::Data]
+            &mut self.spaces[Space::Data]
                 .keys
                 .as_mut()
                 .unwrap() // safe because update_keys() can only be triggered by short packets
                 .packet,
             mem::replace(self.next_crypto.as_mut().unwrap(), new),
         );
-        self.spaces[Epoch::Data].sent_with_keys = 0;
+        self.spaces[Space::Data].sent_with_keys = 0;
         self.prev_crypto = Some(PrevCrypto {
             keys: old,
             end_packet,
@@ -409,13 +413,13 @@ impl CryptoState {
     }
 
     /// Switch to stronger cryptography during handshake
-    pub(super) fn upgrade_keys(&mut self, epoch: Epoch, crypto: Keys) {
+    pub(super) fn upgrade_keys(&mut self, space: Space, crypto: Keys) {
         debug_assert!(
-            !self.has_keys(epoch.into()),
-            "already reached epoch {epoch:?}"
+            !self.has_keys(space.into()),
+            "already reached space {space:?}"
         );
-        trace!("{:?} keys ready", epoch);
-        if epoch == Epoch::Data {
+        trace!("{:?} keys ready", space);
+        if space == Space::Data {
             // Precompute the first key update
             self.next_crypto = Some(
                 self.session
@@ -423,7 +427,7 @@ impl CryptoState {
                     .expect("handshake should be complete"),
             );
         }
-        self.spaces[epoch].keys = Some(crypto);
+        self.spaces[space].keys = Some(crypto);
     }
 
     /// Number of packets that may still be sent before the AEAD confidentiality limit is reached

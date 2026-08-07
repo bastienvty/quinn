@@ -10,7 +10,7 @@ use tracing::trace;
 use crate::connection::delivery_rate;
 use crate::{
     Dir, Duration, Instant, SocketAddr, StreamId, TransportError, TransportErrorCode, VarInt,
-    connection::StreamsState, frame, packet::Epoch, range_set::ArrayRangeSet, shared::IssuedCid,
+    connection::StreamsState, frame, packet::Space, range_set::ArrayRangeSet, shared::IssuedCid,
 };
 
 use super::paths::PathId;
@@ -81,10 +81,10 @@ pub(super) struct PacketNumberSpace {
 }
 
 impl PacketNumberSpace {
-    pub(super) fn new(now: Instant, epoch: Epoch, rng: &mut (impl Rng + ?Sized)) -> Self {
-        let pn_filter = match epoch {
-            Epoch::Initial | Epoch::Handshake => None,
-            Epoch::Data => Some(PacketNumberFilter::new(rng)),
+    pub(super) fn new(now: Instant, space: Space, rng: &mut (impl Rng + ?Sized)) -> Self {
+        let pn_filter = match space {
+            Space::Initial | Space::Handshake => None,
+            Space::Data => Some(PacketNumberFilter::new(rng)),
         };
         Self {
             dedup: Dedup::new(),
@@ -113,10 +113,10 @@ impl PacketNumberSpace {
     }
 
     #[cfg(test)]
-    pub(super) fn new_deterministic(now: Instant, epoch: Epoch) -> Self {
-        let pn_filter = match epoch {
-            Epoch::Initial | Epoch::Handshake => None,
-            Epoch::Data => Some(PacketNumberFilter::disabled()),
+    pub(super) fn new_deterministic(now: Instant, space: Space) -> Self {
+        let pn_filter = match space {
+            Space::Initial | Space::Handshake => None,
+            Space::Data => Some(PacketNumberFilter::disabled()),
         };
         Self {
             dedup: Dedup::new(),

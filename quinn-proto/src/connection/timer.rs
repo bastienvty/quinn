@@ -365,7 +365,7 @@ impl TimerTable {
 /// A given key is present in **at most one** of `stack` or `heap` at any time; never
 /// both. [`Self::insert`] preserves this by draining any prior heap entry for the key
 /// before filling a freed stack slot, and by replacing in place when the key already
-/// lives on the stack. Callers rely on this to keep per-(path, epoch) timer state
+/// lives on the stack. Callers rely on this to keep per-(path, space) timer state
 /// coherent: seeing the key on one side is sufficient to know it is not on the other.
 ///
 /// Freed stack slots are reused by subsequent [`Self::insert`] calls, so holes from

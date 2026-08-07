@@ -17,8 +17,8 @@ use crate::{
     },
     frame::{ConnectionClose, EncodableFrame, MaybeFrame},
     packet::{
-        EncryptionLevel, Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber,
-        PartialEncode,
+        EncryptionLevel, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode,
+        Space,
     },
 };
 
@@ -135,19 +135,19 @@ impl<'a> DatagramBuilder<'a> {
         }
     }
 
-    /// Accumulate epoch-specific padding requirements before starting a packet.
-    pub(super) fn epoch_pad(
+    /// Accumulate space-specific padding requirements before starting a packet.
+    pub(super) fn space_pad(
         &mut self,
-        epoch: Epoch,
+        space: Space,
         path_id: PathId,
         ack_eliciting: bool,
         conn: &Connection,
     ) {
-        match epoch {
-            Epoch::Initial if conn.side.is_client() || ack_eliciting => {
+        match space {
+            Space::Initial if conn.side.is_client() || ack_eliciting => {
                 self.pad |= PadDatagram::ToMinMtu;
             }
-            Epoch::Data if conn.path_data(path_id).config.pad_to_mtu => {
+            Space::Data if conn.path_data(path_id).config.pad_to_mtu => {
                 self.pad |= PadDatagram::ToSegmentSize;
             }
             _ => {}
@@ -171,7 +171,7 @@ pub(super) enum DatagramKind {
 /// implements [`BufMut`] to write frames into the packet.
 pub(in crate::connection) struct PacketBuilder<'a, 'b> {
     buf: &'a mut TransmitBuf<'b>,
-    epoch: Epoch,
+    space: Space,
     level: EncryptionLevel,
     path_id: PathId,
     partial_encode: PartialEncode,
@@ -193,7 +193,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// violated.
     pub(super) fn new(
         now: Instant,
-        epoch: Epoch,
+        space: Space,
         path_id: PathId,
         dst_cid: ConnectionId,
         buf: &'a mut TransmitBuf<'b>,
@@ -207,7 +207,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         // Initiate key update if we're approaching the confidentiality limit
         let level = conn
             .crypto
-            .encryption_keys(epoch, conn.side.side())
+            .encryption_keys(space, conn.side.side())
             .expect("tried to build packet without encryption keys")
             .2;
         let budget = conn
@@ -244,16 +244,16 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         let (header_crypto, packet_crypto, level) = conn
             .crypto
-            .encryption_keys(epoch, conn.side.side())
+            .encryption_keys(space, conn.side.side())
             .expect("verified");
 
-        let pns = conn.paths.get_mut(path_id)?.pns_mut(epoch);
-        let exact_number = match epoch {
-            Epoch::Data => pns.allocate(&mut conn.rng),
+        let pns = conn.paths.get_mut(path_id)?.pns_mut(space);
+        let exact_number = match space {
+            Space::Data => pns.allocate(&mut conn.rng),
             _ => pns.get_tx_number(),
         };
 
-        let span = trace_span!("send", space = ?epoch, %path_id, pn = exact_number).entered();
+        let span = trace_span!("send", space = ?space, %path_id, pn = exact_number).entered();
 
         let number = PacketNumber::new(exact_number, pns.largest_acked_packet.unwrap_or(0));
         let header = match level {
@@ -316,7 +316,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         Some(Self {
             buf,
-            epoch,
+            space,
             level,
             path_id,
             partial_encode,
@@ -416,7 +416,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
-        let epoch = self.epoch;
+        let space = self.space;
         let path_id = self.path_id;
         let (size, padded, sent) = self.finish(conn, now);
 
@@ -432,7 +432,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         path.stats.sent_packets += 1;
         path.stats.sent_bytes += size as u64;
 
-        let (data, pns) = path.data_and_pns_mut(epoch);
+        let (data, pns) = path.data_and_pns_mut(space);
         let data = data.expect("packet built for non-active path");
         let in_flight = data.in_flight.bytes;
         let generation = data.generation();
@@ -468,7 +468,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                     conn.reset_path_idle_timeout(now, path_id);
                 }
                 if take(&mut conn.permit_idle_reset) {
-                    conn.reset_idle_timeout(now, epoch);
+                    conn.reset_idle_timeout(now, space);
                 }
             }
             conn.set_loss_detection_timer(now, path_id);
@@ -507,7 +507,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut self.buf.as_mut_slice()[encode_start..];
         self.partial_encode.finish(
-            (conn.multipath_enabled() && self.epoch == Epoch::Data).then_some(self.path_id),
+            (conn.multipath_enabled() && self.space == Space::Data).then_some(self.path_id),
             packet_buf,
             header_crypto,
             Some((self.exact_number, packet_crypto)),
@@ -520,7 +520,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         conn.config.qlog_sink.emit_packet_sent(
             self.exact_number,
             packet_len,
-            self.epoch,
+            self.space,
             self.level == EncryptionLevel::ZeroRtt,
             now,
             conn.orig_rem_cid,
@@ -582,7 +582,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         buf.start_new_datagram_with_size(capacity);
         Self {
             buf,
-            epoch: Epoch::Data,
+            space: Space::Data,
             level: EncryptionLevel::OneRtt,
             path_id: PathId::INITIAL,
             partial_encode: PartialEncode::no_header(),
@@ -632,7 +632,7 @@ impl std::ops::BitOr for PadDatagram {
     /// (path MTU) is guaranteed to be >= 1200 bytes (`MIN_INITIAL_SIZE`):
     /// - The `min_mtu` config is clamped to `INITIAL_MTU` (1200).
     /// - After GSO segment-size clipping (`TransmitBuf::new_datagram_inner`),
-    ///   `ToMinMtu` can only appear on the first datagram in a batch (Initial epoch),
+    ///   `ToMinMtu` can only appear on the first datagram in a batch (Initial space),
     ///   where segment size still equals the original MTU.
     fn bitor(self, rhs: Self) -> Self::Output {
         match (self, rhs) {

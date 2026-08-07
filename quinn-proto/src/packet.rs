@@ -398,19 +398,19 @@ impl Header {
         })
     }
 
-    pub(crate) fn epoch(&self) -> Epoch {
+    pub(crate) fn space(&self) -> Space {
         use Header::*;
         match *self {
-            Short { .. } => Epoch::Data,
+            Short { .. } => Space::Data,
             Long {
                 ty: LongType::ZeroRtt,
                 ..
-            } => Epoch::Data,
+            } => Space::Data,
             Long {
                 ty: LongType::Handshake,
                 ..
-            } => Epoch::Handshake,
-            _ => Epoch::Initial,
+            } => Space::Handshake,
+            _ => Space::Initial,
         }
     }
 
@@ -896,9 +896,17 @@ const SHORT_RESERVED_BITS: u8 = 0x18;
 const LONG_RESERVED_BITS: u8 = 0x0c;
 const KEY_PHASE_BIT: u8 = 0x04;
 
-/// Epochs of QUIC packets
+// TODO(@bastienvty): merge path id with space to gain place in methods that needs both
+// Initial and handshake only concern Path ID 0
+// enum SpaceId {
+//     Initial,
+//     Handshake,
+//     Data(PathId),
+// }
+
+/// Packet number spaces of QUIC packets
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum Epoch {
+pub enum Space {
     /// Unprotected packets, used to bootstrap the handshake
     Initial = 0,
     Handshake = 1,
@@ -906,14 +914,14 @@ pub enum Epoch {
     Data = 2,
 }
 
-impl Epoch {
+impl Space {
     pub fn iter() -> impl Iterator<Item = Self> {
         [Self::Initial, Self::Handshake, Self::Data].iter().cloned()
     }
 
     /// Returns the next higher packet space.
     ///
-    /// Keeps returning [`SpaceId::Data`] as the highest space.
+    /// Keeps returning [`Space::Data`] as the highest space.
     pub fn next(&self) -> Option<Self> {
         match self {
             Self::Initial => Some(Self::Handshake),
@@ -923,16 +931,16 @@ impl Epoch {
     }
 }
 
-impl<T> Index<Epoch> for [T; 3] {
+impl<T> Index<Space> for [T; 3] {
     type Output = T;
-    fn index(&self, epoch: Epoch) -> &T {
-        &self[epoch as usize]
+    fn index(&self, space: Space) -> &T {
+        &self[space as usize]
     }
 }
 
-impl<T> IndexMut<Epoch> for [T; 3] {
-    fn index_mut(&mut self, epoch: Epoch) -> &mut T {
-        &mut self[epoch as usize]
+impl<T> IndexMut<Space> for [T; 3] {
+    fn index_mut(&mut self, space: Space) -> &mut T {
+        &mut self[space as usize]
     }
 }
 
@@ -949,12 +957,12 @@ pub(crate) enum EncryptionLevel {
     OneRtt,
 }
 
-impl From<Epoch> for EncryptionLevel {
-    fn from(epoch: Epoch) -> Self {
-        match epoch {
-            Epoch::Initial => EncryptionLevel::Initial,
-            Epoch::Handshake => EncryptionLevel::Handshake,
-            Epoch::Data => EncryptionLevel::OneRtt,
+impl From<Space> for EncryptionLevel {
+    fn from(space: Space) -> Self {
+        match space {
+            Space::Initial => EncryptionLevel::Initial,
+            Space::Handshake => EncryptionLevel::Handshake,
+            Space::Data => EncryptionLevel::OneRtt,
         }
     }
 }

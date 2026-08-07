@@ -20,7 +20,7 @@ use tracing::warn;
 use crate::{
     ConnectionId, Instant,
     connection::{PathData, SentPacket},
-    packet::Epoch,
+    packet::Space,
 };
 
 /// Shareable handle to a single qlog output stream
@@ -87,7 +87,7 @@ impl QlogSink {
         pn: u64,
         info: &SentPacket,
         lost_send_time: Instant,
-        epoch: Epoch,
+        space: Space,
         now: Instant,
         orig_rem_cid: ConnectionId,
     ) {
@@ -100,7 +100,7 @@ impl QlogSink {
             let event = PacketLost {
                 header: Some(PacketHeader {
                     packet_number: Some(pn),
-                    packet_type: packet_type(epoch, false),
+                    packet_type: packet_type(space, false),
                     length: Some(info.size),
                     ..Default::default()
                 }),
@@ -119,7 +119,7 @@ impl QlogSink {
         &self,
         pn: u64,
         len: usize,
-        epoch: Epoch,
+        space: Space,
         is_0rtt: bool,
         now: Instant,
         orig_rem_cid: ConnectionId,
@@ -133,7 +133,7 @@ impl QlogSink {
             let event = PacketSent {
                 header: PacketHeader {
                     packet_number: Some(pn),
-                    packet_type: packet_type(epoch, is_0rtt),
+                    packet_type: packet_type(space, is_0rtt),
                     length: Some(len as u16),
                     ..Default::default()
                 },
@@ -147,7 +147,7 @@ impl QlogSink {
     pub(super) fn emit_packet_received(
         &self,
         pn: u64,
-        epoch: Epoch,
+        space: Space,
         is_0rtt: bool,
         now: Instant,
         orig_rem_cid: ConnectionId,
@@ -161,7 +161,7 @@ impl QlogSink {
             let event = PacketReceived {
                 header: PacketHeader {
                     packet_number: Some(pn),
-                    packet_type: packet_type(epoch, is_0rtt),
+                    packet_type: packet_type(space, is_0rtt),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -180,11 +180,11 @@ impl From<Option<QlogStream>> for QlogSink {
 }
 
 #[cfg(feature = "qlog")]
-fn packet_type(epoch: Epoch, is_0rtt: bool) -> PacketType {
-    match epoch {
-        Epoch::Initial => PacketType::Initial,
-        Epoch::Handshake => PacketType::Handshake,
-        Epoch::Data if is_0rtt => PacketType::ZeroRtt,
-        Epoch::Data => PacketType::OneRtt,
+fn packet_type(space: Space, is_0rtt: bool) -> PacketType {
+    match space {
+        Space::Initial => PacketType::Initial,
+        Space::Handshake => PacketType::Handshake,
+        Space::Data if is_0rtt => PacketType::ZeroRtt,
+        Space::Data => PacketType::OneRtt,
     }
 }
