@@ -178,6 +178,7 @@ impl CryptoState {
             return Ok(None);
         }
         let epoch = packet.header.epoch();
+
         // If multipath is disabled, we only support the initial path
         let id = path_id.unwrap_or(PathId::INITIAL);
         if id != PathId::INITIAL && epoch != Epoch::Data {
@@ -190,23 +191,23 @@ impl CryptoState {
 
         let mut crypto_update = false;
         let crypto = if packet.header.is_0rtt() {
-            &self.zero_rtt_crypto.as_ref().unwrap().packet
+            self.remote_crypto(EncryptionLevel::ZeroRtt).unwrap().1
         } else if packet_key_phase == self.key_phase || epoch != Epoch::Data {
-            &self.spaces[epoch].keys.as_ref().unwrap().packet.remote
+            self.remote_crypto(epoch.into()).unwrap().1
         } else if let Some(prev) = self.prev_crypto.as_ref().filter(|crypto| {
             // If this packet comes prior to acknowledgment of the key update by the peer,
             // use the previous keys. Otherwise, this must be a remotely-initiated key update,
             // so fall through to the final case.
             crypto.end_packet.is_none_or(|(pn, _)| number < pn)
         }) {
-            &prev.keys.remote
+            &*prev.keys.remote
         } else {
             // We're in the Data space with a key phase mismatch and either there is no locally
             // initiated key update or the locally initiated key update was acknowledged by a
             // lower-numbered packet. The key phase mismatch must therefore represent a new
             // remotely-initiated key update.
             crypto_update = true;
-            &self.next_crypto.as_ref().unwrap().remote
+            &*self.next_crypto.as_ref().unwrap().remote
         };
 
         crypto
@@ -267,6 +268,12 @@ impl CryptoState {
     ) {
         self.zero_rtt_enabled = true;
         self.zero_rtt_crypto = Some(ZeroRttCrypto { header, packet });
+    }
+
+    /// Get the integrity limit for the given space's local packet keys
+    pub(super) fn integrity_limit(&self, epoch: Epoch) -> Option<u64> {
+        let keys = self.spaces[epoch].keys.as_ref()?;
+        Some(keys.packet.local.integrity_limit())
     }
 
     /// Get local (sending) crypto keys for the given encryption level

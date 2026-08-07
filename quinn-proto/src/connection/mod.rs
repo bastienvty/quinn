@@ -2799,13 +2799,7 @@ impl Connection {
             Err(None) => {
                 trace!("failed to authenticate packet for path {}", path_id);
                 self.authentication_failures += 1;
-                let integrity_limit = self.crypto.spaces[self.highest_epoch]
-                    .keys
-                    .as_ref()
-                    .unwrap()
-                    .packet
-                    .local
-                    .integrity_limit();
+                let integrity_limit = self.crypto.integrity_limit(self.highest_epoch).unwrap();
                 if self.authentication_failures > integrity_limit {
                     Err(TransportError::AEAD_LIMIT_REACHED("integrity limit violated").into())
                 } else {
