@@ -2652,7 +2652,7 @@ impl Connection {
         self.highest_epoch = epoch;
         if epoch == Epoch::Data && self.side.is_client() {
             // Discard 0-RTT keys because 1-RTT keys are available.
-            self.crypto.zero_rtt_crypto = None;
+            self.crypto.discard_zero_rtt();
         }
     }
 

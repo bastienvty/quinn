@@ -72,31 +72,11 @@ impl PartialDecode {
     }
 
     pub(crate) fn is_initial(&self) -> bool {
-        self.epoch() == Some(Epoch::Initial)
-    }
-
-    pub(crate) fn epoch(&self) -> Option<Epoch> {
-        use ProtectedHeader::*;
-        match self.plain_header {
-            Initial { .. } => Some(Epoch::Initial),
-            Long {
-                ty: LongType::Handshake,
-                ..
-            } => Some(Epoch::Handshake),
-            Long {
-                ty: LongType::ZeroRtt,
-                ..
-            } => Some(Epoch::Data),
-            Short { .. } => Some(Epoch::Data),
-            _ => None,
-        }
+        EncryptionLevel::try_from(self) == Ok(EncryptionLevel::Initial)
     }
 
     pub(crate) fn is_0rtt(&self) -> bool {
-        match self.plain_header {
-            ProtectedHeader::Long { ty, .. } => ty == LongType::ZeroRtt,
-            _ => false,
-        }
+        EncryptionLevel::try_from(self) == Ok(EncryptionLevel::ZeroRtt)
     }
 
     /// The destination connection ID of the packet
@@ -934,6 +914,49 @@ impl Epoch {
             Self::Initial => Some(Self::Handshake),
             Self::Handshake => Some(Self::Data),
             Self::Data => None,
+        }
+    }
+}
+
+/// QUIC packet protection levels (RFC 9001)
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum EncryptionLevel {
+    /// Initial packets (client and server)
+    Initial,
+    /// Early data (0-RTT), client only
+    ZeroRtt,
+    /// Handshake packets
+    Handshake,
+    /// Application data (1-RTT)
+    OneRtt,
+}
+
+impl From<Epoch> for EncryptionLevel {
+    fn from(epoch: Epoch) -> Self {
+        match epoch {
+            Epoch::Initial => EncryptionLevel::Initial,
+            Epoch::Handshake => EncryptionLevel::Handshake,
+            Epoch::Data => EncryptionLevel::OneRtt,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct Unprotected;
+
+impl TryFrom<&PartialDecode> for EncryptionLevel {
+    type Error = Unprotected;
+
+    fn try_from(partial_decode: &PartialDecode) -> Result<Self, Self::Error> {
+        use ProtectedHeader::*;
+        match partial_decode.plain_header {
+            Initial { .. } => Ok(EncryptionLevel::Initial),
+            Long { ty, .. } => Ok(match ty {
+                LongType::Handshake => EncryptionLevel::Handshake,
+                LongType::ZeroRtt => EncryptionLevel::ZeroRtt,
+            }),
+            Short { .. } => Ok(EncryptionLevel::OneRtt),
+            _ => Err(Unprotected),
         }
     }
 }

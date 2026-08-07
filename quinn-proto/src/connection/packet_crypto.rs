@@ -6,7 +6,7 @@ use crate::ConnectionId;
 use crate::connection::PathId;
 use crate::connection::assembler::Assembler;
 use crate::crypto::{HeaderKey, KeyPair, Keys, PacketKey, Session};
-use crate::packet::{Epoch, Packet, PartialDecode};
+use crate::packet::{EncryptionLevel, Epoch, Packet, PartialDecode};
 use crate::token::ResetToken;
 use crate::{Instant, Side};
 use crate::{RESET_TOKEN_SIZE, TransportError};
@@ -46,6 +46,12 @@ pub(super) struct PrevCrypto {
 pub(super) struct ZeroRttCrypto {
     pub(super) header: Box<dyn HeaderKey>,
     pub(super) packet: Box<dyn PacketKey>,
+}
+
+impl ZeroRttCrypto {
+    fn keys(&self) -> (&dyn HeaderKey, &dyn PacketKey) {
+        (self.header.as_ref(), self.packet.as_ref())
+    }
 }
 
 pub(super) struct CryptoState {
@@ -117,27 +123,20 @@ impl CryptoState {
         partial_decode: PartialDecode,
         stateless_reset_token: Option<ResetToken>,
     ) -> Option<UnprotectHeaderResult> {
-        let header_crypto = if partial_decode.is_0rtt() {
-            if let Some(crypto) = &self.zero_rtt_crypto {
-                Some(&*crypto.header)
-            } else {
-                debug!("dropping unexpected 0-RTT packet");
-                return None;
-            }
-        } else if let Some(epoch) = partial_decode.epoch() {
-            if let Some(crypto) = &self.spaces[epoch].keys {
-                Some(&*crypto.header.remote)
-            } else {
-                debug!(
-                    "discarding unexpected {:?} packet ({} bytes)",
-                    epoch,
-                    partial_decode.len(),
-                );
-                return None;
-            }
-        } else {
+        let header_crypto = match EncryptionLevel::try_from(&partial_decode) {
+            Ok(level) => match self.remote_crypto(level) {
+                Some(crypto) => Some(crypto.0),
+                None => {
+                    debug!(
+                        "discarding unexpected {:?} packet ({} bytes)",
+                        level,
+                        partial_decode.len(),
+                    );
+                    return None;
+                }
+            },
             // Unprotected packet
-            None
+            Err(_) => None,
         };
 
         let packet = partial_decode.data();
@@ -250,6 +249,11 @@ impl CryptoState {
         self.prev_crypto = None;
     }
 
+    /// Discard 0-RTT crypto keys
+    pub(super) fn discard_zero_rtt(&mut self) {
+        self.zero_rtt_crypto = None;
+    }
+
     /// Enable 0-RTT crypto with the given keys
     pub(super) fn enable_zero_rtt(
         &mut self,
@@ -258,6 +262,36 @@ impl CryptoState {
     ) {
         self.zero_rtt_enabled = true;
         self.zero_rtt_crypto = Some(ZeroRttCrypto { header, packet });
+    }
+
+    /// Get local (sending) crypto keys for the given encryption level
+    ///
+    /// Use this only when sure the keys are allowed to be used. [`Self::encryption_keys`] should
+    /// be preferred otherwise.
+    pub(super) fn local_crypto(
+        &self,
+        level: EncryptionLevel,
+    ) -> Option<(&dyn HeaderKey, &dyn PacketKey)> {
+        match level {
+            EncryptionLevel::Initial => self.spaces[0].keys.as_ref().map(Keys::local),
+            EncryptionLevel::Handshake => self.spaces[1].keys.as_ref().map(Keys::local),
+            EncryptionLevel::OneRtt => self.spaces[2].keys.as_ref().map(Keys::local),
+            // 0-RTT uses the same keys for both directions
+            EncryptionLevel::ZeroRtt => self.zero_rtt_crypto.as_ref().map(ZeroRttCrypto::keys),
+        }
+    }
+
+    /// Get remote (receiving) crypto keys for the given encryption level
+    ///
+    /// Returns header and packet keys used for decrypting incoming packets.
+    fn remote_crypto(&self, level: EncryptionLevel) -> Option<(&dyn HeaderKey, &dyn PacketKey)> {
+        match level {
+            EncryptionLevel::Initial => self.spaces[0].keys.as_ref().map(Keys::remote),
+            EncryptionLevel::Handshake => self.spaces[1].keys.as_ref().map(Keys::remote),
+            EncryptionLevel::OneRtt => self.spaces[2].keys.as_ref().map(Keys::remote),
+            // 0-RTT uses the same keys for both directions
+            EncryptionLevel::ZeroRtt => self.zero_rtt_crypto.as_ref().map(ZeroRttCrypto::keys),
+        }
     }
 }
 
