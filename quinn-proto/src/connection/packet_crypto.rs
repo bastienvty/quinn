@@ -34,7 +34,7 @@ pub(super) struct DecryptPacketResult {
 pub(super) struct PrevCrypto {
     /// The keys used for the previous key phase, temporarily retained to decrypt packets sent by
     /// the peer prior to its own key update.
-    pub(super) crypto: KeyPair<Box<dyn PacketKey>>,
+    keys: KeyPair<Box<dyn PacketKey>>,
     /// The incoming packet that ends the interval for which these keys are applicable, and the time
     /// of its receipt.
     ///
@@ -80,14 +80,14 @@ pub(super) struct CryptoState {
     /// Current key phase, toggled on each 1-RTT key update.
     pub(super) key_phase: bool,
     /// How many packets are in the current key phase. Used only for `Data` space.
-    pub(super) key_phase_size: u64,
+    key_phase_size: u64,
     /// 1-RTT keys used prior to a key update
     pub(super) prev_crypto: Option<PrevCrypto>,
     /// 1-RTT keys to be used for the next key update
     ///
     /// These are generated in advance to prevent timing attacks and/or DoS by third-party attackers
     /// spoofing key updates.
-    pub(super) next_crypto: Option<KeyPair<Box<dyn PacketKey>>>,
+    next_crypto: Option<KeyPair<Box<dyn PacketKey>>>,
 }
 
 impl CryptoState {
@@ -199,7 +199,7 @@ impl CryptoState {
             // so fall through to the final case.
             crypto.end_packet.is_none_or(|(pn, _)| number < pn)
         }) {
-            &prev.crypto.remote
+            &prev.keys.remote
         } else {
             // We're in the Data space with a key phase mismatch and either there is no locally
             // initiated key update or the locally initiated key update was acknowledged by a
@@ -352,7 +352,7 @@ impl CryptoState {
         );
         self.spaces[Epoch::Data].sent_with_keys = 0;
         self.prev_crypto = Some(PrevCrypto {
-            crypto: old,
+            keys: old,
             end_packet,
             update_unacked: remote,
         });
@@ -432,7 +432,18 @@ pub(super) struct CryptoSpace {
     /// Current offset of outgoing cryptographic handshake stream
     pub(super) crypto_offset: u64,
     /// Number of packets sent in the current key phase
-    pub(super) sent_with_keys: u64,
+    sent_with_keys: u64,
+}
+
+impl CryptoSpace {
+    pub(super) fn new(keys: Option<Keys>, offset: u64) -> Self {
+        Self {
+            keys,
+            crypto_stream: Assembler::new(),
+            crypto_offset: offset,
+            sent_with_keys: 0,
+        }
+    }
 }
 
 impl Index<Epoch> for [CryptoSpace; 3] {

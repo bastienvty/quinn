@@ -3048,11 +3048,10 @@ impl Connection {
                     });
                     self.spaces[Epoch::Initial] = space;
 
-                    packet_crypto::CryptoSpace {
-                        keys: Some(self.crypto.session.initial_keys(&rem_cid, self.side.side())),
+                    packet_crypto::CryptoSpace::new(
+                        Some(self.crypto.session.initial_keys(&rem_cid, self.side.side())),
                         crypto_offset,
-                        ..Default::default()
-                    }
+                    )
                 };
 
                 // Retransmit all 0-RTT data
