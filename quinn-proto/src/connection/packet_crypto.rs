@@ -49,7 +49,9 @@ pub(super) struct ZeroRttCrypto {
 }
 
 pub(super) struct CryptoState {
+    /// Per encryption level crypto data (Initial, Handshake, Data)
     pub(super) spaces: [CryptoSpace; 3],
+    /// The TLS session
     pub(super) session: Box<dyn Session>,
 
     //

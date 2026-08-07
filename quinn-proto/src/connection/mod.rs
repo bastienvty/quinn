@@ -158,18 +158,19 @@ pub struct Connection {
     endpoint_config: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
     rng: StdRng,
-    crypto: CryptoState,
+    /// Transport parameters set by the peer
+    peer_params: TransportParameters,
+    /// Whether MTU detection is supported in this environment
+    allow_mtud: bool,
+    /// Whether the spin bit is in use for this connection
+    spin_enabled: bool,
+    /// Negotiated idle timeout
+    idle_timeout: Option<Duration>,
+
     /// The CID we initially chose, for use during the handshake
     handshake_cid: ConnectionId,
     /// The CID the peer initially chose, for use during the handshake
     rem_handshake_cid: ConnectionId,
-    paths: PathMap<PathState>,
-    /// Whether MTU detection is supported in this environment
-    allow_mtud: bool,
-    state: State,
-    side: ConnectionSide,
-    /// Transport parameters set by the peer
-    peer_params: TransportParameters,
     /// Source ConnectionId of the first packet received from the peer
     orig_rem_cid: ConnectionId,
     /// Destination ConnectionId sent by the client on the first Initial
@@ -177,48 +178,49 @@ pub struct Connection {
     /// The value that the server included in the Source Connection ID field of a Retry packet, if
     /// one was received
     retry_src_cid: Option<ConnectionId>,
-    events: VecDeque<Event>,
-    endpoint_events: VecDeque<EndpointEventInner>,
-    /// Whether the spin bit is in use for this connection
-    spin_enabled: bool,
+    /// Remote address used during the handshake, stored so that `disable_active_migration`
+    /// can be enforced even after the initial path is closed for the client
+    rem_handshake_addr: SocketAddr,
+
+    crypto: CryptoState,
+    paths: PathMap<PathState>,
+    state: State,
+    side: ConnectionSide,
     /// Outgoing spin bit state
     spin: bool,
+    timers: TimerTable,
+    streams: StreamsState,
+    /// State of the unreliable datagram extension
+    datagrams: DatagramState,
+    //
+    // ACK frequency
+    //
+    ack_frequency: AckFrequencyState,
+
+    events: VecDeque<Event>,
+    endpoint_events: VecDeque<EndpointEventInner>,
+
     /// Packet spaces for each epoch and path combination (MPNS)
     spaces: [PacketSpace; 3],
     /// Highest usable epoch
     highest_epoch: Epoch,
     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
     permit_idle_reset: bool,
-    /// Negotiated idle timeout
-    idle_timeout: Option<Duration>,
-    timers: TimerTable,
     /// Number of packets received which could not be authenticated
     authentication_failures: u64,
-    /// Remote address used during the handshake, stored so that `disable_active_migration`
-    /// can be enforced even after the initial path is closed for the client
-    handshake_remote: SocketAddr,
-
     close: bool,
-
-    //
-    // ACK frequency
-    //
-    ack_frequency: AckFrequencyState,
-
-    //
-    // Congestion Control
-    //
-    /// Number of packets authenticated
-    total_authed_packets: u64,
-    streams: StreamsState,
-    /// State of the unreliable datagram extension
-    datagrams: DatagramState,
     /// Connection level statistics
     stats: ConnectionStats,
     /// QUIC version used for the connection.
     version: u32,
     /// DSCP value used by the connection
     dscp: Option<u8>,
+
+    //
+    // Congestion Control
+    //
+    /// Number of packets authenticated
+    total_authed_packets: u64,
 
     //
     // MPQUIC
@@ -322,7 +324,7 @@ impl Connection {
             },
             timers: TimerTable::default(),
             authentication_failures: 0,
-            handshake_remote: addresses.remote,
+            rem_handshake_addr: addresses.remote,
 
             close: false,
 
@@ -1174,7 +1176,7 @@ impl Connection {
         // MPQUIC spec forbids establishing new paths to the peer's handshake
         // address when the peer advertised disable_active_migration. Paths to other
         // addresses (e.g. preferred_address) remain allowed.
-        if self.peer_params.disable_active_migration && remote == self.handshake_remote {
+        if self.peer_params.disable_active_migration && remote == self.rem_handshake_addr {
             return Err(PathError::ActiveMigrationDisabled);
         }
 
