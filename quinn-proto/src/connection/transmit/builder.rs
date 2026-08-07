@@ -265,7 +265,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 } else {
                     conn.rng.random()
                 },
-                key_phase: conn.crypto.key_phase,
+                key_phase: conn.crypto.key_phase(),
             },
             EncryptionLevel::ZeroRtt => Header::Long {
                 ty: LongType::ZeroRtt,

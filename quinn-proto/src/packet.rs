@@ -1,4 +1,9 @@
-use std::{cmp::Ordering, io, ops::Range, str};
+use std::{
+    cmp::Ordering,
+    io,
+    ops::{Index, IndexMut, Range},
+    str,
+};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
@@ -915,6 +920,19 @@ impl Epoch {
             Self::Handshake => Some(Self::Data),
             Self::Data => None,
         }
+    }
+}
+
+impl<T> Index<Epoch> for [T; 3] {
+    type Output = T;
+    fn index(&self, epoch: Epoch) -> &T {
+        &self[epoch as usize]
+    }
+}
+
+impl<T> IndexMut<Epoch> for [T; 3] {
+    fn index_mut(&mut self, epoch: Epoch) -> &mut T {
+        &mut self[epoch as usize]
     }
 }
 

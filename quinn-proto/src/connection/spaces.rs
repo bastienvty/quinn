@@ -4,12 +4,7 @@
 use rand::Rng;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sorted_index_buffer::SortedIndexBuffer;
-use std::{
-    cmp,
-    collections::VecDeque,
-    mem,
-    ops::{Bound, Index, IndexMut},
-};
+use std::{cmp, collections::VecDeque, mem, ops::Bound};
 use tracing::trace;
 
 use crate::connection::delivery_rate;
@@ -20,30 +15,10 @@ use crate::{
 
 use super::paths::PathId;
 
+#[derive(Default)]
 pub(super) struct PacketSpace {
     /// Data to send
     pub(super) pending: Retransmits,
-}
-
-impl PacketSpace {
-    pub(super) fn new() -> Self {
-        Self {
-            pending: Retransmits::default(),
-        }
-    }
-}
-
-impl Index<Epoch> for [PacketSpace; 3] {
-    type Output = PacketSpace;
-    fn index(&self, epoch: Epoch) -> &PacketSpace {
-        &self.as_ref()[epoch as usize]
-    }
-}
-
-impl IndexMut<Epoch> for [PacketSpace; 3] {
-    fn index_mut(&mut self, epoch: Epoch) -> &mut PacketSpace {
-        &mut self.as_mut()[epoch as usize]
-    }
 }
 
 pub(super) struct PacketNumberSpace {

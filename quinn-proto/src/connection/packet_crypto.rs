@@ -1,8 +1,5 @@
 use rand::Rng;
-use std::{
-    mem,
-    ops::{Index, IndexMut},
-};
+use std::mem;
 use tracing::{debug, trace};
 
 use crate::ConnectionId;
@@ -77,14 +74,11 @@ pub(super) struct CryptoState {
     /// The TLS session
     pub(super) session: Box<dyn Session>,
 
-    /// State for 0-RTT, populated on both sides once early keys are available
-    zero_rtt: ZeroRtt,
-
     //
     // State to manage 1-RTT key updates
     //
     /// Current key phase, toggled on each 1-RTT key update.
-    pub(super) key_phase: bool,
+    key_phase: bool,
     /// How many packets are in the current key phase. Used only for `Data` space.
     key_phase_size: u64,
     /// 1-RTT keys used prior to a key update
@@ -94,6 +88,8 @@ pub(super) struct CryptoState {
     /// These are generated in advance to prevent timing attacks and/or DoS by third-party attackers
     /// spoofing key updates.
     next_crypto: Option<KeyPair<Box<dyn PacketKey>>>,
+    /// 0-RTT state, populated on both sides once early keys are available
+    zero_rtt: ZeroRtt,
 }
 
 impl CryptoState {
@@ -302,6 +298,10 @@ impl CryptoState {
         self.zero_rtt.enabled
     }
 
+    pub(super) fn key_phase(&self) -> bool {
+        self.key_phase
+    }
+
     /// Replace the Initial crypto state after a Retry
     pub(super) fn reset_initial(&mut self, rem_cid: &ConnectionId, side: Side, offset: u64) {
         self.spaces[Epoch::Initial] = CryptoSpace {
@@ -491,19 +491,6 @@ pub(super) struct CryptoSpace {
     pub(super) offset: u64,
     /// Number of packets sent in the current key phase
     sent_with_keys: u64,
-}
-
-impl Index<Epoch> for [CryptoSpace; 3] {
-    type Output = CryptoSpace;
-    fn index(&self, epoch: Epoch) -> &CryptoSpace {
-        &self.as_ref()[epoch as usize]
-    }
-}
-
-impl IndexMut<Epoch> for [CryptoSpace; 3] {
-    fn index_mut(&mut self, epoch: Epoch) -> &mut CryptoSpace {
-        &mut self.as_mut()[epoch as usize]
-    }
 }
 
 /// Perform key updates this many packets before the AEAD confidentiality limit.

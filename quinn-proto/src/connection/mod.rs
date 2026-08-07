@@ -315,7 +315,11 @@ impl Connection {
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
             spin: false,
-            spaces: [PacketSpace::new(), PacketSpace::new(), PacketSpace::new()],
+            spaces: [
+                PacketSpace::default(),
+                PacketSpace::default(),
+                PacketSpace::default(),
+            ],
             highest_epoch: Epoch::Initial,
             permit_idle_reset: true,
             idle_timeout: match config.max_idle_timeout {
@@ -3033,7 +3037,8 @@ impl Connection {
                     .retry(now, &mut self.rng);
                 self.crypto
                     .reset_initial(&rem_cid, self.side.side(), client_hello.len() as u64);
-                let mut space = PacketSpace::new();
+
+                let mut space = PacketSpace::default();
                 space.pending.crypto.push_back(Crypto {
                     offset: 0,
                     data: client_hello,
