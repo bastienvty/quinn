@@ -58,7 +58,7 @@ mod mtud;
 mod pacing;
 
 mod packet_crypto;
-use packet_crypto::{CryptoState, PrevCrypto};
+use packet_crypto::CryptoState;
 
 mod paths;
 use paths::{AbandonedPaths, PathData, PathDataState, PathMap, PathSpace, PathState};
@@ -1062,7 +1062,7 @@ impl Connection {
             debug!("ignoring redundant forced key update");
             return;
         }
-        self.update_keys(None, false);
+        self.crypto.update_keys(None, false);
     }
 
     // Compatibility wrapper for quinn < 0.11.7. Remove for 0.12.
@@ -2632,22 +2632,7 @@ impl Connection {
 
     /// Switch to stronger cryptography during handshake
     fn upgrade_crypto(&mut self, epoch: Epoch, crypto: Keys) {
-        debug_assert!(
-            self.crypto.spaces[epoch].keys.is_none(),
-            "already reached epoch {epoch:?}"
-        );
-        trace!("{:?} keys ready", epoch);
-        if epoch == Epoch::Data {
-            // Precompute the first key update
-            self.crypto.next_crypto = Some(
-                self.crypto
-                    .session
-                    .next_1rtt_keys()
-                    .expect("handshake should be complete"),
-            );
-        }
-
-        self.crypto.spaces[epoch].keys = Some(crypto);
+        self.crypto.upgrade_keys(epoch, crypto);
         debug_assert!(epoch as usize > self.highest_epoch as usize);
         self.highest_epoch = epoch;
         if epoch == Epoch::Data && self.side.is_client() {
@@ -4334,42 +4319,11 @@ impl Connection {
 
         if result.incoming_key_update {
             trace!("key update authenticated");
-            self.update_keys(Some((result.number, now)), true);
+            self.crypto.update_keys(Some((result.number, now)), true);
             self.set_key_discard_timer(now, packet.header.epoch());
         }
 
         Ok(Some(result.number))
-    }
-
-    fn update_keys(&mut self, end_packet: Option<(u64, Instant)>, remote: bool) {
-        trace!("executing key update");
-        // Generate keys for the key phase after the one we're switching to, store them in
-        // `next_crypto`, make the contents of `next_crypto` current, and move the current keys into
-        // `prev_crypto`.
-        let new = self
-            .crypto
-            .session
-            .next_1rtt_keys()
-            .expect("only called for `Data` packets");
-        self.crypto.key_phase_size = new
-            .local
-            .confidentiality_limit()
-            .saturating_sub(KEY_UPDATE_MARGIN);
-        let old = mem::replace(
-            &mut self.crypto.spaces[Epoch::Data]
-                .keys
-                .as_mut()
-                .unwrap() // safe because update_keys() can only be triggered by short packets
-                .packet,
-            mem::replace(self.crypto.next_crypto.as_mut().unwrap(), new),
-        );
-        self.crypto.spaces[Epoch::Data].sent_with_keys = 0;
-        self.crypto.prev_crypto = Some(PrevCrypto {
-            crypto: old,
-            end_packet,
-            update_unacked: remote,
-        });
-        self.crypto.key_phase = !self.crypto.key_phase;
     }
 
     fn peer_supports_ack_frequency(&self) -> bool {
@@ -4614,10 +4568,11 @@ impl Connection {
     }
 
     fn tag_len_1rtt(&self) -> usize {
-        let key = match self.crypto.spaces[Epoch::Data].keys.as_ref() {
-            Some(crypto) => Some(&*crypto.packet.local),
-            None => self.crypto.zero_rtt_crypto.as_ref().map(|x| &*x.packet),
-        };
+        // encryption_keys for Data returns 1-RTT keys if available, otherwise 0-RTT keys
+        let key = self
+            .crypto
+            .encryption_keys(Epoch::Data, self.side.side())
+            .map(|(_, packet, _)| packet);
         // If neither Data nor 0-RTT keys are available, make a reasonable tag length guess. As of
         // this writing, all QUIC cipher suites use 16-byte tags. We could return `None` instead,
         // but that would needlessly prevent sending datagrams during 0-RTT.
@@ -4880,11 +4835,6 @@ const MIN_PACKET_SPACE: usize = MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE + 32;
 // scid len + scid + length + pn
 const MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE: usize =
     1 + 4 + 1 + MAX_CID_SIZE + 1 + MAX_CID_SIZE + VarInt::from_u32(u16::MAX as u32).size() + 4;
-
-/// Perform key updates this many packets before the AEAD confidentiality limit.
-///
-/// Chosen arbitrarily, intended to be large enough to prevent spurious connection loss.
-const KEY_UPDATE_MARGIN: u64 = 10_000;
 
 /// Compute the negotiated idle timeout based on local and remote max_idle_timeout transport parameters.
 ///

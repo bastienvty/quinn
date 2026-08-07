@@ -16,7 +16,10 @@ use crate::{
         spaces::{Retransmits, SentPacket},
     },
     frame::{ConnectionClose, EncodableFrame, MaybeFrame},
-    packet::{Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode},
+    packet::{
+        EncryptionLevel, Epoch, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber,
+        PartialEncode,
+    },
 };
 
 /// Stateful builder for a GSO batch of QUIC datagrams.
@@ -169,6 +172,7 @@ pub(super) enum DatagramKind {
 pub(in crate::connection) struct PacketBuilder<'a, 'b> {
     buf: &'a mut TransmitBuf<'b>,
     epoch: Epoch,
+    level: EncryptionLevel,
     path_id: PathId,
     partial_encode: PartialEncode,
     ack_eliciting: bool,
@@ -201,22 +205,24 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     {
         let version = conn.version;
         // Initiate key update if we're approaching the confidentiality limit
-        let sent_with_keys = conn.crypto.spaces[epoch].sent_with_keys;
-        if epoch == Epoch::Data {
-            if sent_with_keys >= conn.crypto.key_phase_size {
+        let level = conn
+            .crypto
+            .encryption_keys(epoch, conn.side.side())
+            .expect("tried to build packet without encryption keys")
+            .2;
+        let remaining_packet_budget = conn
+            .crypto
+            .remaining_packet_budget(level)
+            .expect("keys are installed");
+
+        if level == EncryptionLevel::OneRtt {
+            // 1-RTT keys can be rotated, so exhaustion just triggers a key update
+            if remaining_packet_budget == 0 {
                 debug!("routine key update due to phase exhaustion");
                 conn.force_key_update();
             }
         } else {
-            let confidentiality_limit = conn.crypto.spaces[epoch]
-                .keys
-                .as_ref()
-                .map_or_else(
-                    || &conn.crypto.zero_rtt_crypto.as_ref().unwrap().packet,
-                    |keys| &keys.packet.local,
-                )
-                .confidentiality_limit();
-            if sent_with_keys.saturating_add(1) == confidentiality_limit {
+            if remaining_packet_budget == 1 {
                 // We still have time to attempt a graceful close
                 conn.close_inner(
                     now,
@@ -227,7 +233,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                     },
                     true,
                 )
-            } else if sent_with_keys > confidentiality_limit {
+            } else if remaining_packet_budget == 0 {
                 // Confidentiality limited violated and there's nothing we can do
                 conn.kill(
                     TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into(),
@@ -236,8 +242,11 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             }
         }
 
-        let space = &mut conn.crypto.spaces[epoch];
-        space.sent_with_keys += 1;
+        let (header_crypto, packet_crypto, level) = conn
+            .crypto
+            .encryption_keys(epoch, conn.side.side())
+            .expect("verified");
+
         let pns = conn.paths.get_mut(path_id)?.pns_mut(epoch);
         let exact_number = match epoch {
             Epoch::Data => pns.allocate(&mut conn.rng),
@@ -247,8 +256,8 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         let span = trace_span!("send", space = ?epoch, %path_id, pn = exact_number).entered();
 
         let number = PacketNumber::new(exact_number, pns.largest_acked_packet.unwrap_or(0));
-        let header = match epoch {
-            Epoch::Data if space.keys.is_some() => Header::Short {
+        let header = match level {
+            EncryptionLevel::OneRtt => Header::Short {
                 dst_cid,
                 number,
                 spin: if conn.spin_enabled {
@@ -258,21 +267,21 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 },
                 key_phase: conn.crypto.key_phase,
             },
-            Epoch::Data => Header::Long {
+            EncryptionLevel::ZeroRtt => Header::Long {
                 ty: LongType::ZeroRtt,
                 src_cid: conn.handshake_cid,
                 dst_cid,
                 number,
                 version,
             },
-            Epoch::Handshake => Header::Long {
+            EncryptionLevel::Handshake => Header::Long {
                 ty: LongType::Handshake,
                 src_cid: conn.handshake_cid,
                 dst_cid,
                 number,
                 version,
             },
-            Epoch::Initial => Header::Initial(InitialHeader {
+            EncryptionLevel::Initial => Header::Initial(InitialHeader {
                 src_cid: conn.handshake_cid,
                 dst_cid,
                 token: match &conn.side {
@@ -288,17 +297,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             buf.as_mut_slice()[partial_encode.start] ^= FIXED_BIT;
         }
 
-        let (sample_size, tag_len) = if let Some(ref crypto) = space.keys {
-            (
-                crypto.header.local.sample_size(),
-                crypto.packet.local.tag_len(),
-            )
-        } else if epoch == Epoch::Data {
-            let zero_rtt = conn.crypto.zero_rtt_crypto.as_ref().unwrap();
-            (zero_rtt.header.sample_size(), zero_rtt.packet.tag_len())
-        } else {
-            unreachable!();
-        };
+        let (sample_size, tag_len) = (header_crypto.sample_size(), packet_crypto.tag_len());
 
         // Each packet must be large enough for header protection sampling, i.e. the combined
         // lengths of the encoded packet number and protected payload must be at least 4 bytes
@@ -318,6 +317,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         Some(Self {
             buf,
             epoch,
+            level,
             path_id,
             partial_encode,
             exact_number,
@@ -492,15 +492,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             self.buf.put_bytes(0, padding);
         }
 
-        let space = &conn.crypto.spaces[self.epoch];
-        let (header_crypto, packet_crypto) = if let Some(ref crypto) = space.keys {
-            (&*crypto.header.local, &*crypto.packet.local)
-        } else if self.epoch == Epoch::Data {
-            let zero_rtt = conn.crypto.zero_rtt_crypto.as_ref().unwrap();
-            (&*zero_rtt.header, &*zero_rtt.packet)
-        } else {
-            unreachable!("tried to send {:?} packet without keys", self.epoch);
-        };
+        let (header_crypto, packet_crypto) = conn
+            .crypto
+            .local_crypto(self.level)
+            .expect("tried to send packet without keys");
 
         debug_assert_eq!(
             packet_crypto.tag_len(),
@@ -518,13 +513,15 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             Some((self.exact_number, packet_crypto)),
         );
 
+        conn.crypto.inc_sent_with_keys(self.level);
+
         let packet_len = self.buf.len() - encode_start;
         trace!(size = %packet_len, short_header = %self.short_header, "wrote packet");
         conn.config.qlog_sink.emit_packet_sent(
             self.exact_number,
             packet_len,
             self.epoch,
-            self.epoch == Epoch::Data && conn.crypto.spaces[Epoch::Data].keys.is_none(),
+            self.level == EncryptionLevel::ZeroRtt,
             now,
             conn.orig_rem_cid,
         );
@@ -586,6 +583,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         Self {
             buf,
             epoch: Epoch::Data,
+            level: EncryptionLevel::OneRtt,
             path_id: PathId::INITIAL,
             partial_encode: PartialEncode::no_header(),
             ack_eliciting: true,

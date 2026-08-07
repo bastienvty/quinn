@@ -1,5 +1,8 @@
 use rand::Rng;
-use std::ops::{Index, IndexMut};
+use std::{
+    mem,
+    ops::{Index, IndexMut},
+};
 use tracing::{debug, trace};
 
 use crate::ConnectionId;
@@ -69,6 +72,7 @@ pub(super) struct CryptoState {
     pub(super) zero_rtt_enabled: bool,
     /// 0-RTT crypto state, cleared when no longer needed.
     pub(super) zero_rtt_crypto: Option<ZeroRttCrypto>,
+    sent_with_zero_rtt: u64,
 
     //
     // State to manage 1-RTT key updates
@@ -104,6 +108,7 @@ impl CryptoState {
             accepted_0rtt: false,
             zero_rtt_enabled: false,
             zero_rtt_crypto: None,
+            sent_with_zero_rtt: 0,
             key_phase: false,
             // A small initial key phase size ensures peers that don't handle key updates correctly
             // fail sooner rather than later. It's okay for both peers to do this, as the first one
@@ -293,6 +298,128 @@ impl CryptoState {
             EncryptionLevel::ZeroRtt => self.zero_rtt_crypto.as_ref().map(ZeroRttCrypto::keys),
         }
     }
+
+    /// Get local (sending) crypto keys and the actual encryption level for a given space
+    ///
+    /// This method takes a [`Epoch`] and resolves the encryption level automatically: for the
+    /// [`Epoch::Data`] space on the client side, it falls back to 0-RTT keys when 1-RTT keys
+    /// are not yet available. Resolving the appropriate encryption keys makes this method
+    /// preferable to [`Self::local_crypto`] in general.
+    ///
+    /// Returns `None` if no keys are available.
+    pub(super) fn encryption_keys(
+        &self,
+        epoch: Epoch,
+        side: Side,
+    ) -> Option<(&dyn HeaderKey, &dyn PacketKey, EncryptionLevel)> {
+        let mut keys = self.spaces[epoch].keys.as_ref().map(Keys::local);
+        let mut level: EncryptionLevel = epoch.into();
+
+        // Clients use 0-RTT keys if 1-RTT keys are not available. Servers never encrypt 0-RTT
+        if keys.is_none() && epoch == Epoch::Data && side.is_client() {
+            keys = self.zero_rtt_crypto.as_ref().map(ZeroRttCrypto::keys);
+            level = EncryptionLevel::ZeroRtt;
+        }
+
+        keys.map(|(header_keys, packet_keys)| (header_keys, packet_keys, level))
+    }
+
+    /// Perform a 1-RTT key update
+    ///
+    /// Generates the next set of keys, rotates current keys into previous, and installs the new
+    /// keys. Updates `key_phase` and `key_phase_size` accordingly.
+    ///
+    /// # Panics
+    ///
+    /// Panics If 1-RTT keys are missing.
+    pub(super) fn update_keys(&mut self, end_packet: Option<(u64, Instant)>, remote: bool) {
+        trace!("executing key update");
+        // Generate keys for the key phase after the one we're switching to, store them in
+        // `next_crypto`, make the contents of `next_crypto` current, and move the current keys into
+        // `prev_crypto`.
+        let new = self
+            .session
+            .next_1rtt_keys()
+            .expect("only called for `Data` packets");
+        let confidentiality_limit = new.local.confidentiality_limit();
+        let old = mem::replace(
+            &mut self.spaces[Epoch::Data]
+                .keys
+                .as_mut()
+                .unwrap() // safe because update_keys() can only be triggered by short packets
+                .packet,
+            mem::replace(self.next_crypto.as_mut().unwrap(), new),
+        );
+        self.spaces[Epoch::Data].sent_with_keys = 0;
+        self.prev_crypto = Some(PrevCrypto {
+            crypto: old,
+            end_packet,
+            update_unacked: remote,
+        });
+        self.key_phase_size = confidentiality_limit.saturating_sub(KEY_UPDATE_MARGIN);
+        self.key_phase = !self.key_phase;
+    }
+
+    /// Switch to stronger cryptography during handshake
+    pub(super) fn upgrade_keys(&mut self, epoch: Epoch, crypto: Keys) {
+        debug_assert!(
+            self.spaces[epoch].keys.is_none(),
+            "already reached epoch {epoch:?}"
+        );
+        trace!("{:?} keys ready", epoch);
+        if epoch == Epoch::Data {
+            // Precompute the first key update
+            self.next_crypto = Some(
+                self.session
+                    .next_1rtt_keys()
+                    .expect("handshake should be complete"),
+            );
+        }
+        self.spaces[epoch].keys = Some(crypto);
+    }
+
+    /// Number of packets that may still be sent before the AEAD confidentiality limit is reached
+    /// at the given encryption level
+    ///
+    /// For [`EncryptionLevel::OneRtt`] the effective limit is the minimum of the AEAD
+    /// confidentiality limit and the current key-phase size. For all other levels the raw AEAD
+    /// confidentiality limit is used.
+    ///
+    /// Returns `None` when no keys are available for `level`.
+    pub(crate) fn remaining_packet_budget(&self, level: EncryptionLevel) -> Option<u64> {
+        let sent_with_keys = self.sent_with_keys(level);
+        let (_, packet_keys) = self.local_crypto(level)?;
+        let limit = match level {
+            EncryptionLevel::OneRtt => self.key_phase_size.min(packet_keys.confidentiality_limit()),
+            _ => packet_keys.confidentiality_limit(),
+        };
+
+        Some(limit.saturating_sub(sent_with_keys))
+    }
+
+    /// Number of packets encrypted with the current set of keys at `level`
+    ///
+    /// For [`EncryptionLevel::OneRtt`], this counter resets to zero on every key update (see
+    /// [`Self::update_keys`]).
+    pub(crate) fn sent_with_keys(&self, level: EncryptionLevel) -> u64 {
+        match level {
+            EncryptionLevel::Initial => self.spaces[0].sent_with_keys,
+            EncryptionLevel::ZeroRtt => self.sent_with_zero_rtt,
+            EncryptionLevel::Handshake => self.spaces[1].sent_with_keys,
+            EncryptionLevel::OneRtt => self.spaces[2].sent_with_keys,
+        }
+    }
+
+    /// Record that a packet has been encrypted at the given level
+    pub(crate) fn inc_sent_with_keys(&mut self, level: EncryptionLevel) {
+        let count = match level {
+            EncryptionLevel::Initial => &mut self.spaces[0].sent_with_keys,
+            EncryptionLevel::ZeroRtt => &mut self.sent_with_zero_rtt,
+            EncryptionLevel::Handshake => &mut self.spaces[1].sent_with_keys,
+            EncryptionLevel::OneRtt => &mut self.spaces[2].sent_with_keys,
+        };
+        *count = count.saturating_add(1u64);
+    }
 }
 
 /// Per space cryptographic state
@@ -320,3 +447,8 @@ impl IndexMut<Epoch> for [CryptoSpace; 3] {
         &mut self.as_mut()[epoch as usize]
     }
 }
+
+/// Perform key updates this many packets before the AEAD confidentiality limit.
+///
+/// Chosen arbitrarily, intended to be large enough to prevent spurious connection loss.
+const KEY_UPDATE_MARGIN: u64 = 10_000;
