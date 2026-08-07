@@ -1108,12 +1108,12 @@ impl Connection {
     ///
     /// The value is meaningless until after the handshake completes.
     pub fn accepted_0rtt(&self) -> bool {
-        self.crypto.accepted_0rtt
+        self.crypto.accepted_0rtt()
     }
 
     /// Whether 0-RTT is/was possible during the handshake
     pub fn has_0rtt(&self) -> bool {
-        self.crypto.zero_rtt_enabled
+        self.crypto.zero_rtt_enabled()
     }
 
     /// Whether there are any pending retransmits
@@ -3109,7 +3109,7 @@ impl Connection {
                         if !self.crypto.session.early_data_accepted().unwrap() {
                             debug_assert!(self.side.is_client());
                             debug!("0-RTT rejected");
-                            self.crypto.accepted_0rtt = false;
+                            self.crypto.set_accepted_0rtt(false);
                             self.streams.zero_rtt_rejected();
 
                             // Discard already-queued frames
@@ -3131,7 +3131,7 @@ impl Connection {
                                     .remove_in_flight(&packet);
                             }
                         } else {
-                            self.crypto.accepted_0rtt = true;
+                            self.crypto.set_accepted_0rtt(true);
                             params.validate_resumption_from(&self.peer_params)?;
                         }
                     }

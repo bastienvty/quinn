@@ -46,9 +46,9 @@ pub(super) struct PrevCrypto {
     pub(super) update_unacked: bool,
 }
 
-pub(super) struct ZeroRttCrypto {
-    pub(super) header: Box<dyn HeaderKey>,
-    pub(super) packet: Box<dyn PacketKey>,
+struct ZeroRttCrypto {
+    header: Box<dyn HeaderKey>,
+    packet: Box<dyn PacketKey>,
 }
 
 impl ZeroRttCrypto {
@@ -57,22 +57,28 @@ impl ZeroRttCrypto {
     }
 }
 
+struct ZeroRtt {
+    /// 0-RTT crypto state, cleared when no longer needed.
+    keys: Option<ZeroRttCrypto>,
+    /// Whether 0-RTT was accepted.
+    accepted_0rtt: bool,
+    /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
+    enabled: bool,
+    /// Number of packets encrypted with the 0-RTT keys
+    ///
+    /// Counted here rather than against the `Data` space so early data does not consume the
+    /// first 1-RTT key phase.
+    sent_with_keys: u64,
+}
+
 pub(super) struct CryptoState {
     /// Per encryption level crypto data (Initial, Handshake, Data)
     pub(super) spaces: [CryptoSpace; 3],
     /// The TLS session
     pub(super) session: Box<dyn Session>,
 
-    //
-    // 0-RTT related fields
-    //
-    /// Whether 0-RTT was accepted.
-    pub(super) accepted_0rtt: bool,
-    /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
-    pub(super) zero_rtt_enabled: bool,
-    /// 0-RTT crypto state, cleared when no longer needed.
-    zero_rtt_crypto: Option<ZeroRttCrypto>,
-    sent_with_zero_rtt: u64,
+    /// State for 0-RTT, populated on both sides once early keys are available
+    zero_rtt: ZeroRtt,
 
     //
     // State to manage 1-RTT key updates
@@ -105,10 +111,12 @@ impl CryptoState {
         Self {
             spaces: [initial_space, Default::default(), Default::default()],
             session,
-            accepted_0rtt: false,
-            zero_rtt_enabled: false,
-            zero_rtt_crypto: None,
-            sent_with_zero_rtt: 0,
+            zero_rtt: ZeroRtt {
+                keys: None,
+                accepted_0rtt: false,
+                enabled: false,
+                sent_with_keys: 0,
+            },
             key_phase: false,
             // A small initial key phase size ensures peers that don't handle key updates correctly
             // fail sooner rather than later. It's okay for both peers to do this, as the first one
@@ -251,18 +259,30 @@ impl CryptoState {
 
     /// Discard temporary key state (0-RTT and previous keys)
     pub(super) fn discard_temporary_keys(&mut self) {
-        self.zero_rtt_crypto = None;
+        self.zero_rtt.keys = None;
         self.prev_crypto = None;
     }
 
     /// Discard 0-RTT crypto keys
     pub(super) fn discard_zero_rtt(&mut self) {
-        self.zero_rtt_crypto = None;
+        self.zero_rtt.keys = None;
     }
 
     /// Discard crypto keys
     pub(super) fn discard_keys(&mut self, epoch: Epoch) {
         self.spaces[epoch].keys = None;
+    }
+
+    /// Whether the peer accepted 0-RTT data
+    ///
+    /// Only meaningful on the client, and only once the handshake has completed.
+    pub(super) fn accepted_0rtt(&self) -> bool {
+        self.zero_rtt.accepted_0rtt
+    }
+
+    /// Record whether the peer accepted 0-RTT data
+    pub(super) fn set_accepted_0rtt(&mut self, accepted: bool) {
+        self.zero_rtt.accepted_0rtt = accepted;
     }
 
     /// Enable 0-RTT crypto with the given keys
@@ -271,16 +291,24 @@ impl CryptoState {
         header: Box<dyn HeaderKey>,
         packet: Box<dyn PacketKey>,
     ) {
-        self.zero_rtt_enabled = true;
-        self.zero_rtt_crypto = Some(ZeroRttCrypto { header, packet });
+        self.zero_rtt.enabled = true;
+        self.zero_rtt.keys = Some(ZeroRttCrypto { header, packet });
     }
 
+    /// Whether 0-RTT was enabled during the handshake
+    ///
+    /// This says nothing about whether the peer accepted it, see [`Self::accepted_0rtt`].
+    pub(super) fn zero_rtt_enabled(&self) -> bool {
+        self.zero_rtt.enabled
+    }
+
+    /// Replace the Initial crypto state after a Retry
     pub(super) fn reset_initial(&mut self, rem_cid: &ConnectionId, side: Side, offset: u64) {
         self.spaces[Epoch::Initial] = CryptoSpace {
             keys: Some(self.session.initial_keys(rem_cid, side)),
             offset,
             ..Default::default()
-        }
+        };
     }
 
     /// Get the integrity limit for the given space's local packet keys
@@ -302,7 +330,7 @@ impl CryptoState {
             EncryptionLevel::Handshake => self.spaces[1].keys.as_ref().map(Keys::local),
             EncryptionLevel::OneRtt => self.spaces[2].keys.as_ref().map(Keys::local),
             // 0-RTT uses the same keys for both directions
-            EncryptionLevel::ZeroRtt => self.zero_rtt_crypto.as_ref().map(ZeroRttCrypto::keys),
+            EncryptionLevel::ZeroRtt => self.zero_rtt.keys.as_ref().map(ZeroRttCrypto::keys),
         }
     }
 
@@ -315,7 +343,7 @@ impl CryptoState {
             EncryptionLevel::Handshake => self.spaces[1].keys.as_ref().map(Keys::remote),
             EncryptionLevel::OneRtt => self.spaces[2].keys.as_ref().map(Keys::remote),
             // 0-RTT uses the same keys for both directions
-            EncryptionLevel::ZeroRtt => self.zero_rtt_crypto.as_ref().map(ZeroRttCrypto::keys),
+            EncryptionLevel::ZeroRtt => self.zero_rtt.keys.as_ref().map(ZeroRttCrypto::keys),
         }
     }
 
@@ -337,7 +365,7 @@ impl CryptoState {
 
         // Clients use 0-RTT keys if 1-RTT keys are not available. Servers never encrypt 0-RTT
         if keys.is_none() && epoch == Epoch::Data && side.is_client() {
-            keys = self.zero_rtt_crypto.as_ref().map(ZeroRttCrypto::keys);
+            keys = self.zero_rtt.keys.as_ref().map(ZeroRttCrypto::keys);
             level = EncryptionLevel::ZeroRtt;
         }
 
@@ -421,7 +449,7 @@ impl CryptoState {
     pub(super) fn has_keys(&self, level: EncryptionLevel) -> bool {
         match level {
             EncryptionLevel::Initial => self.spaces[0].keys.is_some(),
-            EncryptionLevel::ZeroRtt => self.zero_rtt_crypto.is_some(),
+            EncryptionLevel::ZeroRtt => self.zero_rtt.keys.is_some(),
             EncryptionLevel::Handshake => self.spaces[1].keys.is_some(),
             EncryptionLevel::OneRtt => self.spaces[2].keys.is_some(),
         }
@@ -434,7 +462,7 @@ impl CryptoState {
     pub(crate) fn sent_with_keys(&self, level: EncryptionLevel) -> u64 {
         match level {
             EncryptionLevel::Initial => self.spaces[0].sent_with_keys,
-            EncryptionLevel::ZeroRtt => self.sent_with_zero_rtt,
+            EncryptionLevel::ZeroRtt => self.zero_rtt.sent_with_keys,
             EncryptionLevel::Handshake => self.spaces[1].sent_with_keys,
             EncryptionLevel::OneRtt => self.spaces[2].sent_with_keys,
         }
@@ -444,7 +472,7 @@ impl CryptoState {
     pub(crate) fn inc_sent_with_keys(&mut self, level: EncryptionLevel) {
         let count = match level {
             EncryptionLevel::Initial => &mut self.spaces[0].sent_with_keys,
-            EncryptionLevel::ZeroRtt => &mut self.sent_with_zero_rtt,
+            EncryptionLevel::ZeroRtt => &mut self.zero_rtt.sent_with_keys,
             EncryptionLevel::Handshake => &mut self.spaces[1].sent_with_keys,
             EncryptionLevel::OneRtt => &mut self.spaces[2].sent_with_keys,
         };
