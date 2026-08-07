@@ -275,6 +275,14 @@ impl CryptoState {
         self.zero_rtt_crypto = Some(ZeroRttCrypto { header, packet });
     }
 
+    pub(super) fn reset_initial(&mut self, rem_cid: &ConnectionId, side: Side, offset: u64) {
+        self.spaces[Epoch::Initial] = CryptoSpace {
+            keys: Some(self.session.initial_keys(rem_cid, side)),
+            offset,
+            ..Default::default()
+        }
+    }
+
     /// Get the integrity limit for the given space's local packet keys
     pub(super) fn integrity_limit(&self, epoch: Epoch) -> Option<u64> {
         let keys = self.spaces[epoch].keys.as_ref()?;
@@ -450,22 +458,11 @@ pub(super) struct CryptoSpace {
     /// Packet protection keys for this space
     keys: Option<Keys>,
     /// Incoming cryptographic handshake stream
-    pub(super) crypto_stream: Assembler,
+    pub(super) stream: Assembler,
     /// Current offset of outgoing cryptographic handshake stream
-    pub(super) crypto_offset: u64,
+    pub(super) offset: u64,
     /// Number of packets sent in the current key phase
     sent_with_keys: u64,
-}
-
-impl CryptoSpace {
-    pub(super) fn new(keys: Option<Keys>, offset: u64) -> Self {
-        Self {
-            keys,
-            crypto_stream: Assembler::new(),
-            crypto_offset: offset,
-            sent_with_keys: 0,
-        }
-    }
 }
 
 impl Index<Epoch> for [CryptoSpace; 3] {

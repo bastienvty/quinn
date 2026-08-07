@@ -443,6 +443,10 @@ impl<'a> Transmitter<'a> {
         has_available_path: bool,
     ) -> Option<Transmit> {
         let epoch = Epoch::Data;
+        debug_assert!(
+            self.conn.crypto.has_keys(EncryptionLevel::OneRtt),
+            "established transmit without 1-RTT keys"
+        );
 
         let mut builder = DatagramBuilder::new(
             buf,
@@ -490,8 +494,8 @@ impl<'a> Transmitter<'a> {
                 } else {
                     !can_send.is_empty()
                 };
-                let needs_loss_probe = self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0;
-                self.conn.crypto.has_keys(epoch.into()) && path_should_send || needs_loss_probe
+                // 1-RTT keys are guaranteed if we are here
+                path_should_send || self.conn.paths.get(path_id)?.pns(epoch).loss_probes > 0
             };
 
             let send_blocked = if path_should_send {

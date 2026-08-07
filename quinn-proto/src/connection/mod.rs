@@ -2562,7 +2562,7 @@ impl Connection {
         debug_assert!(epoch <= expected, "received out-of-order CRYPTO data");
 
         let end = crypto.offset + crypto.data.len() as u64;
-        if epoch < expected && end > self.crypto.spaces[epoch].crypto_stream.bytes_read() {
+        if epoch < expected && end > self.crypto.spaces[epoch].stream.bytes_read() {
             warn!(
                 "received new {:?} CRYPTO data when expecting {:?}",
                 epoch, expected
@@ -2573,15 +2573,15 @@ impl Connection {
         }
 
         let space = &mut self.crypto.spaces[epoch];
-        let max = end.saturating_sub(space.crypto_stream.bytes_read());
+        let max = end.saturating_sub(space.stream.bytes_read());
         if max > self.config.crypto_buffer_size as u64 {
             return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
         }
 
         space
-            .crypto_stream
+            .stream
             .insert(crypto.offset, crypto.data.clone(), payload_len);
-        while let Some(chunk) = space.crypto_stream.read(usize::MAX, true) {
+        while let Some(chunk) = space.stream.read(usize::MAX, true) {
             trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
             if self.crypto.session.read_handshake(&chunk.bytes)? {
                 self.events.push_back(Event::HandshakeDataReady);
@@ -2614,14 +2614,14 @@ impl Connection {
                     continue;
                 }
             }
-            let offset = self.crypto.spaces[epoch].crypto_offset;
+            let offset = self.crypto.spaces[epoch].offset;
             let outgoing = Bytes::from(outgoing);
             if let Some(state) = self.state.as_handshake_mut() {
                 if epoch == Epoch::Initial && offset == 0 && self.side.is_client() {
                     state.client_hello = Some(outgoing.clone());
                 }
             }
-            self.crypto.spaces[epoch].crypto_offset += outgoing.len() as u64;
+            self.crypto.spaces[epoch].offset += outgoing.len() as u64;
             trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), epoch);
             self.spaces[epoch].pending.crypto.push_back(Crypto {
                 offset,
@@ -3027,25 +3027,18 @@ impl Connection {
                 };
 
                 self.discard_space(now, Epoch::Initial); // Make sure we clean up after any retransmitted Initials
-                self.crypto.spaces[Epoch::Initial] = {
-                    self.paths
-                        .get_mut(path_id)
-                        .unwrap()
-                        .retry(now, &mut self.rng);
-
-                    let crypto_offset = client_hello.len() as u64;
-                    let mut space = PacketSpace::new();
-                    space.pending.crypto.push_back(Crypto {
-                        offset: 0,
-                        data: client_hello,
-                    });
-                    self.spaces[Epoch::Initial] = space;
-
-                    packet_crypto::CryptoSpace::new(
-                        Some(self.crypto.session.initial_keys(&rem_cid, self.side.side())),
-                        crypto_offset,
-                    )
-                };
+                self.paths
+                    .get_mut(path_id)
+                    .unwrap()
+                    .retry(now, &mut self.rng);
+                self.crypto
+                    .reset_initial(&rem_cid, self.side.side(), client_hello.len() as u64);
+                let mut space = PacketSpace::new();
+                space.pending.crypto.push_back(Crypto {
+                    offset: 0,
+                    data: client_hello,
+                });
+                self.spaces[Epoch::Initial] = space;
 
                 // Retransmit all 0-RTT data
                 let zero_rtt = mem::take(
