@@ -22,8 +22,8 @@ use crate::{
         PathStatus,
     },
     packet::{
-        Epoch, FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType,
-        Packet, PacketNumber, PartialDecode,
+        EncryptionLevel, Epoch, FixedLengthConnectionIdParser, Header, InitialHeader,
+        InitialPacket, LongType, Packet, PacketNumber, PartialDecode,
     },
     range_set::ArrayRangeSet,
     scheduler::PacketScheduler,
@@ -617,8 +617,8 @@ impl Connection {
             StateType::Closed | StateType::Draining | StateType::Drained => TransmitPhase::Closing,
             StateType::Handshake => TransmitPhase::Handshake,
             StateType::Established
-                if self.crypto.spaces[Epoch::Initial].keys.is_some()
-                    || self.crypto.spaces[Epoch::Handshake].keys.is_some() =>
+                if self.crypto.has_keys(EncryptionLevel::Initial)
+                    || self.crypto.has_keys(EncryptionLevel::Handshake) =>
             {
                 TransmitPhase::Handshake
             }
@@ -1167,7 +1167,7 @@ impl Connection {
     ) -> Result<PathId, PathError> {
         if !self.multipath_negotiated() {
             return Err(PathError::MultipathNotNegotiated);
-        } else if !self.multipath_enabled() || self.crypto.spaces[Epoch::Handshake].keys.is_some() {
+        } else if !self.multipath_enabled() || self.crypto.has_keys(EncryptionLevel::Handshake) {
             return Err(PathError::HandshakeUnconfirmed);
         } else if self.side.is_server() {
             return Err(PathError::ServerNotAllowed);
@@ -1750,7 +1750,7 @@ impl Connection {
     }
 
     fn set_key_discard_timer(&mut self, now: Instant, epoch: Epoch) {
-        let start = if self.crypto.zero_rtt_crypto.is_some() {
+        let start = if self.crypto.has_keys(EncryptionLevel::ZeroRtt) {
             now
         } else {
             self.crypto
@@ -2157,8 +2157,8 @@ impl Connection {
                 .get(path_id)
                 .map(|p| p.pns(Epoch::Data))
                 .map_or(false, |pns| pns.largest_acked_packet.is_some())
-            || (self.crypto.spaces[Epoch::Data].keys.is_some()
-                && self.crypto.spaces[Epoch::Handshake].keys.is_none())
+            || (self.crypto.has_keys(EncryptionLevel::OneRtt)
+                && !self.crypto.has_keys(EncryptionLevel::Handshake))
     }
 
     /// Resets the the [`BaseTimer::LossDetection`] timer to the next instant it may be needed
@@ -2326,11 +2326,11 @@ impl Connection {
             None => return,
         };
         if self.side.is_server() {
-            if self.crypto.spaces[Epoch::Initial].keys.is_some() && epoch == Epoch::Handshake {
+            if self.crypto.has_keys(EncryptionLevel::Initial) && epoch == Epoch::Handshake {
                 // A server stops sending and processing Initial packets when it receives its first Handshake packet.
                 self.discard_space(now, Epoch::Initial);
             }
-            if self.crypto.zero_rtt_crypto.is_some() && is_1rtt {
+            if self.crypto.has_keys(EncryptionLevel::ZeroRtt) && is_1rtt {
                 // Discard 0-RTT keys soon after receiving a 1-RTT packet
                 self.set_key_discard_timer(now, epoch)
             }
@@ -2655,8 +2655,7 @@ impl Connection {
                 *token = Bytes::new();
             }
         }
-        let space = &mut self.crypto.spaces[epoch];
-        space.keys = None;
+        self.crypto.discard_keys(epoch);
         // Only initial path is used for Initial and Handshake epochs
         let path_id = PathId::INITIAL;
         let path = self
@@ -3758,7 +3757,7 @@ impl Connection {
                             "client sent HANDSHAKE_DONE",
                         ));
                     }
-                    if self.crypto.spaces[Epoch::Handshake].keys.is_some() {
+                    if self.crypto.has_keys(EncryptionLevel::Handshake) {
                         self.discard_space(now, Epoch::Handshake);
                     }
                 }

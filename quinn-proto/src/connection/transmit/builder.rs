@@ -210,19 +210,19 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             .encryption_keys(epoch, conn.side.side())
             .expect("tried to build packet without encryption keys")
             .2;
-        let remaining_packet_budget = conn
+        let budget = conn
             .crypto
             .remaining_packet_budget(level)
             .expect("keys are installed");
 
         if level == EncryptionLevel::OneRtt {
             // 1-RTT keys can be rotated, so exhaustion just triggers a key update
-            if remaining_packet_budget == 0 {
+            if budget == 0 {
                 debug!("routine key update due to phase exhaustion");
                 conn.force_key_update();
             }
         } else {
-            if remaining_packet_budget == 1 {
+            if budget == 1 {
                 // We still have time to attempt a graceful close
                 conn.close_inner(
                     now,
@@ -233,7 +233,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                     },
                     true,
                 )
-            } else if remaining_packet_budget == 0 {
+            } else if budget == 0 {
                 // Confidentiality limited violated and there's nothing we can do
                 conn.kill(
                     TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into(),

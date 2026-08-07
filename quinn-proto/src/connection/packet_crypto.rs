@@ -71,7 +71,7 @@ pub(super) struct CryptoState {
     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
     pub(super) zero_rtt_enabled: bool,
     /// 0-RTT crypto state, cleared when no longer needed.
-    pub(super) zero_rtt_crypto: Option<ZeroRttCrypto>,
+    zero_rtt_crypto: Option<ZeroRttCrypto>,
     sent_with_zero_rtt: u64,
 
     //
@@ -260,6 +260,11 @@ impl CryptoState {
         self.zero_rtt_crypto = None;
     }
 
+    /// Discard crypto keys
+    pub(super) fn discard_keys(&mut self, epoch: Epoch) {
+        self.spaces[epoch].keys = None;
+    }
+
     /// Enable 0-RTT crypto with the given keys
     pub(super) fn enable_zero_rtt(
         &mut self,
@@ -370,7 +375,7 @@ impl CryptoState {
     /// Switch to stronger cryptography during handshake
     pub(super) fn upgrade_keys(&mut self, epoch: Epoch, crypto: Keys) {
         debug_assert!(
-            self.spaces[epoch].keys.is_none(),
+            !self.has_keys(epoch.into()),
             "already reached epoch {epoch:?}"
         );
         trace!("{:?} keys ready", epoch);
@@ -404,6 +409,16 @@ impl CryptoState {
         Some(limit.saturating_sub(sent_with_keys))
     }
 
+    /// Check if keys are available for the given encryption level
+    pub(super) fn has_keys(&self, level: EncryptionLevel) -> bool {
+        match level {
+            EncryptionLevel::Initial => self.spaces[0].keys.is_some(),
+            EncryptionLevel::ZeroRtt => self.zero_rtt_crypto.is_some(),
+            EncryptionLevel::Handshake => self.spaces[1].keys.is_some(),
+            EncryptionLevel::OneRtt => self.spaces[2].keys.is_some(),
+        }
+    }
+
     /// Number of packets encrypted with the current set of keys at `level`
     ///
     /// For [`EncryptionLevel::OneRtt`], this counter resets to zero on every key update (see
@@ -433,7 +448,7 @@ impl CryptoState {
 #[derive(Default)]
 pub(super) struct CryptoSpace {
     /// Packet protection keys for this space
-    pub(super) keys: Option<Keys>,
+    keys: Option<Keys>,
     /// Incoming cryptographic handshake stream
     pub(super) crypto_stream: Assembler,
     /// Current offset of outgoing cryptographic handshake stream
