@@ -181,23 +181,22 @@ impl CryptoState {
             // Unprotected packets also don't have packet numbers
             return Ok(None);
         }
-        let space = packet.header.space();
 
         // If multipath is disabled, we only support the initial path
         let id = path_id.unwrap_or(PathId::INITIAL);
-        if id != PathId::INITIAL && space != Space::Data {
+        let level = packet.header.level();
+        if id != PathId::INITIAL && level != EncryptionLevel::OneRtt {
             return Err(Some(TransportError::PROTOCOL_VIOLATION(
                 "Non-data packets must be sent on the initial path",
             )));
         }
+
         let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
         let packet_key_phase = packet.header.key_phase();
 
         let mut crypto_update = false;
-        let crypto = if packet.header.is_0rtt() {
-            self.remote_crypto(EncryptionLevel::ZeroRtt).unwrap().1
-        } else if packet_key_phase == self.key_phase || space != Space::Data {
-            self.remote_crypto(space.into()).unwrap().1
+        let crypto = if packet_key_phase == self.key_phase || level != EncryptionLevel::OneRtt {
+            self.remote_crypto(level).unwrap().1
         } else if let Some(prev) = self.prev_crypto.as_ref().filter(|crypto| {
             // If this packet comes prior to acknowledgment of the key update by the peer,
             // use the previous keys. Otherwise, this must be a remotely-initiated key update,

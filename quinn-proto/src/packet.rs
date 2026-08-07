@@ -402,15 +402,23 @@ impl Header {
         use Header::*;
         match *self {
             Short { .. } => Space::Data,
-            Long {
-                ty: LongType::ZeroRtt,
-                ..
-            } => Space::Data,
-            Long {
-                ty: LongType::Handshake,
-                ..
-            } => Space::Handshake,
+            Long { ty, .. } => match ty {
+                LongType::Handshake => Space::Handshake,
+                LongType::ZeroRtt => Space::Data,
+            },
             _ => Space::Initial,
+        }
+    }
+
+    pub(crate) fn level(&self) -> EncryptionLevel {
+        use Header::*;
+        match *self {
+            Short { .. } => EncryptionLevel::OneRtt,
+            Long { ty, .. } => match ty {
+                LongType::Handshake => EncryptionLevel::Handshake,
+                LongType::ZeroRtt => EncryptionLevel::ZeroRtt,
+            },
+            _ => EncryptionLevel::Initial,
         }
     }
 
@@ -430,13 +438,7 @@ impl Header {
     }
 
     pub(crate) fn is_0rtt(&self) -> bool {
-        matches!(
-            *self,
-            Self::Long {
-                ty: LongType::ZeroRtt,
-                ..
-            }
-        )
+        matches!(self.level(), EncryptionLevel::ZeroRtt)
     }
 
     pub(crate) fn dst_cid(&self) -> ConnectionId {

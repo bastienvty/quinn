@@ -3272,7 +3272,7 @@ impl Connection {
             let _guard = span.as_ref().map(|x| x.enter());
             ack_eliciting |= frame.is_ack_eliciting();
 
-            if frame.is_multipath() && packet.header.space() != Space::Data {
+            if frame.is_multipath() {
                 return Err(TransportError::PROTOCOL_VIOLATION(
                     "Multipath-specific frames MUST only be sent in 1-RTT packets",
                 ));
