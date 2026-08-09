@@ -242,7 +242,10 @@ impl<'a> Transmitter<'a> {
 
             let can_send = self.space_can_send(space, path_id, max_packet_size, false);
             let path_should_send = {
-                let needs_loss_probe = self.conn.pns(path_id, space)?.loss_probes > 0;
+                let needs_loss_probe = self
+                    .conn
+                    .pns(path_id, space)
+                    .is_some_and(|pns| pns.loss_probes > 0);
                 !can_send.is_empty() || self.conn.crypto.has_keys(space.into()) && needs_loss_probe
             };
 

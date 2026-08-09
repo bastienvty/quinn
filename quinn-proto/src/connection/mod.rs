@@ -270,19 +270,22 @@ impl Connection {
         );
         let crypto = CryptoState::new(crypto, init_cid, side, &mut rng);
         #[cfg(test)]
-        let (handshake_space, pns) = match config.deterministic_packet_numbers {
+        let (initial_pns, handshake_pns, pns) = match config.deterministic_packet_numbers {
             false => (
-                HandshakeSpace::new(now, &mut rng),
+                PacketNumberSpace::new(now, Space::Initial, &mut rng),
+                PacketNumberSpace::new(now, Space::Handshake, &mut rng),
                 PacketNumberSpace::new(now, Space::Data, &mut rng),
             ),
             true => (
-                HandshakeSpace::new_deterministic(now),
+                PacketNumberSpace::new_deterministic(now, Space::Initial),
+                PacketNumberSpace::new_deterministic(now, Space::Handshake),
                 PacketNumberSpace::new_deterministic(now, Space::Data),
             ),
         };
         #[cfg(not(test))]
-        let (handshake_space, pns) = (
-            HandshakeSpace::new(now, &mut rng),
+        let (initial_pns, handshake_pns, pns) = (
+            PacketNumberSpace::new(now, Space::Initial, &mut rng),
+            PacketNumberSpace::new(now, Space::Handshake, &mut rng),
             PacketNumberSpace::new(now, Space::Data, &mut rng),
         );
 
@@ -297,7 +300,8 @@ impl Connection {
             endpoint_config,
             crypto,
             handshake: HandshakeState {
-                space: Some(Box::new(handshake_space)),
+                initial: Some(Box::new(initial_pns)),
+                handshake: Some(Box::new(handshake_pns)),
                 local_cid: loc_cid,
                 rem_cid,
                 rem_addr: addresses.remote,
@@ -423,12 +427,36 @@ impl Connection {
     /// Every path has an Application Data space. The Initial and Handshake spaces exist
     /// only on the initial path and only until the handshake spaces are discarded.
     fn live_spaces(&self, path_id: PathId) -> impl Iterator<Item = Space> {
-        let handshaking = path_id == PathId::INITIAL && self.handshake.space.is_some();
-        let spaces: &'static [Space] = match handshaking {
-            true => &[Space::Initial, Space::Handshake, Space::Data],
-            false => &[Space::Data],
+        let spaces: &'static [Space] = if path_id != PathId::INITIAL {
+            &[Space::Data]
+        } else {
+            match (
+                self.handshake.initial.is_some(),
+                self.handshake.handshake.is_some(),
+            ) {
+                (true, true) => &[Space::Initial, Space::Handshake, Space::Data],
+                (false, true) => &[Space::Handshake, Space::Data],
+                (true, false) => &[], // should never happen
+                (false, false) => &[Space::Data],
+            }
         };
         spaces.iter().copied()
+    }
+
+    /// Tripwire for the keys/PNS lifecycle convention
+    ///
+    /// Handshake keys and their packet number space are only ever discarded together in
+    /// [`Self::discard_space`]. Every site that unwraps a handshake PNS after checking
+    /// keys relies on this.
+    fn debug_assert_keys_imply_pns(&self) {
+        debug_assert!(
+            !self.crypto.has_keys(EncryptionLevel::Initial) || self.handshake.initial.is_some(),
+            "Initial keys live without an Initial packet number space"
+        );
+        debug_assert!(
+            !self.crypto.has_keys(EncryptionLevel::Handshake) || self.handshake.handshake.is_some(),
+            "Handshake keys live without a Handshake packet number space"
+        );
     }
 
     fn ensure_path(
@@ -2696,6 +2724,7 @@ impl Connection {
             // Discard 0-RTT keys because 1-RTT keys are available.
             self.crypto.discard_zero_rtt();
         }
+        self.debug_assert_keys_imply_pns();
     }
 
     fn discard_space(&mut self, now: Instant, space: Space) {
@@ -2714,25 +2743,19 @@ impl Connection {
         }
         self.crypto.discard_keys(space);
         // Only initial path is used for Initial and Handshake spaces
+        let pns = self
+            .handshake
+            .discard(space)
+            .expect("handshake space discarded twice");
         let path_id = PathId::INITIAL;
-        let sent_packets = {
-            let pns = self
-                .pns_mut(path_id, space)
-                .expect("handshake space should not be empty before last discarding");
-            pns.time_of_last_ack_eliciting_packet = None;
-            pns.loss_time = None;
-            let sent = mem::take(&mut pns.sent_packets);
-            self.handshake.discard(space);
-            sent
-        };
-
         let path = self
             .paths
             .get_mut(path_id)
             .expect("Initial path closed before handshake is completed");
-        for (_, packet) in sent_packets.into_iter() {
+        for (_, packet) in pns.sent_packets.into_iter() {
             path.remove_in_flight(&packet)
         }
+        self.debug_assert_keys_imply_pns();
         self.set_loss_detection_timer(now, path_id)
     }
 
@@ -3074,6 +3097,7 @@ impl Connection {
                     .handshake
                     .pns_mut(Space::Initial)
                     .expect("Retry is only processed while the handshake spaces are live");
+                let next_packet_number = pns.next_packet_number;
                 if let Some(info) = pns.take(0) {
                     self.on_packet_acked(
                         now,
@@ -3085,9 +3109,10 @@ impl Connection {
                 };
 
                 self.discard_space(now, Space::Initial); // Make sure we clean up after any retransmitted Initials
-                self.handshake.retry(now, &mut self.rng);
+                self.handshake.retry(next_packet_number, now, &mut self.rng);
                 self.crypto
                     .reset_initial(&rem_cid, self.side.side(), client_hello.len() as u64);
+                self.debug_assert_keys_imply_pns();
 
                 let mut packet_space = PacketSpace::default();
                 packet_space.pending.crypto.push_back(Crypto {
@@ -4741,7 +4766,10 @@ impl SideArgs {
 }
 
 struct HandshakeState {
-    space: Option<Box<HandshakeSpace>>,
+    /// Packet number space for Initial packets, live until the Initial space is discarded
+    initial: Option<Box<PacketNumberSpace>>,
+    /// Packet number space for Handshake packets, live until the Handshake space is discarded
+    handshake: Option<Box<PacketNumberSpace>>,
 
     /// The CID we initially chose, for use during the handshake
     local_cid: ConnectionId,
@@ -4767,26 +4795,18 @@ impl HandshakeState {
     }
 
     fn pns(&self, space: Space) -> Option<&PacketNumberSpace> {
-        if let Some(pns) = self.space.as_deref() {
-            match space {
-                Space::Initial => Some(&pns.initial),
-                Space::Handshake => Some(&pns.handshake),
-                Space::Data => None,
-            }
-        } else {
-            None
+        match space {
+            Space::Initial => self.initial.as_deref(),
+            Space::Handshake => self.handshake.as_deref(),
+            Space::Data => None,
         }
     }
 
     fn pns_mut(&mut self, space: Space) -> Option<&mut PacketNumberSpace> {
-        if let Some(pns) = self.space.as_deref_mut() {
-            match space {
-                Space::Initial => Some(&mut pns.initial),
-                Space::Handshake => Some(&mut pns.handshake),
-                Space::Data => None,
-            }
-        } else {
-            None
+        match space {
+            Space::Initial => self.initial.as_deref_mut(),
+            Space::Handshake => self.handshake.as_deref_mut(),
+            Space::Data => None,
         }
     }
 
@@ -4794,42 +4814,24 @@ impl HandshakeState {
     ///
     /// Preserves `next_packet_number` so that packet numbers already sent in the
     /// original Initial flight are not reused, as required by RFC 9000 §17.2.5.
-    fn retry(&mut self, now: Instant, rng: &mut (impl Rng + ?Sized)) {
-        if let Some(pns) = self.space.as_deref_mut() {
-            let next_pn = pns.initial.next_packet_number;
-            pns.initial = PacketNumberSpace::new(now, Space::Initial, rng);
-            pns.initial.next_packet_number = next_pn;
-        }
+    fn retry(&mut self, next_packet_number: u64, now: Instant, rng: &mut (impl Rng + ?Sized)) {
+        let mut pns = PacketNumberSpace::new(now, Space::Initial, rng);
+        pns.next_packet_number = next_packet_number;
+        self.initial = Some(Box::new(pns));
     }
 
-    fn discard(&mut self, space: Space) {
-        if space == Space::Handshake && self.space.is_some() {
-            self.space = None;
-        }
-    }
-}
-
-/// The two packet number spaces only active during the QUIC handshake
-struct HandshakeSpace {
-    /// Packet number space for Initial packets
-    initial: PacketNumberSpace,
-    /// Packet number space for Handshake packets
-    handshake: PacketNumberSpace,
-}
-
-impl HandshakeSpace {
-    fn new(now: Instant, rng: &mut (impl Rng + ?Sized)) -> Self {
-        Self {
-            initial: PacketNumberSpace::new(now, Space::Initial, rng),
-            handshake: PacketNumberSpace::new(now, Space::Handshake, rng),
-        }
-    }
-
-    #[cfg(test)]
-    fn new_deterministic(now: Instant) -> Self {
-        Self {
-            initial: PacketNumberSpace::new_deterministic(now, Space::Initial),
-            handshake: PacketNumberSpace::new_deterministic(now, Space::Handshake),
+    /// Drops the packet number space of a discarded space, returning it
+    ///
+    /// Discarding the Handshake space also drops a still-live Initial space, as the
+    /// handshake is over.
+    fn discard(&mut self, space: Space) -> Option<Box<PacketNumberSpace>> {
+        match space {
+            Space::Initial => self.initial.take(),
+            Space::Handshake => {
+                self.initial = None;
+                self.handshake.take()
+            }
+            Space::Data => None,
         }
     }
 }
