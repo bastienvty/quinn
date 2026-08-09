@@ -2491,7 +2491,10 @@ fn stream_group_failover_on_path_idle() {
     while pair.time < end && !carrying_idle {
         if !pair.step() {
             if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
-                pair.time = time;
+                // Clamp the jump: once the carrying path dies the next wakeup can be the
+                // connection idle deadline, and warping there would kill the connection
+                // before the failover exchange below
+                pair.time = time.min(end);
             }
         }
         while let Some(event) = pair.client_conn_mut(client_ch).poll() {
