@@ -4,16 +4,19 @@ use super::{
     PathError, PathId,
     congestion::{CongestionType, RttEstimator},
     delivery_rate::RateSampler,
+    mtud::MtuDiscovery,
 };
 use crate::{
     FourTuple, Instant, PathConfig,
-    connection::{PacketNumberSpace, SentPacket, Side, mtud::MtuDiscovery},
+    connection::{PacketNumberSpace, SentPacket, Side},
     frame::{PathStatus, Status},
     packet::Space,
 };
 
 #[cfg(feature = "qlog")]
 use super::congestion::RecoveryMetrics;
+#[cfg(feature = "recv-ts")]
+use crate::connection::ack_recv_timestamp::AckTimestampBuilder;
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
 

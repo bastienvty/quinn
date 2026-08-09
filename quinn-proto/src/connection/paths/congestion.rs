@@ -3,10 +3,8 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use super::{PathId, delivery_rate::RateSampler};
-use crate::{
-    Duration, Instant, PathConfig, TIMER_GRANULARITY, congestion, connection::pacing::Pacer,
-};
+use super::{PathId, delivery_rate::RateSampler, pacing::Pacer};
+use crate::{Duration, Instant, PathConfig, TIMER_GRANULARITY, congestion};
 
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;

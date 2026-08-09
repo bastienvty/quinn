@@ -19,9 +19,6 @@ use crate::{
     token::ResetToken,
 };
 
-#[cfg(feature = "recv-ts")]
-use crate::connection::ack_recv_timestamp::AckTimestampBuilder;
-
 mod congestion;
 pub use congestion::RttEstimator;
 
@@ -32,6 +29,9 @@ pub(super) use data::{PathData, PathDataState};
 mod delivery_rate;
 pub(super) use delivery_rate::PacketState;
 pub use delivery_rate::RateSampler;
+
+mod mtud;
+mod pacing;
 
 /// Access to a single active path of a connection
 ///

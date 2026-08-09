@@ -16,7 +16,7 @@ struct Paced {
 /// The bucket refills at a rate slightly faster
 /// than one congestion window per RTT, as recommended in
 /// <https://tools.ietf.org/html/draft-ietf-quic-recovery-34#section-7.7>
-pub(super) struct Pacer {
+pub(crate) struct Pacer {
     capacity: u64,
     last_window: u64,
     last_mtu: u16,

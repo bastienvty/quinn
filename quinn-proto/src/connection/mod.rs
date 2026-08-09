@@ -51,9 +51,6 @@ mod datagrams;
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
 
-mod mtud;
-mod pacing;
-
 mod packet_crypto;
 use packet_crypto::CryptoState;
 
