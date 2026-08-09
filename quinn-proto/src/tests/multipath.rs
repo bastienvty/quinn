@@ -8,8 +8,6 @@ use super::*;
 
 const MAX_ADD_PATHS: PathId = PathId(2);
 
-// TODO(@bastienvty): use pair.time instead of Instant::now() everywhere
-
 /// Returns a connected client-server pair with multipath enabled
 fn multipath_pair(
     client_max_add_paths: PathId,
@@ -300,8 +298,9 @@ fn max_path_id() {
     assert_eq!(stats.frame_rx.path_new_connection_id, client_new_cids);
 
     // Server increases MAX_PATH_ID
+    let now = pair.time;
     pair.server_conn_mut(server_ch)
-        .set_max_path_id(Instant::now(), MAX_ADD_PATHS);
+        .set_max_path_id(now, MAX_ADD_PATHS);
     pair.drive();
     let stats = pair
         .server_conn_mut(server_ch)
@@ -319,8 +318,9 @@ fn max_path_id() {
     assert_eq!(stats.frame_rx.path_new_connection_id, client_new_cids);
 
     // Client increases MAX_PATH_ID, as it is greater than server's, no new CIDs are sent
+    let now = pair.time;
     pair.client_conn_mut(client_ch)
-        .set_max_path_id(Instant::now(), PathId(MAX_ADD_PATHS.0 + 1));
+        .set_max_path_id(now, PathId(MAX_ADD_PATHS.0 + 1));
     pair.drive();
     let stats = pair
         .client_conn_mut(client_ch)
@@ -341,9 +341,10 @@ fn paths_blocked() {
 
     let local = pair.client.addr;
     let remote = pair.server.addr;
+    let now = pair.time;
     assert_matches!(
         pair.client_conn_mut(client_ch)
-            .open_path(Instant::now(), local, remote, None),
+            .open_path(now, local, remote, None),
         Err(PathError::MaxPathIdReached(MaxPathIdError::Both))
     );
     pair.drive();
@@ -368,10 +369,11 @@ fn paths_blocked() {
     assert_eq!(stats.frame_rx.paths_blocked, 1);
 
     // Client increases MAX_PATH_ID to 1 but cannot open a path as server's max is still 0
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
-    client_conn.set_max_path_id(Instant::now(), PathId(1));
+    client_conn.set_max_path_id(now, PathId(1));
     assert_matches!(
-        client_conn.open_path(Instant::now(), local, remote, None),
+        client_conn.open_path(now, local, remote, None),
         Err(PathError::MaxPathIdReached(MaxPathIdError::Remote))
     );
     pair.drive();
@@ -402,7 +404,7 @@ fn paths_blocked() {
 
     // Server increases MAX_PATH_ID to 2, client can now open a path but cannot open another one
     // as its max is only 1
-    let now = Instant::now();
+    let now = pair.time;
     pair.server_conn_mut(client_ch)
         .set_max_path_id(now, PathId(2));
     pair.drive();
@@ -441,17 +443,19 @@ fn path_cids_blocked() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = multipath_pair(PathId(0), PathId(1));
 
+    let now = pair.time;
     pair.client_conn_mut(client_ch)
-        .set_max_path_id(Instant::now(), PathId(1));
+        .set_max_path_id(now, PathId(1));
     pair.drive_client();
 
     // Client will not have received any CIDs before trying to open a path,
     // resulting in RemoteCidsExhausted error.
     let local = pair.client.addr;
     let remote = pair.server.addr;
+    let now = pair.time;
     assert_matches!(
         pair.client_conn_mut(client_ch)
-            .open_path(Instant::now(), local, remote, None),
+            .open_path(now, local, remote, None),
         Err(PathError::RemoteCidsExhausted)
     );
     pair.drive();
@@ -654,8 +658,9 @@ fn cid_retirement() {
 
     // Server retires current active remote CIDs
     for path_id in 0..MAX_ADD_PATHS.0 + 1 {
+        let now = pair.time;
         pair.server_conn_mut(server_ch)
-            .rotate_local_cid(PathId(path_id), 1, Instant::now());
+            .rotate_local_cid(PathId(path_id), 1, now);
     }
 
     pair.drive();
@@ -679,10 +684,11 @@ fn cid_retirement() {
     for path_id in 0..MAX_ADD_PATHS.0 + 1 {
         pair.client_conn_mut(client_ch)
             .ping_on_path(PathId(path_id));
+        let now = pair.time;
         pair.server_conn_mut(server_ch).rotate_local_cid(
             PathId(path_id),
             next_retire_prior_to,
-            Instant::now(),
+            now,
         );
     }
     pair.drive();
@@ -705,9 +711,10 @@ fn open_path() {
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     let client_conn = pair.client_conn_mut(client_ch);
@@ -740,9 +747,10 @@ fn path_validation_failure() {
         SERVER_PORTS.lock().unwrap().next().unwrap(),
     );
     let client_addr = pair.client.addr;
+    let now = pair.time;
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, wrong_server_addr, None)
+        .open_path(now, client_addr, wrong_server_addr, None)
         .unwrap();
 
     pair.drive();
@@ -766,9 +774,10 @@ fn path_abandon_unconfirmed() {
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -776,9 +785,10 @@ fn path_abandon_unconfirmed() {
     while pair.client_conn_mut(client_ch).poll().is_some() {}
     while pair.server_conn_mut(server_ch).poll().is_some() {}
 
+    let now = pair.time;
     assert!(
         pair.client_conn_mut(client_ch)
-            .close_path(Instant::now(), path_id)
+            .close_path(now, path_id)
             .is_ok()
     );
 
@@ -806,15 +816,17 @@ fn close_path() {
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let path_one = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
     client_conn.poll().unwrap(); // Validated
-    assert!(client_conn.close_path(Instant::now(), PATH_CLOSE).is_ok());
+    assert!(client_conn.close_path(now, PATH_CLOSE).is_ok());
     pair.drive();
     let client_conn = pair.client_conn_mut(client_ch);
     assert_matches!(
@@ -852,9 +864,10 @@ fn close_path_stops_pinned_stream() {
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let path_one = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -872,9 +885,10 @@ fn close_path_stops_pinned_stream() {
         send.write(b"payload").unwrap();
     }
 
+    let now = pair.time;
     assert!(
         pair.client_conn_mut(client_ch)
-            .close_path(Instant::now(), path_one)
+            .close_path(now, path_one)
             .is_ok()
     );
     pair.drive();
@@ -903,9 +917,10 @@ fn close_last_path() {
     let _guard = subscribe();
     let (mut pair, client_ch, _server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
 
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
     let err = client_conn
-        .close_path(Instant::now(), PathId::INITIAL)
+        .close_path(now, PathId::INITIAL)
         .err()
         .unwrap();
     assert_matches!(err, ClosePathError::LastPath);
@@ -947,9 +962,10 @@ fn stateless_reset_token() {
     // Open additional path
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let path_id_1 = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -987,9 +1003,10 @@ fn paths_available_backup() {
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
     let _path_one = client_conn
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -1059,9 +1076,10 @@ fn key_update() {
 
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let client_conn = pair.client_conn_mut(client_ch);
     let add_path = client_conn
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
 
@@ -1126,9 +1144,10 @@ fn key_update() {
         0
     );
 
+    let now = pair.time;
     assert!(
         pair.client_conn_mut(client_ch)
-            .close_path(Instant::now(), PathId::INITIAL)
+            .close_path(now, PathId::INITIAL)
             .is_ok()
     );
     pair.drive();
@@ -1204,17 +1223,19 @@ fn zero_rtt() {
     // Open an additional path
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
+    let now = pair.time;
     let _path_one = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
     while pair.server_conn_mut(server_ch).poll().is_some() {}
 
     // Close the initial path, keeping only the additional path
+    let now = pair.time;
     pair.client_conn_mut(client_ch)
-        .close_path(Instant::now(), PathId::INITIAL)
+        .close_path(now, PathId::INITIAL)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1337,9 +1358,10 @@ fn datagram_send_on_group() {
     let server_addr = pair.server.addr;
 
     // Open and validate a second path
+    let now = pair.time;
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1416,9 +1438,10 @@ fn datagram_round_robin_across_groups() {
     let server_addr = pair.server.addr;
 
     // Open and validate a second path
+    let now = pair.time;
     let path_id = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1483,13 +1506,15 @@ fn pair_with_divergent_mtu_groups() -> (Pair, ConnectionHandle, ConnectionHandle
         mtu_discovery_config: None,
         ..PathConfig::default()
     };
+    let now = pair.time;
     let small_path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, Some(small))
+        .open_path(now, client_addr, server_addr, Some(small))
         .unwrap();
+    let now = pair.time;
     let large_path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, Some(large))
+        .open_path(now, client_addr, server_addr, Some(large))
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1556,13 +1581,15 @@ fn max_size_on_group_bounds_to_smallest_candidate() {
         mtu_discovery_config: None,
         ..PathConfig::default()
     };
+    let now = pair.time;
     let small_path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, Some(small))
+        .open_path(now, client_addr, server_addr, Some(small))
         .unwrap();
+    let now = pair.time;
     let large_path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, Some(large))
+        .open_path(now, client_addr, server_addr, Some(large))
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1640,13 +1667,15 @@ fn datagram_group_failover_to_smaller_mtu() {
         mtu_discovery_config: None,
         ..PathConfig::default()
     };
+    let now = pair.time;
     let small_path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, Some(small))
+        .open_path(now, client_addr, server_addr, Some(small))
         .unwrap();
+    let now = pair.time;
     let large_path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, Some(large))
+        .open_path(now, client_addr, server_addr, Some(large))
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1710,8 +1739,9 @@ fn datagram_group_failover_to_smaller_mtu() {
     pair.client_datagrams(client_ch)
         .send_on_group(group, vec![0u8; max].into(), false)
         .unwrap();
+    let now = pair.time;
     pair.client_conn_mut(client_ch)
-        .close_path(Instant::now(), large_path)
+        .close_path(now, large_path)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1746,10 +1776,11 @@ fn per_path_idle_timeout() {
     let server_addr = pair.server.addr;
 
     // One path has a per-path idle timeout; the other has none. Only the configured one may idle.
+    let now = pair.time;
     let idle_path = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -1759,8 +1790,9 @@ fn per_path_idle_timeout() {
         )
         .unwrap();
     // A sibling path with no idle timeout, which must never report idle.
+    let now = pair.time;
     pair.client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -1798,9 +1830,10 @@ fn per_path_keep_alive() {
     let server_addr = pair.server.addr;
 
     // The warm path is kept answered by a keep-alive shorter than its idle timeout.
+    let now = pair.time;
     pair.client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -1811,10 +1844,11 @@ fn per_path_keep_alive() {
         )
         .unwrap();
     // Same idle timeout, but no keep-alive, so this one must idle out.
+    let now = pair.time;
     let idle_path = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -1861,10 +1895,11 @@ fn per_path_pto_failure() {
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
 
+    let now = pair.time;
     let path = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -1930,10 +1965,11 @@ fn pto_failover_retransmits_stranded_data() {
     let server_addr = pair.server.addr;
 
     // Two usable paths, round-robined: INITIAL plus a freshly opened one.
+    let now = pair.time;
     let path = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2037,9 +2073,10 @@ fn return_path_failure_spills_acks_to_healthy_path() {
     let server_addr = pair.server.addr;
 
     // Two usable paths, round-robined: INITIAL plus a freshly opened one.
+    let now = pair.time;
     let path = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -2103,10 +2140,11 @@ fn idle_path_warms_its_mtu() {
 
     // A backup path: small initial MTU, MTU discovery on (the default), kept alive on a short
     // interval, and a long idle timeout so it stays up. It carries no stream or datagram data.
+    let now = pair.time;
     let cold = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2157,13 +2195,15 @@ fn all_paths_probe_mtu_promptly() {
         initial_mtu: 1200,
         ..PathConfig::default()
     };
+    let now = pair.time;
     let p1 = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, Some(low()))
+        .open_path(now, client_addr, server_addr, Some(low()))
         .unwrap();
+    let now = pair.time;
     let p2 = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, Some(low()))
+        .open_path(now, client_addr, server_addr, Some(low()))
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
@@ -2203,10 +2243,11 @@ fn cold_backup_path_is_not_probed() {
     let server_addr = pair.server.addr;
 
     // Configured to be probed and idle-tracked, but then demoted to backup, which makes it cold.
+    let now = pair.time;
     let cold = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2296,14 +2337,16 @@ fn warm_standby_path_is_kept_alive() {
     let client_addr = pair.client.addr;
     let server_addr = pair.server.addr;
 
+    let now = pair.time;
     let carrying = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
+    let now = pair.time;
     let warm = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2365,10 +2408,11 @@ fn stream_group_failover_on_path_idle() {
 
     // The priority-0 carrying path idles out quickly; the priority-1 backup is given a long idle
     // timeout so it survives to take over.
+    let now = pair.time;
     let carrying = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2377,10 +2421,11 @@ fn stream_group_failover_on_path_idle() {
             }),
         )
         .unwrap();
+    let now = pair.time;
     let backup = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2505,10 +2550,11 @@ fn stream_group_failover_on_path_pto() {
     let server_addr = pair.server.addr;
 
     // Default config: no idle timeout, no keep-alive, so only repeated PTOs can fail a path.
+    let now = pair.time;
     let carrying = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2517,10 +2563,11 @@ fn stream_group_failover_on_path_pto() {
             }),
         )
         .unwrap();
+    let now = pair.time;
     let backup = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2612,10 +2659,11 @@ fn stream_group_failover_on_keep_alive_pto() {
     let server_addr = pair.server.addr;
 
     // The carrying path is kept warm by a keep-alive; the backup is left alone.
+    let now = pair.time;
     let carrying = pair
         .client_conn_mut(client_ch)
         .open_path(
-            Instant::now(),
+            now,
             client_addr,
             server_addr,
             Some(PathConfig {
@@ -2625,9 +2673,10 @@ fn stream_group_failover_on_keep_alive_pto() {
             }),
         )
         .unwrap();
+    let now = pair.time;
     let backup = pair
         .client_conn_mut(client_ch)
-        .open_path(Instant::now(), client_addr, server_addr, None)
+        .open_path(now, client_addr, server_addr, None)
         .unwrap();
     pair.drive();
     while pair.client_conn_mut(client_ch).poll().is_some() {}
