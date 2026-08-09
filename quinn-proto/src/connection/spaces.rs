@@ -20,6 +20,58 @@ pub(super) struct PacketSpace {
     pub(super) pending: Retransmits,
 }
 
+/// Identifies one packet number space of a connection
+///
+/// The Initial and Handshake spaces are connection-scoped: they exist on the initial
+/// path only, until they are discarded. The Application Data space is per path, so
+/// only its variant carries a [`PathId`]. Invalid combinations like "Initial on path 3"
+/// are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SpaceId {
+    Initial,
+    Handshake,
+    Data(PathId),
+}
+
+impl SpaceId {
+    pub(crate) fn new(space: Space, path_id: PathId) -> Self {
+        match space {
+            Space::Initial | Space::Handshake => {
+                debug_assert_eq!(
+                    path_id,
+                    PathId::INITIAL,
+                    "handshake spaces exist on the initial path only"
+                );
+                match space {
+                    Space::Initial => Self::Initial,
+                    _ => Self::Handshake,
+                }
+            }
+            Space::Data => Self::Data(path_id),
+        }
+    }
+
+    /// The wire-level space this packet number space belongs to
+    pub(crate) fn space(self) -> Space {
+        match self {
+            Self::Initial => Space::Initial,
+            Self::Handshake => Space::Handshake,
+            Self::Data(_) => Space::Data,
+        }
+    }
+
+    /// The network path whose state this space rides on
+    ///
+    /// Loss detection, RTT, and congestion for the handshake spaces use the initial
+    /// path's network state.
+    pub(crate) fn path(self) -> PathId {
+        match self {
+            Self::Initial | Self::Handshake => PathId::INITIAL,
+            Self::Data(path_id) => path_id,
+        }
+    }
+}
+
 pub(super) struct PacketNumberSpace {
     pub(super) dedup: Dedup,
     /// Highest received packet number, if any

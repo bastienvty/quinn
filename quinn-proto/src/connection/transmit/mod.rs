@@ -23,6 +23,7 @@ use tracing::{debug, trace};
 use super::{
     Connection, ConnectionSide, Event, MIN_PACKET_SPACE, PathsView, Retransmits, SendableFrames,
     StateType, StreamsState, ThinRetransmits, TransportParameters,
+    spaces::SpaceId,
     paths::{PathError, PathEvent, PathId, PathMap, PathState, PathStatusType},
     timer::{BaseTimer, ConnTimer},
 };
@@ -244,7 +245,7 @@ impl<'a> Transmitter<'a> {
             let path_should_send = {
                 let needs_loss_probe = self
                     .conn
-                    .pns(path_id, space)
+                    .pns(SpaceId::new(space, path_id))
                     .is_some_and(|pns| pns.loss_probes > 0);
                 !can_send.is_empty() || self.conn.crypto.has_keys(space.into()) && needs_loss_probe
             };
@@ -648,7 +649,7 @@ impl<'a> Transmitter<'a> {
 
         // Send MTU probe if necessary
         if builder.is_empty() {
-            let pns = self.conn.pns_mut(path_id, space)?;
+            let pns = self.conn.pns_mut(SpaceId::new(space, path_id))?;
             std::mem::take(&mut pns.mtu_probe);
             let next_pn = pns.peek();
             let probe_size = self
@@ -799,7 +800,7 @@ impl<'a> Transmitter<'a> {
             // safe: only spaces with keys reach here
             if !self
                 .conn
-                .pns(path_id, space)
+                .pns(SpaceId::new(space, path_id))
                 .unwrap()
                 .pending_acks
                 .ranges()
@@ -937,7 +938,7 @@ impl<'a> Transmitter<'a> {
             return true;
         }
 
-        match self.conn.pns(path_id, space).unwrap().loss_probes {
+        match self.conn.pns(SpaceId::new(space, path_id)).unwrap().loss_probes {
             0 => builder.start_new_datagram(DatagramKind::Normal),
             _ => {
                 // We need something to send for a tail-loss probe.
@@ -945,7 +946,7 @@ impl<'a> Transmitter<'a> {
                     space == Space::Data && self.conn.peer_supports_ack_frequency();
                 self.maybe_queue_probe(path_id, space, request_immediate_ack);
 
-                self.conn.pns_mut(path_id, space).unwrap().loss_probes -= 1;
+                self.conn.pns_mut(SpaceId::new(space, path_id)).unwrap().loss_probes -= 1;
 
                 // Clamp the datagram to at most the minimum MTU to ensure that loss
                 // probes can get through and enable recovery even if the path MTU
@@ -971,7 +972,7 @@ impl<'a> Transmitter<'a> {
     /// anti-amplification deadlock and we just make something up.
     #[hotpath::measure]
     fn maybe_queue_probe(&mut self, path_id: PathId, space: Space, request_immediate_ack: bool) {
-        let Some(pns) = self.conn.pns_mut(path_id, space) else {
+        let Some(pns) = self.conn.pns_mut(SpaceId::new(space, path_id)) else {
             return;
         };
         if pns.loss_probes == 0 {
@@ -1047,7 +1048,7 @@ impl<'a> Transmitter<'a> {
 
         if builder.sent_frames().largest_acked.is_some() {
             self.conn
-                .pns_mut(path_id, space)
+                .pns_mut(SpaceId::new(space, path_id))
                 .unwrap()
                 .pending_acks
                 .acks_sent();

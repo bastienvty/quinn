@@ -898,13 +898,6 @@ const SHORT_RESERVED_BITS: u8 = 0x18;
 const LONG_RESERVED_BITS: u8 = 0x0c;
 const KEY_PHASE_BIT: u8 = 0x04;
 
-// TODO(@bastienvty): merge path id with space to gain place in methods that needs both
-// Initial and handshake only concern Path ID 0
-// enum SpaceId {
-//     Initial,
-//     Handshake,
-//     Data(PathId),
-// }
 
 /// Packet number spaces of QUIC packets
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]

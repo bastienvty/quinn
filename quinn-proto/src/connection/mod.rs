@@ -70,7 +70,8 @@ mod spaces;
 pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
 use spaces::{
-    PacketNumberSpace, PacketSpace, Retransmits, SendableFrames, SentPacket, ThinRetransmits,
+    PacketNumberSpace, PacketSpace, Retransmits, SendableFrames, SentPacket, SpaceId,
+    ThinRetransmits,
 };
 
 mod state;
@@ -399,17 +400,17 @@ impl Connection {
         }
     }
 
-    fn pns(&self, path_id: PathId, space: Space) -> Option<&PacketNumberSpace> {
+    fn pns(&self, space: SpaceId) -> Option<&PacketNumberSpace> {
         match space {
-            Space::Data => Some(&self.paths.get(path_id)?.pns),
-            Space::Initial | Space::Handshake => self.handshake.pns(space),
+            SpaceId::Initial | SpaceId::Handshake => self.handshake.pns(space.space()),
+            SpaceId::Data(path_id) => Some(&self.paths.get(path_id)?.pns),
         }
     }
 
-    fn pns_mut(&mut self, path_id: PathId, space: Space) -> Option<&mut PacketNumberSpace> {
+    fn pns_mut(&mut self, space: SpaceId) -> Option<&mut PacketNumberSpace> {
         match space {
-            Space::Data => Some(&mut self.paths.get_mut(path_id)?.pns),
-            Space::Initial | Space::Handshake => self.handshake.pns_mut(space),
+            SpaceId::Initial | SpaceId::Handshake => self.handshake.pns_mut(space.space()),
+            SpaceId::Data(path_id) => Some(&mut self.paths.get_mut(path_id)?.pns),
         }
     }
 
@@ -1085,7 +1086,7 @@ impl Connection {
 
     /// Ping the remote endpoint through a specific path
     pub fn ping_on_path(&mut self, path_id: PathId) {
-        if let Some(pns) = self.pns_mut(path_id, self.highest_space) {
+        if let Some(pns) = self.pns_mut(SpaceId::new(self.highest_space, path_id)) {
             pns.ping_pending = true;
         } else {
             trace!("PING: No PacketNumberSpace for path ID {}", path_id);
@@ -1518,7 +1519,7 @@ impl Connection {
         // safe: from here every unwrap on path_id is safe. The handshake PNS unwraps are
         // safe too: an ACK in a handshake space was decrypted with that space's keys, and
         // keys and PNS are discarded together in `discard_space`.
-        let pns = self.pns_mut(path_id, space).unwrap();
+        let pns = self.pns_mut(SpaceId::new(space, path_id)).unwrap();
         if ack.largest >= pns.next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
@@ -1569,7 +1570,7 @@ impl Connection {
                 continue;
             };
             {
-                let pns = self.pns_mut(path_id, space).unwrap();
+                let pns = self.pns_mut(SpaceId::new(space, path_id)).unwrap();
                 if !info.ack_eliciting && packet > pns.largest_ack_eliciting_sent {
                     pns.unacked_non_ack_eliciting_tail =
                         pns.unacked_non_ack_eliciting_tail.checked_sub(1).unwrap();
@@ -1581,7 +1582,7 @@ impl Connection {
                 // our earlier ACKs were lost, but allows for simpler state tracking. See
                 // discussion at
                 // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
-                let acked_pns = self.pns_mut(path_id, space).unwrap();
+                let acked_pns = self.pns_mut(SpaceId::new(space, path_id)).unwrap();
                 acked_pns.pending_acks.subtract_below(acked);
             }
             ack_eliciting_acked |= info.ack_eliciting;
@@ -1634,7 +1635,7 @@ impl Connection {
         }
 
         // Restore sent_packets
-        let pns = self.pns_mut(path_id, space).unwrap();
+        let pns = self.pns_mut(SpaceId::new(space, path_id)).unwrap();
         pns.sent_packets = sent_packets;
 
         let largest_acked = pns.largest_acked_packet;
@@ -1866,7 +1867,7 @@ impl Connection {
             // Conventional loss probe
             _ => 2,
         };
-        let Some(pns) = self.pns_mut(path_id, space) else {
+        let Some(pns) = self.pns_mut(SpaceId::new(space, path_id)) else {
             debug_assert!(false, "PTO fired for discarded space {space:?}");
             return;
         };
@@ -2050,7 +2051,7 @@ impl Connection {
         // Packets sent before this time are deemed lost.
         let lost_send_time = now.checked_sub(loss_delay).unwrap();
         // safe: only called for live spaces
-        let pns = self.pns_mut(path_id, space).unwrap();
+        let pns = self.pns_mut(SpaceId::new(space, path_id)).unwrap();
         pns.loss_time = None;
         let largest_acked_packet = pns.largest_acked_packet.unwrap();
 
@@ -2162,7 +2163,7 @@ impl Connection {
     fn loss_time_and_space(&self, path_id: PathId) -> Option<(Instant, Space)> {
         self.live_spaces(path_id)
             .filter_map(|space| {
-                let time = self.pns(path_id, space)?.loss_time?;
+                let time = self.pns(SpaceId::new(space, path_id))?.loss_time?;
                 Some((time, space))
             })
             .min_by_key(|&(time, _)| time)
@@ -2188,7 +2189,7 @@ impl Connection {
         let mut result = None;
         for space in self.live_spaces(path_id) {
             // safe: `live_spaces` only yields spaces whose PNS exists
-            let pns = self.pns(path_id, space).unwrap();
+            let pns = self.pns(SpaceId::new(space, path_id)).unwrap();
             if !pns.has_in_flight() {
                 continue;
             }
@@ -2382,7 +2383,7 @@ impl Connection {
         path.receiving_ecn |= ecn.is_some();
         if let Some(x) = ecn {
             // safe: the packet was just authenticated, so its space is live
-            let pns = self.pns_mut(path_id, space).unwrap();
+            let pns = self.pns_mut(SpaceId::new(space, path_id)).unwrap();
             pns.ecn_counters += x;
 
             if x.is_ce() {
@@ -2414,7 +2415,7 @@ impl Connection {
             }
         }
 
-        let pns = self.pns_mut(path_id, space).unwrap();
+        let pns = self.pns_mut(SpaceId::new(space, path_id)).unwrap();
         pns.pending_acks.insert_one(packet, now);
         if pns.largest_rx_packet.is_none_or(|rx| packet >= rx) {
             pns.largest_rx_packet = Some(packet);
@@ -2902,7 +2903,7 @@ impl Connection {
                 let _guard = span.enter();
 
                 let is_duplicate = |n| {
-                    if let Some(pns) = self.pns_mut(path_id, packet.header.space()) {
+                    if let Some(pns) = self.pns_mut(SpaceId::new(packet.header.space(), path_id)) {
                         pns.dedup.insert(n)
                     } else {
                         false
@@ -4347,7 +4348,7 @@ impl Connection {
         // Packets that do not belong to known path ids are valid as long as they can be decrypted. In
         // this case we assume the initial packet number
         let rx_packet = self
-            .pns(path_id, packet.header.space())
+            .pns(SpaceId::new(packet.header.space(), path_id))
             .and_then(|pns| pns.largest_rx_packet);
         let result = self.crypto.decrypt_packet_body(
             packet,
@@ -4394,7 +4395,7 @@ impl Connection {
     /// According to the spec, this will result in an error if the remote endpoint does not support
     /// the Acknowledgement Frequency extension
     pub(crate) fn immediate_ack(&mut self, path_id: PathId) {
-        if let Some(pns) = self.pns_mut(path_id, self.highest_space) {
+        if let Some(pns) = self.pns_mut(SpaceId::new(self.highest_space, path_id)) {
             pns.immediate_ack_pending = true;
         }
     }
@@ -4423,7 +4424,7 @@ impl Connection {
 
         let mut packet = decrypted_header.packet?;
         let rx_packet = self
-            .pns(PathId(0), packet.header.space())
+            .pns(SpaceId::new(packet.header.space(), PathId(0)))
             .and_then(|pns| pns.largest_rx_packet);
         self.crypto
             .decrypt_packet_body(
