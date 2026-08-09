@@ -1761,10 +1761,8 @@ impl Connection {
                 .prev_crypto
                 .as_ref()
                 .expect("no previous keys")
-                .end_packet
-                .as_ref()
+                .end_time
                 .expect("update not acknowledged yet")
-                .1
         };
         // "When this specification is used, endpoints SHOULD wait for at least
         // three times the largest Probe Timeout (PTO)"
@@ -4299,16 +4297,14 @@ impl Connection {
             None => return Ok(None),
         };
 
-        if result.outgoing_key_update_acked {
-            if let Some(prev) = self.crypto.prev_crypto.as_mut() {
-                prev.end_packet = Some((result.number, now));
-                self.set_key_discard_timer(now, packet.header.space());
-            }
+        if result.new_phase && self.crypto.record_phase_boundary(path_id, result.number, now) {
+            self.set_key_discard_timer(now, packet.header.space());
         }
 
         if result.incoming_key_update {
             trace!("key update authenticated");
-            self.crypto.update_keys(Some((result.number, now)), true);
+            self.crypto
+                .update_keys(Some((path_id, result.number, now)), true);
             self.set_key_discard_timer(now, packet.header.space());
         }
 

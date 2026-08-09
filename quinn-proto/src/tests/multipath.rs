@@ -767,6 +767,73 @@ fn key_update_racing_path_open() {
 }
 
 #[test]
+fn key_update_prev_keys_are_per_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+
+    let now = pair.time;
+    let fast = pair
+        .client_conn_mut(client_ch)
+        .open_path(now, client_addr, server_addr, None)
+        .unwrap();
+    let now = pair.time;
+    let slow = pair
+        .client_conn_mut(client_ch)
+        .open_path(now, client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    // Run the slow path's packet numbers well ahead of the fast path's
+    for _ in 0..6 {
+        pair.client_conn_mut(client_ch).ping_on_path(slow);
+        pair.drive();
+    }
+
+    // Hold back an old-phase ack-eliciting packet in flight on the slow path
+    pair.client_conn_mut(client_ch).ping_on_path(slow);
+    pair.drive_client();
+    let delayed: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!delayed.is_empty(), "expected a held-back datagram");
+
+    // Update keys and let the fast path deliver the first new-phase packet. Its packet
+    // number, and thus the recorded phase boundary, is far below the held-back packet's.
+    pair.client_conn_mut(client_ch).force_key_update();
+    pair.client_conn_mut(client_ch).ping_on_path(fast);
+    pair.drive();
+
+    let pings_before = pair
+        .server_conn_mut(server_ch)
+        .path(slow)
+        .unwrap()
+        .stats()
+        .frame_rx
+        .ping;
+
+    // The held-back packet is from the old phase with a number above the fast path's
+    // boundary. Packet numbers are per path, so it must still decrypt with the
+    // previous keys.
+    pair.server.inbound.extend(delayed);
+    pair.drive();
+
+    assert!(!pair.server_conn_mut(server_ch).is_closed());
+    let pings_after = pair
+        .server_conn_mut(server_ch)
+        .path(slow)
+        .unwrap()
+        .stats()
+        .frame_rx
+        .ping;
+    assert!(
+        pings_after > pings_before,
+        "old-phase packet on the slow path should decrypt with the previous keys"
+    );
+}
+
+#[test]
 fn path_validation_failure() {
     let _guard = subscribe();
     let (mut pair, client_ch, _) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);

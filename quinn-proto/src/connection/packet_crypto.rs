@@ -1,3 +1,4 @@
+use identity_hash::IntMap;
 use rand::Rng;
 use std::mem;
 use tracing::{debug, trace};
@@ -22,8 +23,9 @@ pub(super) struct UnprotectHeaderResult {
 pub(super) struct DecryptPacketResult {
     /// The packet number
     pub(super) number: u64,
-    /// Whether a locally initiated key update has been acknowledged by the peer
-    pub(super) outgoing_key_update_acked: bool,
+    /// Whether the packet was a 1-RTT packet in the current key phase while previous
+    /// keys are still retained, making it a phase-boundary candidate for its path
+    pub(super) new_phase: bool,
     /// Whether the peer has initiated a key update
     pub(super) incoming_key_update: bool,
 }
@@ -32,17 +34,16 @@ pub(super) struct PrevCrypto {
     /// The keys used for the previous key phase, temporarily retained to decrypt packets sent by
     /// the peer prior to its own key update.
     keys: KeyPair<Box<dyn PacketKey>>,
-    /// The incoming packet that ends the interval for which these keys are applicable, and the time
-    /// of its receipt.
+    /// Per path, the first packet number received in the new key phase
     ///
-    /// Incoming packets should be decrypted using these keys iff this is `None` or their packet
-    /// number is lower. `None` indicates that we have not yet received a packet using newer keys,
-    /// which implies that the update was locally initiated.
-    // TODO(@bastienvty): this boundary is only meaningful on the path it was recorded from.
-    // With per-path packet number spaces, an old-phase packet reordered onto another path can
-    // compare against the wrong boundary, select the wrong keys and be dropped. Track the
-    // old/new phase boundary per path instead.
-    pub(super) end_packet: Option<(u64, Instant)>,
+    /// Old-phase packets on a path should be decrypted with these (previous) keys iff the
+    /// path has no entry or their number is lower.
+    end_packet: IntMap<PathId, u64>,
+    /// When the first new-phase packet was received, on any path
+    ///
+    /// `None` means we have not yet received a packet using newer keys, which implies
+    /// that the update was locally initiated and not yet acknowledged.
+    pub(super) end_time: Option<Instant>,
     /// Whether the following key phase is from a remotely initiated update that we haven't acked
     pub(super) update_unacked: bool,
 }
@@ -206,10 +207,11 @@ impl CryptoState {
         let crypto = if packet_key_phase == self.key_phase || level != EncryptionLevel::OneRtt {
             self.remote_crypto(level).unwrap().1
         } else if let Some(prev) = self.prev_crypto.as_ref().filter(|crypto| {
-            // If this packet comes prior to acknowledgment of the key update by the peer,
-            // use the previous keys. Otherwise, this must be a remotely-initiated key update,
-            // so fall through to the final case.
-            crypto.end_packet.is_none_or(|(pn, _)| number < pn)
+            // If this packet comes prior to this path's first new-phase packet, use the
+            // previous keys. Otherwise, this must be a remotely-initiated key update, so
+            // fall through to the final case. The boundary is per path: packet numbers
+            // from different paths are not comparable.
+            crypto.end_packet.get(&id).is_none_or(|pn| number < *pn)
         }) {
             &*prev.keys.remote
         } else {
@@ -239,12 +241,9 @@ impl CryptoState {
             )));
         }
 
-        let mut outgoing_key_update_acked = false;
-        if let Some(prev) = &self.prev_crypto {
-            if prev.end_packet.is_none() && packet_key_phase == self.key_phase {
-                outgoing_key_update_acked = true;
-            }
-        }
+        let new_phase = level == EncryptionLevel::OneRtt
+            && packet_key_phase == self.key_phase
+            && self.prev_crypto.is_some();
 
         if crypto_update {
             // Validate incoming key update.
@@ -260,7 +259,7 @@ impl CryptoState {
 
         Ok(Some(DecryptPacketResult {
             number,
-            outgoing_key_update_acked,
+            new_phase,
             incoming_key_update: crypto_update,
         }))
     }
@@ -396,7 +395,7 @@ impl CryptoState {
     /// # Panics
     ///
     /// Panics If 1-RTT keys are missing.
-    pub(super) fn update_keys(&mut self, end_packet: Option<(u64, Instant)>, remote: bool) {
+    pub(super) fn update_keys(&mut self, end: Option<(PathId, u64, Instant)>, remote: bool) {
         trace!("executing key update");
         // Generate keys for the key phase after the one we're switching to, store them in
         // `next_crypto`, make the contents of `next_crypto` current, and move the current keys into
@@ -415,13 +414,42 @@ impl CryptoState {
             mem::replace(self.next_crypto.as_mut().unwrap(), new),
         );
         self.spaces[Space::Data].sent_with_keys = 0;
+        let mut end_packet = IntMap::default();
+        let mut end_time = None;
+        if let Some((path_id, number, at)) = end {
+            end_packet.insert(path_id, number);
+            end_time = Some(at);
+        }
         self.prev_crypto = Some(PrevCrypto {
             keys: old,
             end_packet,
+            end_time,
             update_unacked: remote,
         });
         self.key_phase_size = confidentiality_limit.saturating_sub(KEY_UPDATE_MARGIN);
         self.key_phase = !self.key_phase;
+    }
+
+    /// Record a path's first packet received in the new key phase after an update
+    ///
+    /// Returns whether this was the first new-phase packet on any path, i.e. the moment
+    /// a locally initiated key update is acknowledged and the previous-keys discard
+    /// countdown may start.
+    pub(super) fn record_phase_boundary(
+        &mut self,
+        path_id: PathId,
+        number: u64,
+        now: Instant,
+    ) -> bool {
+        let Some(prev) = self.prev_crypto.as_mut() else {
+            return false;
+        };
+        prev.end_packet.entry(path_id).or_insert(number);
+        if prev.end_time.is_none() {
+            prev.end_time = Some(now);
+            return true;
+        }
+        false
     }
 
     /// Switch to stronger cryptography during handshake

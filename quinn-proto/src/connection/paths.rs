@@ -202,10 +202,6 @@ impl std::fmt::Display for PathId {
     }
 }
 
-// Manual `Hash` impl that writes exactly one integer value, satisfying the
-// [`IdentityHashable`](identity_hash::IdentityHashable) contract. This allows `PathId` to be
-// used as a key in [`IntMap`](identity_hash::IntMap), where the raw `u32` is used directly as
-// the hash (no hashing computation).
 impl std::hash::Hash for PathId {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         state.write_u32(self.0);
