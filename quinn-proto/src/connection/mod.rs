@@ -51,9 +51,6 @@ mod datagrams;
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
 
-mod delivery_rate;
-pub use delivery_rate::RateSampler;
-
 mod mtud;
 mod pacing;
 
@@ -61,10 +58,10 @@ mod packet_crypto;
 use packet_crypto::CryptoState;
 
 mod paths;
-use paths::{AbandonedPaths, PathData, PathDataState, PathMap, PathState};
+use paths::{AbandonedPaths, PacketState, PathData, PathDataState, PathMap, PathState};
 pub use paths::{
     ClosePathError, MaxPathIdError, Path, PathError, PathEvent, PathId, PathStatusType,
-    RttEstimator,
+    RateSampler, RttEstimator,
 };
 
 pub(crate) mod qlog;

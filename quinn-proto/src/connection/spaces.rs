@@ -7,7 +7,6 @@ use sorted_index_buffer::SortedIndexBuffer;
 use std::{cmp, collections::VecDeque, mem, ops::Bound};
 use tracing::trace;
 
-use crate::connection::delivery_rate;
 use crate::{
     Dir, Duration, Instant, SocketAddr, StreamId, TransportError, TransportErrorCode, VarInt,
     connection::StreamsState, frame, packet::Space, range_set::ArrayRangeSet, shared::IssuedCid,
@@ -341,7 +340,7 @@ pub(super) struct SentPacket {
     pub(super) stream_frames: frame::StreamMetaVec,
 
     /// BBR Rate sampler packet state
-    pub(super) rate_sampler_state: delivery_rate::PacketState,
+    pub(super) rate_sampler_state: crate::connection::PacketState,
 }
 
 /// Retransmittable data queue
