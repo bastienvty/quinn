@@ -2759,6 +2759,20 @@ impl Connection {
         self.set_loss_detection_timer(now, path_id)
     }
 
+    /// Rebuild the Initial space after a Retry packet
+    fn reset_initial_state(
+        &mut self,
+        rem_cid: ConnectionId,
+        next_packet_number: u64,
+        crypto_offset: u64,
+        now: Instant,
+    ) {
+        self.handshake.retry(next_packet_number, now, &mut self.rng);
+        self.crypto
+            .reset_initial(&rem_cid, self.side.side(), crypto_offset);
+        self.debug_assert_keys_imply_pns();
+    }
+
     fn handle_coalesced(
         &mut self,
         now: Instant,
@@ -3109,10 +3123,12 @@ impl Connection {
                 };
 
                 self.discard_space(now, Space::Initial); // Make sure we clean up after any retransmitted Initials
-                self.handshake.retry(next_packet_number, now, &mut self.rng);
-                self.crypto
-                    .reset_initial(&rem_cid, self.side.side(), client_hello.len() as u64);
-                self.debug_assert_keys_imply_pns();
+                self.reset_initial_state(
+                    rem_cid,
+                    next_packet_number,
+                    client_hello.len() as u64,
+                    now,
+                );
 
                 let mut packet_space = PacketSpace::default();
                 packet_space.pending.crypto.push_back(Crypto {
