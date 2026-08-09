@@ -1,4 +1,3 @@
-use rand::Rng;
 use std::{
     cmp, fmt, io,
     iter::once,
@@ -99,7 +98,7 @@ impl<'a> Path<'a> {
 
     /// Queue a PING frame for transmission on this path
     pub fn ping(&mut self) {
-        self.state.pns_mut(Space::Data).ping_pending = true;
+        self.state.pns.ping_pending = true;
     }
 
     /// Returns the DSCP value of the path
@@ -240,8 +239,8 @@ pub(super) struct PathState {
     pub(super) local_cid: CidState,
     /// Queue of remote connection IDs available for use on this path
     pub(super) rem_cid: CidQueue,
-    /// Packet number space(s) active on this path
-    space: PathSpace,
+    /// Application Data packet number space (PNS) active on this path
+    pub(super) pns: PacketNumberSpace,
     /// Network-level state of this path
     pub(super) data: PathDataState,
     /// Previous path data retained during a connection migration
@@ -270,13 +269,13 @@ impl PathState {
     pub(super) fn new(
         local_cid: CidState,
         rem_cid: CidQueue,
-        space: PathSpace,
+        pns: PacketNumberSpace,
         data: Option<PathData>,
     ) -> Self {
         Self {
             local_cid,
             rem_cid,
-            space,
+            pns,
             data: match data {
                 Some(data) => PathDataState::Active(data),
                 None => PathDataState::Pending,
@@ -301,39 +300,6 @@ impl PathState {
         if let Some((_, prev_data)) = &mut self.prev {
             prev_data.remove_in_flight(packet);
         }
-    }
-
-    /// Returns the [`PacketNumberSpace`] for the given space
-    pub(super) fn pns(&self, space: Space) -> &PacketNumberSpace {
-        self.space.pns(space)
-    }
-
-    /// Returns a mutable reference to the [`PacketNumberSpace`] for the given space
-    pub(super) fn pns_mut(&mut self, space: Space) -> &mut PacketNumberSpace {
-        self.space.pns_mut(space)
-    }
-
-    /// Returns the [`PathData`] if the path is active, or `None` if it is still pending
-    pub(super) fn data_and_pns_mut(
-        &mut self,
-        space: Space,
-    ) -> (Option<&mut PathData>, &mut PacketNumberSpace) {
-        (self.data.active_mut(), self.space.pns_mut(space))
-    }
-
-    /// Transitions the path space when a space's keys are discarded
-    pub(super) fn discard_space(&mut self, space: Space) {
-        self.space.discard(space);
-    }
-
-    /// Resets the Initial packet number space after receiving a Retry packet
-    pub(super) fn retry(&mut self, now: Instant, rng: &mut (impl Rng + ?Sized)) {
-        self.space.retry(now, rng);
-    }
-
-    /// Iterates over the spaces that have distinct packet number spaces for this path
-    pub(super) fn iter_spaces(&self) -> impl Iterator<Item = Space> {
-        self.space.live().iter().copied()
     }
 
     /// Returns `true` if this path has been fully initialised with network-level data
@@ -363,144 +329,6 @@ impl fmt::Debug for PathState {
         f.debug_struct("PathState")
             .field("data", &self.data)
             .finish_non_exhaustive()
-    }
-}
-
-/// The three packet number spaces active during the QUIC handshake
-///
-/// Boxed inside [`PathSpace::Handshaking`] so that the enum is the size of a single
-/// [`PacketNumberSpace`] in the common steady state rather than three.
-pub(super) struct HandshakeSpace {
-    /// Packet number space for Initial packets.
-    initial: PacketNumberSpace,
-    /// Packet number space for Handshake packets.
-    handshake: PacketNumberSpace,
-    /// Packet number space for 1-RTT (Data) packets.
-    data: PacketNumberSpace,
-}
-
-/// The packet number spaces for a path, reflecting which QUIC spaces are still active
-///
-/// Starts as [`PathSpace::Handshaking`] and transitions to [`PathSpace::Data`] once the
-/// handshake completes and the Handshake space is discarded (see [`PathSpace::discard`]).
-pub(super) enum PathSpace {
-    /// All three packet number spaces are live (Initial, Handshake, 1-RTT).
-    Handshaking(Box<HandshakeSpace>),
-    /// Only the 1-RTT packet number space remains, after handshake completion.
-    Data(PacketNumberSpace),
-    /// Transient placeholder used inside [`PathSpace::discard`]; never observable outside it.
-    Discarding,
-}
-
-impl PathSpace {
-    /// Creates a new `PathSpace` for the given starting space
-    ///
-    /// Paths beginning at [`Space::Initial`] or [`Space::Handshake`] start in the
-    /// [`PathSpace::Handshaking`] variant. Paths beginning directly at [`Space::Data`]
-    /// (e.g. paths created after the handshake) start in [`PathSpace::Data`].
-    pub(super) fn new(now: Instant, space: Space, rng: &mut (impl Rng + ?Sized)) -> Self {
-        match space {
-            Space::Initial | Space::Handshake => Self::Handshaking(Box::new(HandshakeSpace {
-                initial: PacketNumberSpace::new(now, Space::Initial, rng),
-                handshake: PacketNumberSpace::new(now, Space::Handshake, rng),
-                data: PacketNumberSpace::new(now, Space::Data, rng),
-            })),
-            Space::Data => Self::Data(PacketNumberSpace::new(now, Space::Data, rng)),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_deterministic(now: Instant, space: Space) -> Self {
-        match space {
-            Space::Initial | Space::Handshake => Self::Handshaking(Box::new(HandshakeSpace {
-                initial: PacketNumberSpace::new_deterministic(now, Space::Initial),
-                handshake: PacketNumberSpace::new_deterministic(now, Space::Handshake),
-                data: PacketNumberSpace::new_deterministic(now, Space::Data),
-            })),
-            Space::Data => Self::Data(PacketNumberSpace::new_deterministic(now, Space::Data)),
-        }
-    }
-
-    /// Returns the [`PacketNumberSpace`] for the given space
-    ///
-    /// Panics (via `unreachable!`) if called on [`PathSpace::Discarding`], which should
-    /// never be observable outside of [`PathSpace::discard`].
-    fn pns(&self, space: Space) -> &PacketNumberSpace {
-        match self {
-            Self::Handshaking(s) => match space {
-                Space::Initial => &s.initial,
-                Space::Handshake => &s.handshake,
-                Space::Data => &s.data,
-            },
-            Self::Data(s) => s,
-            Self::Discarding => unreachable!("path space already discarded"),
-        }
-    }
-
-    /// Returns a mutable reference to the [`PacketNumberSpace`] for the given space
-    ///
-    /// Panics (via `unreachable!`) if called on [`PathSpace::Discarding`], which should
-    /// never be observable outside of [`PathSpace::discard`].
-    fn pns_mut(&mut self, space: Space) -> &mut PacketNumberSpace {
-        match self {
-            Self::Handshaking(s) => match space {
-                Space::Initial => &mut s.initial,
-                Space::Handshake => &mut s.handshake,
-                Space::Data => &mut s.data,
-            },
-            Self::Data(s) => s,
-            Self::Discarding => unreachable!("path space already discarded"),
-        }
-    }
-
-    /// Returns the spaces that have distinct packet number spaces for this path
-    ///
-    /// A [`PathSpace::Data`] path has a single [`PacketNumberSpace`] shared across all spaces.
-    /// Iterating over all three spaces would cause Initial and Handshake to alias the same PNS,
-    /// producing spurious PTO and loss-time results. This method returns only the spaces that
-    /// correspond to a genuinely distinct PNS entry.
-    fn live(&self) -> &'static [Space] {
-        match self {
-            Self::Handshaking(_) => &[Space::Initial, Space::Handshake, Space::Data],
-            Self::Data(_) => &[Space::Data],
-            Self::Discarding => &[],
-        }
-    }
-
-    /// Transitions the path space when a space's keys are discarded
-    ///
-    /// Only [`Space::Handshake`] causes a structural change: the path moves from
-    /// [`PathSpace::Handshaking`] to [`PathSpace::Data`], dropping the Initial and
-    /// Handshake packet number spaces and retaining only the 1-RTT space.
-    ///
-    /// Discarding [`Space::Initial`] does not change the variant; the caller is
-    /// responsible for clearing in-flight state in the Initial [`PacketNumberSpace`]
-    /// before calling this. [`Space::Data`] is never discarded.
-    ///
-    /// This is a no-op if the path is already in [`PathSpace::Data`] (e.g. the space
-    /// was already discarded).
-    fn discard(&mut self, space: Space) {
-        if space == Space::Handshake {
-            if matches!(self, Self::Handshaking(_)) {
-                let old = mem::replace(self, Self::Discarding);
-                let Self::Handshaking(s) = old else {
-                    unreachable!()
-                };
-                *self = Self::Data(s.data);
-            }
-        }
-    }
-
-    /// Resets the Initial packet number space after receiving a Retry packet
-    ///
-    /// Preserves `next_packet_number` so that packet numbers already sent in the
-    /// original Initial flight are not reused, as required by RFC 9000 §17.2.5.
-    fn retry(&mut self, now: Instant, rng: &mut (impl Rng + ?Sized)) {
-        if let Self::Handshaking(s) = self {
-            let next_pn = s.initial.next_packet_number;
-            s.initial = PacketNumberSpace::new(now, Space::Initial, rng);
-            s.initial.next_packet_number = next_pn;
-        }
     }
 }
 

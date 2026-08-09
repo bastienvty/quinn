@@ -120,8 +120,7 @@ impl<'a> Transmitter<'a> {
             // causing flow control deadlock (e.g. STREAM stays out-of-order and flow control stalls)
             // as the peer will never sends an ACK on that path that reveals the loss.
             if let Some(path) = self.conn.paths.get(path_id) {
-                let pns = path.pns(Space::Data);
-                if pns.pending() {
+                if path.pns.pending() {
                     return Some(path_id);
                 }
             }
@@ -243,7 +242,7 @@ impl<'a> Transmitter<'a> {
 
             let can_send = self.space_can_send(space, path_id, max_packet_size, false);
             let path_should_send = {
-                let needs_loss_probe = self.conn.paths.get(path_id)?.pns(space).loss_probes > 0;
+                let needs_loss_probe = self.conn.pns(path_id, space)?.loss_probes > 0;
                 !can_send.is_empty() || self.conn.crypto.has_keys(space.into()) && needs_loss_probe
             };
 
@@ -495,7 +494,7 @@ impl<'a> Transmitter<'a> {
                     !can_send.is_empty()
                 };
                 // 1-RTT keys are guaranteed if we are here
-                path_should_send || self.conn.paths.get(path_id)?.pns(space).loss_probes > 0
+                path_should_send || self.conn.paths.get(path_id)?.pns.loss_probes > 0
             };
 
             let send_blocked = if path_should_send {
@@ -554,7 +553,7 @@ impl<'a> Transmitter<'a> {
                             .expect("path checked above");
                         path.stats.frame_tx = stats;
                         if packet_builder.sent_frames().largest_acked.is_some() {
-                            path.pns_mut(space).pending_acks.acks_sent();
+                            path.pns.pending_acks.acks_sent();
                             self.conn.timers.stop((path_id, BaseTimer::MaxAckDelay));
                         }
                         trace!(?space, %path_id, "sent ACK-only datagram while blocked");
@@ -646,7 +645,7 @@ impl<'a> Transmitter<'a> {
 
         // Send MTU probe if necessary
         if builder.is_empty() {
-            let pns = self.conn.paths.get_mut(path_id)?.pns_mut(space);
+            let pns = self.conn.pns_mut(path_id, space)?;
             std::mem::take(&mut pns.mtu_probe);
             let next_pn = pns.peek();
             let probe_size = self
@@ -793,9 +792,16 @@ impl<'a> Transmitter<'a> {
             // a better approximate on what data has been processed. This is
             // especially important with ack delay, since the peer might not
             // have gotten any other ACK for the data earlier on.
-            let path = self.conn.paths.get_mut(path_id)?;
-            let mut stats = path.stats.frame_tx;
-            if !path.pns(space).pending_acks.ranges().is_empty() {
+            let mut stats = self.conn.paths.get_mut(path_id)?.stats.frame_tx;
+            // safe: only spaces with keys reach here
+            if !self
+                .conn
+                .pns(path_id, space)
+                .unwrap()
+                .pending_acks
+                .ranges()
+                .is_empty()
+            {
                 self.populate_acks(self.now, path_id, space, &mut packet_builder, &mut stats);
             }
 
@@ -928,7 +934,7 @@ impl<'a> Transmitter<'a> {
             return true;
         }
 
-        match self.conn.paths.get(path_id).unwrap().pns(space).loss_probes {
+        match self.conn.pns(path_id, space).unwrap().loss_probes {
             0 => builder.start_new_datagram(DatagramKind::Normal),
             _ => {
                 // We need something to send for a tail-loss probe.
@@ -936,12 +942,7 @@ impl<'a> Transmitter<'a> {
                     space == Space::Data && self.conn.peer_supports_ack_frequency();
                 self.maybe_queue_probe(path_id, space, request_immediate_ack);
 
-                self.conn
-                    .paths
-                    .get_mut(path_id)
-                    .unwrap()
-                    .pns_mut(space)
-                    .loss_probes -= 1;
+                self.conn.pns_mut(path_id, space).unwrap().loss_probes -= 1;
 
                 // Clamp the datagram to at most the minimum MTU to ensure that loss
                 // probes can get through and enable recovery even if the path MTU
@@ -967,11 +968,9 @@ impl<'a> Transmitter<'a> {
     /// anti-amplification deadlock and we just make something up.
     #[hotpath::measure]
     fn maybe_queue_probe(&mut self, path_id: PathId, space: Space, request_immediate_ack: bool) {
-        let Some(path) = self.conn.paths.get_mut(path_id) else {
+        let Some(pns) = self.conn.pns_mut(path_id, space) else {
             return;
         };
-
-        let pns = path.pns_mut(space);
         if pns.loss_probes == 0 {
             return;
         }
@@ -988,8 +987,11 @@ impl<'a> Transmitter<'a> {
         }
 
         // Retransmit the data of the oldest in-flight packet on this path
-        let path = self.conn.paths.get_mut(path_id).unwrap();
-        for packet in path.pns_mut(space).sent_packets.values_mut() {
+        let pns = match space {
+            Space::Data => &mut self.conn.paths.get_mut(path_id).unwrap().pns,
+            Space::Initial | Space::Handshake => self.conn.handshake.pns_mut(space).unwrap(),
+        };
+        for packet in pns.sent_packets.values_mut() {
             if !packet.retransmits.is_empty(&self.conn.streams) {
                 // Remove retransmitted data from the old packet so we don't end up retransmitting
                 // it *again* even if the copy we're sending now gets acknowledged.
@@ -1001,7 +1003,6 @@ impl<'a> Transmitter<'a> {
         // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
         // happen in rare cases during the handshake when the server becomes blocked by
         // anti-amplification.
-        let pns = self.conn.paths.get_mut(path_id).unwrap().pns_mut(space);
         if !pns.immediate_ack_pending {
             pns.ping_pending = true;
         }
@@ -1043,10 +1044,8 @@ impl<'a> Transmitter<'a> {
 
         if builder.sent_frames().largest_acked.is_some() {
             self.conn
-                .paths
-                .get_mut(path_id)
+                .pns_mut(path_id, space)
                 .unwrap()
-                .pns_mut(space)
                 .pending_acks
                 .acks_sent();
             self.conn.timers.stop((path_id, BaseTimer::MaxAckDelay));
@@ -1119,8 +1118,15 @@ impl<'a> Transmitter<'a> {
         }
 
         let path = self.conn.paths.get_mut(path_id).unwrap(); // safe: checked existence above
-        let (Some(data), pns) = path.data_and_pns_mut(space) else {
+        let Some(data) = path.data.active_mut() else {
             unreachable!("path must be active to populate packet");
+        };
+        // The PNS must match the packet's space: recording an Initial or Handshake packet
+        // in the path's Data PNS would corrupt loss detection for it.
+        // safe: only spaces with keys are populated
+        let pns = match space {
+            Space::Data => &mut path.pns,
+            Space::Initial | Space::Handshake => self.conn.handshake.pns_mut(space).unwrap(),
         };
         let packet_space = &mut self.conn.spaces[space];
         let is_0rtt = space == Space::Data && !self.conn.crypto.has_keys(space.into());
@@ -1472,7 +1478,11 @@ impl<'a> Transmitter<'a> {
             .paths
             .get(path_id)
             .expect("populate_acks called with nonexistent path");
-        let pns = path.pns(space);
+        // safe: ACKs are only populated for spaces with keys, and keys imply a live PNS
+        let pns = match space {
+            Space::Data => &path.pns,
+            Space::Initial | Space::Handshake => self.conn.handshake.pns(space).unwrap(),
+        };
         let ranges = pns.pending_acks.ranges();
         debug_assert!(!ranges.is_empty());
 
@@ -1550,7 +1560,7 @@ impl<'a> Transmitter<'a> {
         // Mark app-limited if we only sent ACKs or nothing
         let (data, largest_acked_packet) = match self.conn.paths.get_mut(path_id) {
             Some(path) if path.is_active() => {
-                let acked = path.pns(Space::Data).largest_acked_packet;
+                let acked = path.pns.largest_acked_packet;
                 // safe: we know the path is active
                 let data = path.data.active_mut().unwrap();
                 (data, acked)
@@ -1684,9 +1694,10 @@ impl<'a> Transmitter<'a> {
             return SendableFrames::empty();
         };
 
-        let pn = path.pns(Space::Data).peek();
-        let frame_space_1rtt =
-            packet_size.saturating_sub(self.conn.predict_1rtt_overhead(Some((pn, path_id))));
+        let frame_space_1rtt = packet_size.saturating_sub(
+            self.conn
+                .predict_1rtt_overhead(Some((path.pns.peek(), path_id))),
+        );
 
         if self
             .conn
@@ -1698,7 +1709,11 @@ impl<'a> Transmitter<'a> {
             return SendableFrames::empty();
         }
         let mut can_send = {
-            let pns = path.pns(space);
+            // safe: the keys for this space were just verified, and keys imply a live PNS
+            let pns = match space {
+                Space::Data => &path.pns,
+                Space::Initial | Space::Handshake => self.conn.handshake.pns(space).unwrap(),
+            };
             let path_exclusive = pns.ping_pending || pns.immediate_ack_pending;
 
             SendableFrames {
@@ -1845,7 +1860,15 @@ impl<'a> Transmitter<'a> {
 
         // Congestion control and pacing checks
         // Tail loss probes must not be blocked by congestion, or a deadlock could arise.
-        if !can_send.other || path.pns(space).loss_probes > 0 {
+        let loss_probes = match space {
+            Space::Data => path.pns.loss_probes,
+            Space::Initial | Space::Handshake => self
+                .conn
+                .handshake
+                .pns(space)
+                .map_or(0, |pns| pns.loss_probes),
+        };
+        if !can_send.other || loss_probes > 0 {
             return PathBlocked::No;
         }
 

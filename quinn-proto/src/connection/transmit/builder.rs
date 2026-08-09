@@ -247,7 +247,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             .encryption_keys(space, conn.side.side())
             .expect("verified");
 
-        let pns = conn.paths.get_mut(path_id)?.pns_mut(space);
+        let pns = match space {
+            Space::Initial | Space::Handshake => conn.handshake.pns_mut(space)?,
+            Space::Data => &mut conn.paths.get_mut(path_id)?.pns,
+        };
         let exact_number = match space {
             Space::Data => pns.allocate(&mut conn.rng),
             _ => pns.get_tx_number(),
@@ -432,8 +435,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         path.stats.sent_packets += 1;
         path.stats.sent_bytes += size as u64;
 
-        let (data, pns) = path.data_and_pns_mut(space);
-        let data = data.expect("packet built for non-active path");
+        let data = path
+            .data
+            .active_mut()
+            .expect("packet built for non-active path");
         let in_flight = data.in_flight.bytes;
         let generation = data.generation();
         let rate_sampler_state = data
@@ -449,6 +454,12 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             retransmits: sent.retransmits,
             stream_frames: sent.stream_frames,
             rate_sampler_state,
+        };
+
+        // safe: the keys for this space were verified when the packet was built
+        let pns = match space {
+            Space::Data => &mut path.pns,
+            Space::Initial | Space::Handshake => conn.handshake.pns_mut(space).unwrap(),
         };
         data.sent(exact_number, packet, pns);
 

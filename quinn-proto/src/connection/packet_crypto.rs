@@ -205,6 +205,7 @@ impl CryptoState {
 
         let mut crypto_update = false;
         let crypto = if packet_key_phase == self.key_phase || level != EncryptionLevel::OneRtt {
+            // safe: `unprotect_header` verified keys for this level just before
             self.remote_crypto(level).unwrap().1
         } else if let Some(prev) = self.prev_crypto.as_ref().filter(|crypto| {
             // If this packet comes prior to this path's first new-phase packet, use the
