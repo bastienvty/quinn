@@ -1542,7 +1542,7 @@ impl<'a> Transmitter<'a> {
                     path_data.pto_count,
                     path_data,
                     self.now,
-                    self.conn.orig_rem_cid,
+                    self.conn.handshake.orig_rem_cid,
                 );
             }
         }

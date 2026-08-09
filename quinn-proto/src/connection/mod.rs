@@ -167,22 +167,8 @@ pub struct Connection {
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
 
-    /// The CID we initially chose, for use during the handshake
-    handshake_cid: ConnectionId,
-    /// The CID the peer initially chose, for use during the handshake
-    rem_handshake_cid: ConnectionId,
-    /// Source ConnectionId of the first packet received from the peer
-    orig_rem_cid: ConnectionId,
-    /// Destination ConnectionId sent by the client on the first Initial
-    initial_dst_cid: ConnectionId,
-    /// The value that the server included in the Source Connection ID field of a Retry packet, if
-    /// one was received
-    retry_src_cid: Option<ConnectionId>,
-    /// Remote address used during the handshake, stored so that `disable_active_migration`
-    /// can be enforced even after the initial path is closed for the client
-    rem_handshake_addr: SocketAddr,
-
     crypto: CryptoState,
+    handshake: HandshakeState,
     paths: PathMap<PathState>,
     state: State,
     side: ConnectionSide,
@@ -300,17 +286,22 @@ impl Connection {
         let mut this = Self {
             endpoint_config,
             crypto,
-            handshake_cid: loc_cid,
-            rem_handshake_cid: rem_cid,
+            handshake: HandshakeState {
+                local_cid: loc_cid,
+                rem_cid,
+                rem_addr: addresses.remote,
+
+                orig_rem_cid: rem_cid,
+                initial_dst_cid: init_cid,
+                retry_src_cid: None,
+            },
 
             paths: PathMap::Single(initial_path),
             allow_mtud,
             state,
             side: connection_side,
             peer_params: TransportParameters::default(),
-            orig_rem_cid: rem_cid,
-            initial_dst_cid: init_cid,
-            retry_src_cid: None,
+
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
@@ -328,7 +319,6 @@ impl Connection {
             },
             timers: TimerTable::default(),
             authentication_failures: 0,
-            rem_handshake_addr: addresses.remote,
 
             close: false,
 
@@ -701,7 +691,7 @@ impl Connection {
                     path.pto_count,
                     path,
                     now,
-                    self.orig_rem_cid,
+                    self.handshake.orig_rem_cid,
                 );
 
                 if was_anti_amplification_blocked {
@@ -798,7 +788,7 @@ impl Connection {
                                         data.pto_count,
                                         data,
                                         now,
-                                        self.orig_rem_cid,
+                                        self.handshake.orig_rem_cid,
                                     );
                                 }
                             }
@@ -1180,7 +1170,7 @@ impl Connection {
         // MPQUIC spec forbids establishing new paths to the peer's handshake
         // address when the peer advertised disable_active_migration. Paths to other
         // addresses (e.g. preferred_address) remain allowed.
-        if self.peer_params.disable_active_migration && remote == self.rem_handshake_addr {
+        if self.peer_params.disable_active_migration && remote == self.handshake.rem_addr {
             return Err(PathError::ActiveMigrationDisabled);
         }
 
@@ -1888,7 +1878,7 @@ impl Connection {
                     lost_send_time,
                     space,
                     now,
-                    self.orig_rem_cid,
+                    self.handshake.orig_rem_cid,
                 );
                 let path_data = path.data.active_mut().unwrap();
                 path_data.rate_sampler.on_packet_lost(packet, &info);
@@ -2355,9 +2345,13 @@ impl Connection {
             self.spin = self.side.is_client() ^ spin;
         }
 
-        self.config
-            .qlog_sink
-            .emit_packet_received(packet, space, !is_1rtt, now, self.orig_rem_cid);
+        self.config.qlog_sink.emit_packet_received(
+            packet,
+            space,
+            !is_1rtt,
+            now,
+            self.handshake.orig_rem_cid,
+        );
     }
 
     // TODO(@bastienvty): How to handle idle paths? Draft says that there is no idle timeout for paths
@@ -2501,9 +2495,12 @@ impl Connection {
             .data
             .active_mut()
             .unwrap();
-        self.config
-            .qlog_sink
-            .emit_recovery_metrics(path.pto_count, path, now, self.orig_rem_cid);
+        self.config.qlog_sink.emit_recovery_metrics(
+            path.pto_count,
+            path,
+            now,
+            self.handshake.orig_rem_cid,
+        );
 
         Ok(())
     }
@@ -3009,13 +3006,13 @@ impl Connection {
 
                 trace!("retrying with CID {}", rem_cid);
                 let client_hello = state.client_hello.take().unwrap();
-                self.retry_src_cid = Some(rem_cid);
+                self.handshake.retry_src_cid = Some(rem_cid);
                 let path = self
                     .paths
                     .get_mut(path_id)
                     .expect("retry packet must have remote CID");
                 path.rem_cid.update_initial_cid(rem_cid);
-                self.rem_handshake_cid = rem_cid;
+                self.handshake.rem_cid = rem_cid;
 
                 let pns = path.pns_mut(Space::Initial);
                 if let Some(info) = pns.take(0) {
@@ -3079,10 +3076,10 @@ impl Connection {
                 src_cid: rem_cid,
                 ..
             } => {
-                if rem_cid != self.rem_handshake_cid {
+                if rem_cid != self.handshake.rem_cid {
                     debug!(
                         "discarding packet with mismatched remote CID: {} != {}",
-                        self.rem_handshake_cid, rem_cid
+                        self.handshake.rem_cid, rem_cid
                     );
                     return Ok(());
                 }
@@ -3181,14 +3178,13 @@ impl Connection {
                         .expect("Initial packet must have remote CID")
                         .rem_cid
                         .update_initial_cid(rem_cid);
-                    self.rem_handshake_cid = rem_cid;
-                    self.orig_rem_cid = rem_cid;
+                    self.handshake.new_rem_cid(rem_cid);
                     state.rem_cid_set = true;
                     self.state = State::handshake(state);
-                } else if rem_cid != self.rem_handshake_cid {
+                } else if rem_cid != self.handshake.rem_cid {
                     debug!(
                         "discarding packet with mismatched remote CID: {} != {}",
-                        self.rem_handshake_cid, rem_cid
+                        self.handshake.rem_cid, rem_cid
                     );
                     return Ok(());
                 }
@@ -4187,10 +4183,10 @@ impl Connection {
                 "Zero-length CIDs use is forbidden for multipath",
             ));
         }
-        if Some(self.orig_rem_cid) != params.initial_src_cid
+        if Some(self.handshake.orig_rem_cid) != params.initial_src_cid
             || (self.side.is_client()
-                && (Some(self.initial_dst_cid) != params.original_dst_cid
-                    || self.retry_src_cid != params.retry_src_cid))
+                && (Some(self.handshake.initial_dst_cid) != params.original_dst_cid
+                    || self.handshake.retry_src_cid != params.retry_src_cid))
         {
             return Err(TransportError::TRANSPORT_PARAMETER_ERROR(
                 "CID authentication failure",
@@ -4608,7 +4604,7 @@ impl Connection {
 impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("Connection")
-            .field("handshake_cid", &self.handshake_cid)
+            .field("handshake_cid", &self.handshake.local_cid)
             .finish()
     }
 }
@@ -4703,6 +4699,31 @@ impl SideArgs {
             Self::Client { .. } => Side::Client,
             Self::Server { .. } => Side::Server,
         }
+    }
+}
+
+struct HandshakeState {
+    /// The CID we initially chose, for use during the handshake
+    local_cid: ConnectionId,
+    /// The CID the peer initially chose, for use during the handshake
+    rem_cid: ConnectionId,
+    /// Remote address used during the handshake, stored so that `disable_active_migration`
+    /// can be enforced even after the initial path is closed for the client
+    rem_addr: SocketAddr,
+
+    /// Source ConnectionId of the first packet received from the peer
+    orig_rem_cid: ConnectionId,
+    /// Destination ConnectionId sent by the client on the first Initial
+    initial_dst_cid: ConnectionId,
+    /// The value that the server included in the Source Connection ID field of a Retry packet, if
+    /// one was received
+    retry_src_cid: Option<ConnectionId>,
+}
+
+impl HandshakeState {
+    fn new_rem_cid(&mut self, new: ConnectionId) {
+        self.rem_cid = new;
+        self.orig_rem_cid = new;
     }
 }
 

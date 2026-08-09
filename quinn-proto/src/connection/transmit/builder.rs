@@ -269,20 +269,20 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             },
             EncryptionLevel::ZeroRtt => Header::Long {
                 ty: LongType::ZeroRtt,
-                src_cid: conn.handshake_cid,
+                src_cid: conn.handshake.local_cid,
                 dst_cid,
                 number,
                 version,
             },
             EncryptionLevel::Handshake => Header::Long {
                 ty: LongType::Handshake,
-                src_cid: conn.handshake_cid,
+                src_cid: conn.handshake.local_cid,
                 dst_cid,
                 number,
                 version,
             },
             EncryptionLevel::Initial => Header::Initial(InitialHeader {
-                src_cid: conn.handshake_cid,
+                src_cid: conn.handshake.local_cid,
                 dst_cid,
                 token: match &conn.side {
                     ConnectionSide::Client { token, .. } => token.clone(),
@@ -523,7 +523,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             self.space,
             self.level == EncryptionLevel::ZeroRtt,
             now,
-            conn.orig_rem_cid,
+            conn.handshake.orig_rem_cid,
         );
 
         (packet_len, pad, self.sent_frames)
