@@ -44,9 +44,6 @@ pub(crate) mod ack_recv_timestamp;
 mod assembler;
 pub use assembler::Chunk;
 
-mod cid_state;
-use cid_state::CidState;
-
 mod datagrams;
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
@@ -55,7 +52,7 @@ mod packet_crypto;
 use packet_crypto::CryptoState;
 
 mod paths;
-use paths::{AbandonedPaths, PacketState, PathData, PathDataState, PathMap, PathState};
+use paths::{AbandonedPaths, CidState, PacketState, PathData, PathDataState, PathMap, PathState};
 pub use paths::{
     ClosePathError, MaxPathIdError, Path, PathError, PathEvent, PathId, PathStatusType,
     RateSampler, RttEstimator,

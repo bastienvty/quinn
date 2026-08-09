@@ -12,12 +12,12 @@ use crate::{
     cid_queue::CidQueue,
     coding,
     congestion::Controller,
-    connection::{
-        cid_state::CidState,
-        timer::{TimerTable, TrafficTimer},
-    },
+    connection::timer::{TimerTable, TrafficTimer},
     token::ResetToken,
 };
+
+mod cid_state;
+pub(super) use cid_state::CidState;
 
 mod congestion;
 pub use congestion::RttEstimator;
