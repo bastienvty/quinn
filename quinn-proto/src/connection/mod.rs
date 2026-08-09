@@ -2351,8 +2351,8 @@ impl Connection {
 
         let pns = self.paths.get_mut(path_id).unwrap().pns_mut(space);
         pns.pending_acks.insert_one(packet, now);
-        if packet >= pns.rx_packet {
-            pns.rx_packet = packet;
+        if pns.largest_rx_packet.is_none_or(|rx| packet >= rx) {
+            pns.largest_rx_packet = Some(packet);
             // Update outgoing spin bit, inverting iff we're the client
             self.spin = self.side.is_client() ^ spin;
         }
@@ -3950,8 +3950,8 @@ impl Connection {
 
         let path = self.paths.get_mut(path_id).unwrap();
         let addresses = path.data.active().unwrap().addresses;
-        let pns = path.pns_mut(Space::Data);
-        if remote != addresses.remote && is_non_probing && number == pns.rx_packet {
+        let is_largest_received_pn = Some(number) == path.pns_mut(Space::Data).largest_rx_packet;
+        if remote != addresses.remote && is_non_probing && is_largest_received_pn {
             let ConnectionSide::Server { ref server_config } = self.side else {
                 panic!("packets from unknown remote should be dropped by clients");
             };
@@ -3965,7 +3965,7 @@ impl Connection {
             self.spin = false;
         } else if local != addresses.local
             && is_non_probing
-            && number == pns.rx_packet
+            && is_largest_received_pn
             && self.side.is_client()
         {
             self.events.push_back(Event::Path(PathEvent::Migrated {
@@ -4287,8 +4287,7 @@ impl Connection {
         let rx_packet = self
             .paths
             .get(path_id)
-            .map(|p| p.pns(packet.header.space()).rx_packet)
-            .unwrap_or_default();
+            .and_then(|p| p.pns(packet.header.space()).largest_rx_packet);
         let result = self.crypto.decrypt_packet_body(
             packet,
             (self.multipath_enabled() && packet.header.space() == Space::Data).then_some(path_id),
@@ -4363,8 +4362,7 @@ impl Connection {
         let rx_packet = self
             .paths
             .get(PathId(0))
-            .map(|p| p.pns(packet.header.space()).rx_packet)
-            .unwrap_or_default();
+            .and_then(|p| p.pns(packet.header.space()).largest_rx_packet);
         self.crypto
             .decrypt_packet_body(
                 &mut packet,

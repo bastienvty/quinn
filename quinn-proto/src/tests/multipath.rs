@@ -737,6 +737,36 @@ fn open_path() {
 }
 
 #[test]
+fn key_update_racing_path_open() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _server_ch) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);
+
+    // Update keys right before opening a path. The new path's first packet (its
+    // PATH_CHALLENGE, packet number 0 in the path's own packet number space) is then
+    // the first packet the server ever sees in the new key phase.
+    pair.client_conn_mut(client_ch).force_key_update();
+
+    let client_addr = pair.client.addr;
+    let server_addr = pair.server.addr;
+    let now = pair.time;
+    let path_id = pair
+        .client_conn_mut(client_ch)
+        .open_path(now, client_addr, server_addr, None)
+        .unwrap();
+    pair.drive();
+
+    let client_conn = pair.client_conn_mut(client_ch);
+    assert!(
+        !client_conn.is_closed(),
+        "connection lost while a key update raced a path open"
+    );
+    assert_matches!(
+        client_conn.poll().unwrap(),
+        Event::Path(PathEvent::Validated { id }) if id == path_id
+    );
+}
+
+#[test]
 fn path_validation_failure() {
     let _guard = subscribe();
     let (mut pair, client_ch, _) = multipath_pair(MAX_ADD_PATHS, MAX_ADD_PATHS);

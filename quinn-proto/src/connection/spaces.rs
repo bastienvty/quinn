@@ -23,8 +23,8 @@ pub(super) struct PacketSpace {
 
 pub(super) struct PacketNumberSpace {
     pub(super) dedup: Dedup,
-    /// Highest received packet number
-    pub(super) rx_packet: u64,
+    /// Highest received packet number, if any
+    pub(super) largest_rx_packet: Option<u64>,
 
     /// Packet numbers to acknowledge
     pub(super) pending_acks: PendingAcks,
@@ -88,7 +88,7 @@ impl PacketNumberSpace {
         };
         Self {
             dedup: Dedup::new(),
-            rx_packet: 0,
+            largest_rx_packet: None,
 
             pending_acks: PendingAcks::new(),
 
@@ -120,7 +120,7 @@ impl PacketNumberSpace {
         };
         Self {
             dedup: Dedup::new(),
-            rx_packet: 0,
+            largest_rx_packet: None,
 
             pending_acks: PendingAcks::new(),
 

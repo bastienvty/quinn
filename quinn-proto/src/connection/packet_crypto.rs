@@ -38,6 +38,10 @@ pub(super) struct PrevCrypto {
     /// Incoming packets should be decrypted using these keys iff this is `None` or their packet
     /// number is lower. `None` indicates that we have not yet received a packet using newer keys,
     /// which implies that the update was locally initiated.
+    // TODO(@bastienvty): this boundary is only meaningful on the path it was recorded from.
+    // With per-path packet number spaces, an old-phase packet reordered onto another path can
+    // compare against the wrong boundary, select the wrong keys and be dropped. Track the
+    // old/new phase boundary per path instead.
     pub(super) end_packet: Option<(u64, Instant)>,
     /// Whether the following key phase is from a remotely initiated update that we haven't acked
     pub(super) update_unacked: bool,
@@ -175,7 +179,7 @@ impl CryptoState {
         &self,
         packet: &mut Packet,
         path_id: Option<PathId>,
-        rx_packet: u64,
+        rx_packet: Option<u64>,
     ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
         if !packet.header.is_protected() {
             // Unprotected packets also don't have packet numbers
@@ -191,7 +195,11 @@ impl CryptoState {
             )));
         }
 
-        let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
+        let number = packet
+            .header
+            .number()
+            .ok_or(None)?
+            .expand(rx_packet.map(|rx| rx + 1).unwrap_or_default());
         let packet_key_phase = packet.header.key_phase();
 
         let mut crypto_update = false;
@@ -239,8 +247,13 @@ impl CryptoState {
         }
 
         if crypto_update {
-            // Validate incoming key update
-            if number <= rx_packet || self.prev_crypto.as_ref().is_some_and(|x| x.update_unacked) {
+            // Validate incoming key update.
+            // If `rx_packet` is `None`, then either the path is entirely new, or we haven't
+            // received any packets on this path yet. In that case, having the first
+            // packet be a crypto update is fine.
+            if rx_packet.is_some_and(|rx| number <= rx)
+                || self.prev_crypto.as_ref().is_some_and(|x| x.update_unacked)
+            {
                 return Err(Some(TransportError::KEY_UPDATE_ERROR("")));
             }
         }
