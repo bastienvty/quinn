@@ -6,19 +6,20 @@ use tracing::{debug, trace, trace_span};
 
 use super::{SentFrames, TransmitBuf};
 #[cfg(test)]
+use crate::connection::PathId;
+#[cfg(test)]
 use crate::frame::StreamMetaVec;
 use crate::{
     ConnectionId, FrameStats, INITIAL_MTU, Instant, MIN_INITIAL_SIZE, TransportError,
     TransportErrorCode,
     coding::Encodable,
     connection::{
-        Connection, ConnectionSide, MIN_PACKET_SPACE, PathId,
-        spaces::{Retransmits, SentPacket},
+        Connection, ConnectionSide, MIN_PACKET_SPACE,
+        spaces::{Retransmits, SentPacket, SpaceId},
     },
     frame::{ConnectionClose, EncodableFrame, MaybeFrame},
     packet::{
         EncryptionLevel, FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode,
-        Space,
     },
 };
 
@@ -136,18 +137,12 @@ impl<'a> DatagramBuilder<'a> {
     }
 
     /// Accumulate space-specific padding requirements before starting a packet.
-    pub(super) fn space_pad(
-        &mut self,
-        space: Space,
-        path_id: PathId,
-        ack_eliciting: bool,
-        conn: &Connection,
-    ) {
-        match space {
-            Space::Initial if conn.side.is_client() || ack_eliciting => {
+    pub(super) fn space_pad(&mut self, space_id: SpaceId, ack_eliciting: bool, conn: &Connection) {
+        match space_id {
+            SpaceId::Initial if conn.side.is_client() || ack_eliciting => {
                 self.pad |= PadDatagram::ToMinMtu;
             }
-            Space::Data if conn.path_data(path_id).config.pad_to_mtu => {
+            SpaceId::Data(path_id) if conn.path_data(path_id).config.pad_to_mtu => {
                 self.pad |= PadDatagram::ToSegmentSize;
             }
             _ => {}
@@ -171,9 +166,8 @@ pub(super) enum DatagramKind {
 /// implements [`BufMut`] to write frames into the packet.
 pub(in crate::connection) struct PacketBuilder<'a, 'b> {
     buf: &'a mut TransmitBuf<'b>,
-    space: Space,
+    space_id: SpaceId,
     level: EncryptionLevel,
-    path_id: PathId,
     partial_encode: PartialEncode,
     ack_eliciting: bool,
     pub(super) exact_number: u64,
@@ -193,8 +187,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// violated.
     pub(super) fn new(
         now: Instant,
-        space: Space,
-        path_id: PathId,
+        space_id: SpaceId,
         dst_cid: ConnectionId,
         buf: &'a mut TransmitBuf<'b>,
         ack_eliciting: bool,
@@ -207,7 +200,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         // Initiate key update if we're approaching the confidentiality limit
         let level = conn
             .crypto
-            .encryption_keys(space, conn.side.side())
+            .encryption_keys(space_id.space(), conn.side.side())
             .expect("tried to build packet without encryption keys")
             .2;
         let budget = conn
@@ -244,19 +237,25 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         let (header_crypto, packet_crypto, level) = conn
             .crypto
-            .encryption_keys(space, conn.side.side())
+            .encryption_keys(space_id.space(), conn.side.side())
             .expect("verified");
 
-        let pns = match space {
-            Space::Initial | Space::Handshake => conn.handshake.pns_mut(space)?,
-            Space::Data => &mut conn.paths.get_mut(path_id)?.pns,
+        let pns = match space_id {
+            SpaceId::Initial | SpaceId::Handshake => conn.handshake.pns_mut(space_id.space())?,
+            SpaceId::Data(path_id) => &mut conn.paths.get_mut(path_id)?.pns,
         };
-        let exact_number = match space {
-            Space::Data => pns.allocate(&mut conn.rng),
+        let exact_number = match space_id {
+            SpaceId::Data(_) => pns.allocate(&mut conn.rng),
             _ => pns.get_tx_number(),
         };
 
-        let span = trace_span!("send", space = ?space, %path_id, pn = exact_number).entered();
+        let span = trace_span!(
+            "send",
+            space = ?space_id.space(),
+            path_id = %space_id.path(),
+            pn = exact_number
+        )
+        .entered();
 
         let number = PacketNumber::new(exact_number, pns.largest_acked_packet.unwrap_or(0));
         let header = match level {
@@ -319,9 +318,8 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         Some(Self {
             buf,
-            space,
+            space_id,
             level,
-            path_id,
             partial_encode,
             exact_number,
             short_header: header.is_short(),
@@ -419,8 +417,8 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
-        let space = self.space;
-        let path_id = self.path_id;
+        let space_id = self.space_id;
+        let path_id = space_id.path();
         let (size, padded, sent) = self.finish(conn, now);
 
         let size = match padded || ack_eliciting {
@@ -457,9 +455,11 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         };
 
         // safe: the keys for this space were verified when the packet was built
-        let pns = match space {
-            Space::Data => &mut path.pns,
-            Space::Initial | Space::Handshake => conn.handshake.pns_mut(space).unwrap(),
+        let pns = match space_id {
+            SpaceId::Data(_) => &mut path.pns,
+            SpaceId::Initial | SpaceId::Handshake => {
+                conn.handshake.pns_mut(space_id.space()).unwrap()
+            }
         };
         data.sent(exact_number, packet, pns);
 
@@ -479,7 +479,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                     conn.reset_path_idle_timeout(now, path_id);
                 }
                 if take(&mut conn.permit_idle_reset) {
-                    conn.reset_idle_timeout(now, space);
+                    conn.reset_idle_timeout(now, space_id.space());
                 }
             }
             conn.set_loss_detection_timer(now, path_id);
@@ -518,7 +518,8 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut self.buf.as_mut_slice()[encode_start..];
         self.partial_encode.finish(
-            (conn.multipath_enabled() && self.space == Space::Data).then_some(self.path_id),
+            (conn.multipath_enabled() && matches!(self.space_id, SpaceId::Data(_)))
+                .then_some(self.space_id.path()),
             packet_buf,
             header_crypto,
             Some((self.exact_number, packet_crypto)),
@@ -531,7 +532,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         conn.config.qlog_sink.emit_packet_sent(
             self.exact_number,
             packet_len,
-            self.space,
+            self.space_id.space(),
             self.level == EncryptionLevel::ZeroRtt,
             now,
             conn.handshake.orig_rem_cid,
@@ -593,9 +594,8 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         buf.start_new_datagram_with_size(capacity);
         Self {
             buf,
-            space: Space::Data,
+            space_id: SpaceId::Data(PathId::INITIAL),
             level: EncryptionLevel::OneRtt,
-            path_id: PathId::INITIAL,
             partial_encode: PartialEncode::no_header(),
             ack_eliciting: true,
             exact_number: 0,

@@ -23,8 +23,8 @@ use tracing::{debug, trace};
 use super::{
     Connection, ConnectionSide, Event, MIN_PACKET_SPACE, PathsView, Retransmits, SendableFrames,
     StateType, StreamsState, ThinRetransmits, TransportParameters,
-    spaces::SpaceId,
     paths::{PathError, PathEvent, PathId, PathMap, PathState, PathStatusType},
+    spaces::SpaceId,
     timer::{BaseTimer, ConnTimer},
 };
 use crate::{
@@ -241,11 +241,12 @@ impl<'a> Transmitter<'a> {
                 None => break,
             };
 
-            let can_send = self.space_can_send(space, path_id, max_packet_size, false);
+            let space_id = SpaceId::new(space, path_id);
+            let can_send = self.space_can_send(space_id, max_packet_size, false);
             let path_should_send = {
                 let needs_loss_probe = self
                     .conn
-                    .pns(SpaceId::new(space, path_id))
+                    .pns(space_id)
                     .is_some_and(|pns| pns.loss_probes > 0);
                 !can_send.is_empty() || self.conn.crypto.has_keys(space.into()) && needs_loss_probe
             };
@@ -261,7 +262,7 @@ impl<'a> Transmitter<'a> {
             }
 
             let send_blocked = if path_should_send && !builder.has_space() {
-                self.path_congestion_check(space, path_id, &builder.buf, &can_send, self.now)
+                self.path_congestion_check(space_id, &builder.buf, &can_send, self.now)
             } else {
                 PathBlocked::No
             };
@@ -282,7 +283,7 @@ impl<'a> Transmitter<'a> {
             }
 
             if !builder.has_space() {
-                if self.start_new_datagram(space, path_id, &mut builder) {
+                if self.start_new_datagram(space_id, &mut builder) {
                     break;
                 }
                 builder.coalesce_allowed = true;
@@ -303,12 +304,11 @@ impl<'a> Transmitter<'a> {
                 self.conn.discard_space(self.now, Space::Initial);
             }
 
-            builder.space_pad(space, path_id, can_send.other, self.conn);
+            builder.space_pad(space_id, can_send.other, self.conn);
 
             let mut packet_builder = PacketBuilder::new(
                 self.now,
-                space,
-                path_id,
+                space_id,
                 rem_cid,
                 &mut builder.buf,
                 can_send.other,
@@ -317,7 +317,7 @@ impl<'a> Transmitter<'a> {
             builder.coalesce_allowed &= !packet_builder.short_header;
             builder.last_packet_number = Some(packet_builder.exact_number);
 
-            self.fill_packet(space, path_id, false, &mut packet_builder, can_send);
+            self.fill_packet(space_id, false, &mut packet_builder, can_send);
             if packet_builder.sent_frames().requires_padding {
                 builder.pad |= PadDatagram::ToMinMtu;
             }
@@ -473,6 +473,7 @@ impl<'a> Transmitter<'a> {
         // Check if there is at least one active CID to use for sending
         // TODO(@bastienvty): if fails, try another path
         let rem_cid = self.active_remote_cid(path_id)?;
+        let space_id = SpaceId::Data(path_id);
 
         // Is the path backup when available paths exist?
         let is_backup = has_available_path
@@ -489,7 +490,7 @@ impl<'a> Transmitter<'a> {
                 None => break,
             };
 
-            let can_send = self.space_can_send(space, path_id, max_packet_size, is_backup);
+            let can_send = self.space_can_send(space_id, max_packet_size, is_backup);
             let path_should_send = {
                 let path_should_send = if is_backup {
                     // ACKs are path-exclusive and need to be send regardless of their status
@@ -502,7 +503,7 @@ impl<'a> Transmitter<'a> {
             };
 
             let send_blocked = if path_should_send {
-                self.path_congestion_check(space, path_id, &builder.buf, &can_send, self.now)
+                self.path_congestion_check(space_id, &builder.buf, &can_send, self.now)
             } else {
                 PathBlocked::No
             };
@@ -524,12 +525,11 @@ impl<'a> Transmitter<'a> {
                     PathBlocked::CongestionWindow | PathBlocked::Pacing
                 ) && builder.is_empty()
                     && can_send.acks
-                    && !self.start_new_datagram(space, path_id, &mut builder)
+                    && !self.start_new_datagram(space_id, &mut builder)
                 {
                     if let Some(mut packet_builder) = PacketBuilder::new(
                         self.now,
-                        space,
-                        path_id,
+                        space_id,
                         rem_cid,
                         &mut builder.buf,
                         false,
@@ -543,13 +543,7 @@ impl<'a> Transmitter<'a> {
                             .expect("path checked above")
                             .stats
                             .frame_tx;
-                        self.populate_acks(
-                            self.now,
-                            path_id,
-                            space,
-                            &mut packet_builder,
-                            &mut stats,
-                        );
+                        self.populate_acks(self.now, space_id, &mut packet_builder, &mut stats);
                         let path = self
                             .conn
                             .paths
@@ -571,7 +565,7 @@ impl<'a> Transmitter<'a> {
                 break;
             }
 
-            if self.start_new_datagram(space, path_id, &mut builder) {
+            if self.start_new_datagram(space_id, &mut builder) {
                 break;
             }
 
@@ -583,12 +577,11 @@ impl<'a> Transmitter<'a> {
                 prev.update_unacked = false;
             }
 
-            builder.space_pad(space, path_id, can_send.other, self.conn);
+            builder.space_pad(space_id, can_send.other, self.conn);
 
             let mut packet_builder = PacketBuilder::new(
                 self.now,
-                space,
-                path_id,
+                space_id,
                 rem_cid,
                 &mut builder.buf,
                 can_send.other,
@@ -629,7 +622,7 @@ impl<'a> Transmitter<'a> {
                 }
             }
 
-            self.fill_packet(space, path_id, is_backup, &mut packet_builder, can_send);
+            self.fill_packet(space_id, is_backup, &mut packet_builder, can_send);
             if packet_builder.sent_frames().requires_padding {
                 builder.pad |= PadDatagram::ToMinMtu;
             }
@@ -649,7 +642,7 @@ impl<'a> Transmitter<'a> {
 
         // Send MTU probe if necessary
         if builder.is_empty() {
-            let pns = self.conn.pns_mut(SpaceId::new(space, path_id))?;
+            let pns = self.conn.pns_mut(space_id)?;
             std::mem::take(&mut pns.mtu_probe);
             let next_pn = pns.peek();
             let probe_size = self
@@ -664,8 +657,7 @@ impl<'a> Transmitter<'a> {
 
             let mut packet_builder = PacketBuilder::new(
                 self.now,
-                space,
-                path_id,
+                space_id,
                 rem_cid,
                 &mut builder.buf,
                 true,
@@ -779,12 +771,12 @@ impl<'a> Transmitter<'a> {
             // Check if we can coalesce another packet
             builder.debug_assert_coalesce_space();
 
-            builder.space_pad(space, path_id, false, self.conn);
+            let space_id = SpaceId::new(space, path_id);
+            builder.space_pad(space_id, false, self.conn);
 
             let mut packet_builder = PacketBuilder::new(
                 self.now,
-                space,
-                path_id,
+                space_id,
                 rem_cid,
                 &mut builder.buf,
                 false, // not ack eliciting
@@ -800,13 +792,13 @@ impl<'a> Transmitter<'a> {
             // safe: only spaces with keys reach here
             if !self
                 .conn
-                .pns(SpaceId::new(space, path_id))
+                .pns(space_id)
                 .unwrap()
                 .pending_acks
                 .ranges()
                 .is_empty()
             {
-                self.populate_acks(self.now, path_id, space, &mut packet_builder, &mut stats);
+                self.populate_acks(self.now, space_id, &mut packet_builder, &mut stats);
             }
 
             let path = self.conn.paths.get_mut(path_id)?;
@@ -928,25 +920,21 @@ impl<'a> Transmitter<'a> {
     /// Starts a new datagram, handling loss probes by clamping to min MTU.
     ///
     /// Returns `true` if max datagrams limit was reached, `false` otherwise.
-    fn start_new_datagram(
-        &mut self,
-        space: Space,
-        path_id: PathId,
-        builder: &mut DatagramBuilder,
-    ) -> bool {
+    fn start_new_datagram(&mut self, space_id: SpaceId, builder: &mut DatagramBuilder) -> bool {
         if builder.limit_reached() {
             return true;
         }
 
-        match self.conn.pns(SpaceId::new(space, path_id)).unwrap().loss_probes {
+        // safe: only spaces with keys are transmitted on, and keys imply a live PNS
+        match self.conn.pns(space_id).unwrap().loss_probes {
             0 => builder.start_new_datagram(DatagramKind::Normal),
             _ => {
                 // We need something to send for a tail-loss probe.
                 let request_immediate_ack =
-                    space == Space::Data && self.conn.peer_supports_ack_frequency();
-                self.maybe_queue_probe(path_id, space, request_immediate_ack);
+                    matches!(space_id, SpaceId::Data(_)) && self.conn.peer_supports_ack_frequency();
+                self.maybe_queue_probe(space_id, request_immediate_ack);
 
-                self.conn.pns_mut(SpaceId::new(space, path_id)).unwrap().loss_probes -= 1;
+                self.conn.pns_mut(space_id).unwrap().loss_probes -= 1;
 
                 // Clamp the datagram to at most the minimum MTU to ensure that loss
                 // probes can get through and enable recovery even if the path MTU
@@ -971,8 +959,8 @@ impl<'a> Transmitter<'a> {
     /// in-flight data either, we're probably a client guarding against a handshake
     /// anti-amplification deadlock and we just make something up.
     #[hotpath::measure]
-    fn maybe_queue_probe(&mut self, path_id: PathId, space: Space, request_immediate_ack: bool) {
-        let Some(pns) = self.conn.pns_mut(SpaceId::new(space, path_id)) else {
+    fn maybe_queue_probe(&mut self, space_id: SpaceId, request_immediate_ack: bool) {
+        let Some(pns) = self.conn.pns_mut(space_id) else {
             return;
         };
         if pns.loss_probes == 0 {
@@ -985,21 +973,28 @@ impl<'a> Transmitter<'a> {
             pns.immediate_ack_pending = true;
         }
 
-        if !self.conn.spaces[space].pending.is_empty(&self.conn.streams) {
+        if !self.conn.spaces[space_id.space()]
+            .pending
+            .is_empty(&self.conn.streams)
+        {
             // There's real data to send here, no need to make something up
             return;
         }
 
         // Retransmit the data of the oldest in-flight packet on this path
-        let pns = match space {
-            Space::Data => &mut self.conn.paths.get_mut(path_id).unwrap().pns,
-            Space::Initial | Space::Handshake => self.conn.handshake.pns_mut(space).unwrap(),
+        // Field-level borrow: `self.conn.streams` and `self.conn.spaces` are read while
+        // the PNS stays borrowed, so `Connection::pns_mut` cannot be used here
+        let pns = match space_id {
+            SpaceId::Data(path_id) => &mut self.conn.paths.get_mut(path_id).unwrap().pns,
+            SpaceId::Initial | SpaceId::Handshake => {
+                self.conn.handshake.pns_mut(space_id.space()).unwrap()
+            }
         };
         for packet in pns.sent_packets.values_mut() {
             if !packet.retransmits.is_empty(&self.conn.streams) {
                 // Remove retransmitted data from the old packet so we don't end up retransmitting
                 // it *again* even if the copy we're sending now gets acknowledged.
-                self.conn.spaces[space].pending |= mem::take(&mut packet.retransmits);
+                self.conn.spaces[space_id.space()].pending |= mem::take(&mut packet.retransmits);
                 return;
             }
         }
@@ -1018,13 +1013,13 @@ impl<'a> Transmitter<'a> {
     #[hotpath::measure]
     fn fill_packet(
         &mut self,
-        space: Space,
-        path_id: PathId,
+        space_id: SpaceId,
         is_backup: bool,
         builder: &mut PacketBuilder,
         sendable_frames: SendableFrames,
     ) {
-        self.populate_packet(self.now, space, path_id, is_backup, builder);
+        self.populate_packet(self.now, space_id, is_backup, builder);
+        let path_id = space_id.path();
 
         // ACK-only packets should only be sent when explicitly allowed. If we write them due to
         // any other reason, there is a bug which leads to one component announcing write
@@ -1048,7 +1043,7 @@ impl<'a> Transmitter<'a> {
 
         if builder.sent_frames().largest_acked.is_some() {
             self.conn
-                .pns_mut(SpaceId::new(space, path_id))
+                .pns_mut(space_id)
                 .unwrap()
                 .pending_acks
                 .acks_sent();
@@ -1072,12 +1067,12 @@ impl<'a> Transmitter<'a> {
     fn populate_packet(
         &mut self,
         now: Instant,
-        space: Space,
-        path_id: PathId,
+        space_id: SpaceId,
         path_exclusive_only: bool,
         builder: &mut PacketBuilder,
     ) {
-        let multipath = space == Space::Data && self.conn.multipath_enabled();
+        let path_id = space_id.path();
+        let multipath = matches!(space_id, SpaceId::Data(_)) && self.conn.multipath_enabled();
         let path_id_size_bound = if multipath { frame::MP_SIZE_BOUND } else { 0 };
         let mut stats = self
             .conn
@@ -1092,7 +1087,11 @@ impl<'a> Transmitter<'a> {
             && multipath
             && builder.frame_space_remaining() > frame::PathAbandon::SIZE_BOUND
         {
-            let (path_id, error_code) = match self.conn.spaces[space].pending.path_abandons.iter().next()
+            let (path_id, error_code) = match self.conn.spaces[space_id.space()]
+                .pending
+                .path_abandons
+                .iter()
+                .next()
             {
                 Some((&to_be_abandoned_path_id, &error_code))
                     // the current path should never be used for closing itself
@@ -1115,7 +1114,7 @@ impl<'a> Transmitter<'a> {
                 (path_id, BaseTimer::AbandonConfirm),
                 now + 3 * self.conn.pto_max_path(Space::Data),
             );
-            self.conn.spaces[space]
+            self.conn.spaces[space_id.space()]
                 .pending
                 .path_abandons
                 .remove(&path_id);
@@ -1128,12 +1127,15 @@ impl<'a> Transmitter<'a> {
         // The PNS must match the packet's space: recording an Initial or Handshake packet
         // in the path's Data PNS would corrupt loss detection for it.
         // safe: only spaces with keys are populated
-        let pns = match space {
-            Space::Data => &mut path.pns,
-            Space::Initial | Space::Handshake => self.conn.handshake.pns_mut(space).unwrap(),
+        let pns = match space_id {
+            SpaceId::Data(_) => &mut path.pns,
+            SpaceId::Initial | SpaceId::Handshake => {
+                self.conn.handshake.pns_mut(space_id.space()).unwrap()
+            }
         };
-        let packet_space = &mut self.conn.spaces[space];
-        let is_0rtt = space == Space::Data && !self.conn.crypto.has_keys(space.into());
+        let packet_space = &mut self.conn.spaces[space_id.space()];
+        let is_0rtt = matches!(space_id, SpaceId::Data(_))
+            && !self.conn.crypto.has_keys(space_id.space().into());
         pns.pending_acks.maybe_ack_non_eliciting();
 
         // HANDSHAKE_DONE
@@ -1145,7 +1147,8 @@ impl<'a> Transmitter<'a> {
         }
 
         // PATH_RESPONSE
-        if builder.frame_space_remaining() > frame::PathResponse::SIZE_BOUND && space == Space::Data
+        if builder.frame_space_remaining() > frame::PathResponse::SIZE_BOUND
+            && matches!(space_id, SpaceId::Data(_))
         {
             if let Some(token) = data.path_responses.pop_on_path(data.addresses.remote) {
                 builder.write_frame(frame::PathResponse(token), &mut stats);
@@ -1155,7 +1158,7 @@ impl<'a> Transmitter<'a> {
 
         // PATH_CHALLENGE
         if builder.frame_space_remaining() > frame::PathChallenge::SIZE_BOUND
-            && space == Space::Data
+            && matches!(space_id, SpaceId::Data(_))
         {
             // Transmit challenges with every outgoing frame on an unvalidated path
             if let Some(token) = data.challenge {
@@ -1178,7 +1181,7 @@ impl<'a> Transmitter<'a> {
 
         // ACK
         if pns.pending_acks.can_send() {
-            self.populate_acks(now, path_id, space, builder, &mut stats);
+            self.populate_acks(now, space_id, builder, &mut stats);
         }
         let rtt = self
             .conn
@@ -1186,7 +1189,7 @@ impl<'a> Transmitter<'a> {
             .expect("path must exist to populate packet")
             .rtt
             .get();
-        let packet_space = &mut self.conn.spaces[space];
+        let packet_space = &mut self.conn.spaces[space_id.space()];
 
         // ACK_FREQUENCY
         if !path_exclusive_only && mem::replace(&mut packet_space.pending.ack_frequency, false) {
@@ -1253,7 +1256,7 @@ impl<'a> Transmitter<'a> {
         }
 
         // CONTROL STREAM frames
-        if space == Space::Data {
+        if matches!(space_id, SpaceId::Data(_)) {
             self.conn
                 .streams
                 .write_control_frames(builder, &mut packet_space.pending, &mut stats);
@@ -1371,7 +1374,7 @@ impl<'a> Transmitter<'a> {
         let mut sent_datagrams = false;
         while !path_exclusive_only
             && builder.frame_space_remaining() > frame::Datagram::SIZE_BOUND
-            && space == Space::Data
+            && matches!(space_id, SpaceId::Data(_))
         {
             match self
                 .conn
@@ -1392,7 +1395,7 @@ impl<'a> Transmitter<'a> {
         // NEW_TOKEN
         if !path_exclusive_only {
             while let Some(remote_addr) = packet_space.pending.new_tokens.pop() {
-                debug_assert_eq!(space, Space::Data);
+                debug_assert_eq!(space_id.space(), Space::Data);
                 let ConnectionSide::Server { server_config } = &self.conn.side else {
                     panic!("NEW_TOKEN frames should not be enqueued by clients");
                 };
@@ -1425,7 +1428,10 @@ impl<'a> Transmitter<'a> {
                 };
 
                 if builder.frame_space_remaining() < new_token.size() {
-                    self.conn.spaces[space].pending.new_tokens.push(remote_addr);
+                    self.conn.spaces[space_id.space()]
+                        .pending
+                        .new_tokens
+                        .push(remote_addr);
                     break;
                 }
 
@@ -1435,7 +1441,7 @@ impl<'a> Transmitter<'a> {
         }
 
         // STREAM
-        if !path_exclusive_only && space == Space::Data {
+        if !path_exclusive_only && matches!(space_id, SpaceId::Data(_)) {
             self.conn.streams.write_stream_frames(
                 builder,
                 &self.conn.steering,
@@ -1456,12 +1462,12 @@ impl<'a> Transmitter<'a> {
     pub(in crate::connection) fn populate_acks(
         &mut self,
         now: Instant,
-        path_id: PathId,
-        space: Space,
+        space_id: SpaceId,
         builder: &mut PacketBuilder,
         stats: &mut FrameStats,
     ) {
-        let multipath = space == Space::Data && self.conn.multipath_enabled();
+        let path_id = space_id.path();
+        let multipath = matches!(space_id, SpaceId::Data(_)) && self.conn.multipath_enabled();
 
         #[cfg(feature = "recv-ts")]
         let recv_timestamps = self
@@ -1483,16 +1489,18 @@ impl<'a> Transmitter<'a> {
             .get(path_id)
             .expect("populate_acks called with nonexistent path");
         // safe: ACKs are only populated for spaces with keys, and keys imply a live PNS
-        let pns = match space {
-            Space::Data => &path.pns,
-            Space::Initial | Space::Handshake => self.conn.handshake.pns(space).unwrap(),
+        let pns = match space_id {
+            SpaceId::Data(_) => &path.pns,
+            SpaceId::Initial | SpaceId::Handshake => {
+                self.conn.handshake.pns(space_id.space()).unwrap()
+            }
         };
         let ranges = pns.pending_acks.ranges();
         debug_assert!(!ranges.is_empty());
 
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(
-            self.conn.crypto.has_keys(space.into()),
+            self.conn.crypto.has_keys(space_id.space().into()),
             "tried to send ACK in 0-RTT"
         );
         let ecn = path.receiving_ecn.then_some(&pns.ecn_counters);
@@ -1615,8 +1623,7 @@ impl<'a> Transmitter<'a> {
         debug_assert_eq!(builder.datagram_start_offset(), 0);
         let mut packet_builder = PacketBuilder::new(
             now,
-            Space::Data,
-            path_id,
+            SpaceId::Data(path_id),
             *prev_cid,
             &mut builder.buf,
             false,
@@ -1674,7 +1681,8 @@ impl<'a> Transmitter<'a> {
         // because frames can always spill into the next datagram.
         let mut space = current_space;
         loop {
-            let can_send = self.space_can_send(space, PathId::INITIAL, max_packet_size, false);
+            let can_send =
+                self.space_can_send(SpaceId::new(space, PathId::INITIAL), max_packet_size, false);
             if !can_send.is_empty() {
                 return true;
             }
@@ -1689,11 +1697,11 @@ impl<'a> Transmitter<'a> {
     /// Indicate what types of frames are ready to send for the given space
     fn space_can_send(
         &mut self,
-        space: Space,
-        path_id: PathId,
+        space_id: SpaceId,
         packet_size: usize,
         is_backup: bool,
     ) -> SendableFrames {
+        let path_id = space_id.path();
         let Some(path) = self.conn.paths.get(path_id) else {
             return SendableFrames::empty();
         };
@@ -1706,7 +1714,7 @@ impl<'a> Transmitter<'a> {
         if self
             .conn
             .crypto
-            .encryption_keys(space, self.conn.side.side())
+            .encryption_keys(space_id.space(), self.conn.side.side())
             .is_none()
         {
             // No keys available for this space
@@ -1714,21 +1722,26 @@ impl<'a> Transmitter<'a> {
         }
         let mut can_send = {
             // safe: the keys for this space were just verified, and keys imply a live PNS
-            let pns = match space {
-                Space::Data => &path.pns,
-                Space::Initial | Space::Handshake => self.conn.handshake.pns(space).unwrap(),
+            let pns = match space_id {
+                SpaceId::Data(_) => &path.pns,
+                SpaceId::Initial | SpaceId::Handshake => {
+                    self.conn.handshake.pns(space_id.space()).unwrap()
+                }
             };
             let path_exclusive = pns.ping_pending || pns.immediate_ack_pending;
 
             SendableFrames {
                 acks: pns.pending_acks.can_send(),
-                other: !is_backup && !self.conn.spaces[space].pending.is_empty(&self.conn.streams)
+                other: !is_backup
+                    && !self.conn.spaces[space_id.space()]
+                        .pending
+                        .is_empty(&self.conn.streams)
                     || path_exclusive,
                 path_exclusive,
             }
         };
 
-        if space == Space::Data {
+        if let SpaceId::Data(_) = space_id {
             can_send |= self.can_send_1rtt(path_id, frame_space_1rtt, is_backup);
         }
 
@@ -1831,17 +1844,17 @@ impl<'a> Transmitter<'a> {
     #[hotpath::measure]
     fn path_congestion_check(
         &mut self,
-        space: Space,
-        path_id: PathId,
+        space_id: SpaceId,
         buf: &TransmitBuf<'_>,
         can_send: &SendableFrames,
         now: Instant,
     ) -> PathBlocked {
         let is_server = self.conn.side().is_server();
+        let path_id = space_id.path();
         let path = match self.conn.paths.get_mut(path_id) {
             Some(path) if path.data.active().is_some() => path,
             Some(_) | None => {
-                trace!(?space, %path_id, "unknown path");
+                trace!(%space_id, "unknown path");
                 return PathBlocked::Unknown;
             }
         };
@@ -1858,18 +1871,18 @@ impl<'a> Transmitter<'a> {
                 .unwrap() // safe: checked above
                 .anti_amplification_blocked(buf.len() as u64 + 1)
         {
-            trace!(?space, %path_id, "blocked by anti-amplification");
+            trace!(%space_id, "blocked by anti-amplification");
             return PathBlocked::AntiAmplification;
         }
 
         // Congestion control and pacing checks
         // Tail loss probes must not be blocked by congestion, or a deadlock could arise.
-        let loss_probes = match space {
-            Space::Data => path.pns.loss_probes,
-            Space::Initial | Space::Handshake => self
+        let loss_probes = match space_id {
+            SpaceId::Data(_) => path.pns.loss_probes,
+            SpaceId::Initial | SpaceId::Handshake => self
                 .conn
                 .handshake
-                .pns(space)
+                .pns(space_id.space())
                 .map_or(0, |pns| pns.loss_probes),
         };
         if !can_send.other || loss_probes > 0 {
@@ -1880,7 +1893,7 @@ impl<'a> Transmitter<'a> {
         let bytes_to_send = buf.segment_size() as u64;
         let path_data = path.data.active_mut().unwrap();
         if path_data.in_flight.bytes + bytes_to_send > path_data.congestion.window() {
-            trace!(?space, %path_id, "blocked by congestion control");
+            trace!(%space_id, "blocked by congestion control");
             return PathBlocked::CongestionWindow;
         }
 
@@ -1893,7 +1906,7 @@ impl<'a> Transmitter<'a> {
                 .delay(smoothed_rtt, bytes_to_send, current_mtu, now)
         {
             self.conn.timers.set((path_id, BaseTimer::Pacing), delay);
-            trace!(?space, %path_id, "blocked by pacing");
+            trace!(%space_id, "blocked by pacing");
             return PathBlocked::Pacing;
         }
 

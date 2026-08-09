@@ -72,6 +72,16 @@ impl SpaceId {
     }
 }
 
+impl std::fmt::Display for SpaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Initial => write!(f, "Initial"),
+            Self::Handshake => write!(f, "Handshake"),
+            Self::Data(path_id) => write!(f, "Data({path_id})"),
+        }
+    }
+}
+
 pub(super) struct PacketNumberSpace {
     pub(super) dedup: Dedup,
     /// Highest received packet number, if any
