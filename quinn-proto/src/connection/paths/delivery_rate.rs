@@ -135,11 +135,6 @@ impl RateSampler {
         }
     }
 
-    /// Set the bytes sent from last_packet_number as app limited
-    pub(in crate::connection) fn on_app_limited(&mut self, last_packet_number: u64) {
-        self.state.app_limited = Some(last_packet_number);
-    }
-
     pub(in crate::connection) fn update(
         &mut self,
         now: Instant,
@@ -214,6 +209,11 @@ impl RateSampler {
         if interval != Duration::ZERO {
             self.delivery_rate = (delivered as f64 / interval.as_secs_f64()) as u64;
         }
+    }
+
+    /// Set the bytes sent from last_packet_number as app limited
+    pub fn on_app_limited(&mut self, last_packet_number: u64) {
+        self.state.app_limited = Some(last_packet_number);
     }
 
     /// The latest value of the estimated delivery rate
