@@ -161,11 +161,8 @@ impl<'a> PathView<'a> {
     }
 
     /// Whether the congestion window admits one more MTU-sized datagram
-    ///
-    /// Mirrors the transmitter's admission check, which blocks a datagram that
-    /// would fill the window exactly.
     fn has_window_headroom(&self) -> bool {
-        self.bytes_in_flight() + u64::from(self.mtu()) < self.cwnd()
+        self.bytes_in_flight() + u64::from(self.mtu()) <= self.cwnd()
     }
 
     /// Latest measured delivery rate in bytes per second
