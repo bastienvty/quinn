@@ -36,6 +36,8 @@ use crate::{
 mod util;
 use util::*;
 
+#[cfg(feature = "hotpath")]
+mod hotpath_baseline;
 mod multipath;
 mod token;
 
